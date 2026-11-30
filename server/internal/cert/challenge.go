@@ -26,7 +26,10 @@ type challengeSolver interface {
 
 // solverSet is the set of usable challenge solvers for one issuance.
 type solverSet struct {
-	http *http01Challenge
+	// http is *http01Challenge (local :80 listener) or http01ForwardChallenge
+	// (serving-host forward); the interface keeps pickSolvers/applyPreference
+	// agnostic of which one buildSolvers picked.
+	http challengeSolver
 	dns  *dnsMngChallenge
 	log  *slog.Logger
 }
@@ -36,6 +39,24 @@ type solverSet struct {
 // validate http-01 on); tests set it to a loopback address to avoid binding
 // the privileged port.
 var http01ListenAddr = ""
+
+// http01ForwardSpec carries the serving-host forward installation for one
+// issuance: Install provisions a temporary ACME forward vhost on the host
+// that terminates the validated domains' traffic (app host in local mode,
+// gateway host in gateway mode) and returns a cleanup that removes it. The
+// http-01 solver then answers through that vhost instead of the panel's own
+// :80 — this is what makes http-01 usable for app-bound domains. nil means
+// panel-local validation (legacy behavior).
+type http01ForwardSpec struct {
+	Install func() (cleanup func(), err error)
+}
+
+// HTTP01ForwardFactory resolves the forward installation for a set of
+// identifiers during background flows (renew / auto-renew), where no
+// request carries the serving host. It reports ok=false when no serving
+// host is known for the identifiers or the panel base address is not
+// resolvable; the issuance then falls back to panel-local validation.
+type HTTP01ForwardFactory func(domains []string) (install func() (cleanup func(), err error), ok bool)
 
 // ChallengePreference selects which ACME challenge mechanism issuance uses.
 // It is surfaced in the UI so users can explicitly pick DNS-01 (via dns-mng)
@@ -103,11 +124,15 @@ func (s *solverSet) applyPreference(p ChallengePreference) (*solverSet, error) {
 }
 
 // buildSolvers probes which challenge mechanisms are usable right now:
-//   - HTTP-01 is available when port 80 can be bound temporarily;
+//   - HTTP-01 is available when port 80 can be bound temporarily (local
+//     mode); forwarded=true swaps in the shared-registry-only solver used
+//     when a serving-host forward vhost will answer the CA's fetch instead —
+//     no local listener is attempted (the validated domain's DNS never
+//     points at the panel in that topology);
 //   - DNS-01 is available when dns-mng is configured and enabled.
 //
 // The caller must call stop() when done.
-func (h *Hub) buildSolvers() *solverSet {
+func (h *Hub) buildSolvers(forwarded bool) *solverSet {
 	s := &solverSet{log: h.log}
 	if cfg := h.GetConfig(); cfg.Enabled && strings.TrimSpace(cfg.BaseURL) != "" {
 		s.dns = &dnsMngChallenge{
@@ -117,6 +142,10 @@ func (h *Hub) buildSolvers() *solverSet {
 			http:     &http.Client{Timeout: 30 * time.Second},
 			log:      h.log,
 		}
+	}
+	if forwarded {
+		s.http = http01ForwardChallenge{}
+		return s
 	}
 	hc := &http01Challenge{addr: http01ListenAddr}
 	if err := hc.start(); err != nil {
@@ -139,8 +168,10 @@ func (h *Hub) buildSolvers() *solverSet {
 }
 
 func (s *solverSet) stop() {
-	if s.http != nil {
-		s.http.stop()
+	// Only the local-listener solver owns a goroutine/port to tear down; the
+	// forward solver's shared-registry tokens are cleaned per challenge.
+	if hc, ok := s.http.(*http01Challenge); ok && hc != nil {
+		hc.stop()
 	}
 }
 
@@ -181,6 +212,18 @@ func firstWildcard(identifiers []string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// allWildcard reports whether every identifier is a wildcard name: http-01
+// can then never be used (each authz is dns-01 only) and the serving-host
+// forward vhost would be a wasted agent round-trip.
+func allWildcard(identifiers []string) bool {
+	for _, id := range identifiers {
+		if !strings.HasPrefix(strings.TrimSpace(strings.ToLower(id)), "*.") {
+			return false
+		}
+	}
+	return len(identifiers) > 0
 }
 
 // pickSolvers returns candidate solvers for one authorization, in preference
@@ -267,6 +310,28 @@ func (h *http01Challenge) Present(domain, token, keyAuthz string) (func(), error
 	return func() { h.remove(token) }, nil
 }
 
+// http01ForwardChallenge answers HTTP-01 from the panel's shared registry
+// only — no local :80 listener. It is used when the validated domain's
+// traffic lands on a remote serving host (app / gateway reverse proxy): a
+// temporary forward vhost on that host proxies /.well-known/acme-challenge/
+// back to the panel, whose HTTP stack answers from the shared registry
+// (ServeSharedHTTP01). Without this solver, http-01 could never validate an
+// app-bound domain: the CA's fetch follows the domain's DNS to the serving
+// host, never to the panel's own :80.
+type http01ForwardChallenge struct{}
+
+func (http01ForwardChallenge) Type() string { return "http-01" }
+
+// Present registers the token in the shared registry; the serving host's
+// forward vhost (installed by the http01ForwardSpec hook around the
+// issuance) routes the CA's fetch to the panel.
+func (http01ForwardChallenge) Present(domain, token, keyAuthz string) (func(), error) {
+	setSharedHTTP01Token(token, keyAuthz)
+	return func() { clearSharedHTTP01Token(token) }, nil
+}
+
+// remove cleans up one presented token from the local listener and the
+// shared registry.
 func (h *http01Challenge) remove(token string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

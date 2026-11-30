@@ -365,6 +365,135 @@ func TestIssueHTTP01ViaSharedResponder(t *testing.T) {
 	}
 }
 
+// TestIssueHTTP01ViaForwardVhost pins the app-binding paradox resolution: the
+// validated domain's traffic lands on a serving host (app host in local mode,
+// gateway host in gateway mode), never on the panel, so http-01 is answered
+// through the temporary forward vhost installed there — its Install hook must
+// run before the CA validates, the cleanup after the order ends, and the
+// challenge itself is served by the panel's shared registry via the forward
+// hop. Forwarded mode must not need a local :80 listener at all.
+func TestIssueHTTP01ViaForwardVhost(t *testing.T) {
+	certPEM, _ := makeTestCertPEM(t)
+
+	// The panel stand-in: the serving host's forward vhost proxies challenge
+	// fetches back here; ServeSharedHTTP01 answers from the shared registry.
+	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ServeSharedHTTP01(w, r) {
+			http.NotFound(w, r)
+		}
+	}))
+	defer panel.Close()
+
+	fake := newFakeACME(t, certPEM, panel.Listener.Addr().String())
+	defer fake.close()
+	// A DNS identifier (the app-domain case), validated over http-01.
+	fake.idType = "dns"
+	fake.idValue = "example.com"
+
+	// Forwarded mode must not bind any local listener: point the legacy
+	// listener at an unbindable address; if it were still attempted, the
+	// issuance would fail instead of using the forward path.
+	oldAddr := http01ListenAddr
+	http01ListenAddr = "127.0.0.1:1"
+	defer func() { http01ListenAddr = oldAddr }()
+
+	dir := t.TempDir()
+	h, err := NewHub(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.PutAccount(&ACMEAccount{
+		Name:         "fake-ca",
+		DirectoryURL: fake.srv.URL + "/directory",
+		IsDefault:    true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	installed, cleaned := 0, 0
+	fwd := &http01ForwardSpec{Install: func() (func(), error) {
+		installed++
+		return func() { cleaned++ }, nil
+	}}
+	task, _, err := h.StartIssueTaskWithForward([]string{"example.com"}, "", ChallengeHTTP01, fwd)
+	if err != nil {
+		t.Fatalf("StartIssueTaskWithForward: %v", err)
+	}
+
+	deadline := time.Now().Add(30 * time.Second)
+	var final *IssueTask
+	for time.Now().Before(deadline) {
+		got, ok := h.GetTask(task.ID)
+		if !ok {
+			t.Fatal("task disappeared from GetTask")
+		}
+		if got.Status != TaskRunning {
+			final = got
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if final == nil {
+		t.Fatal("issue task did not finish in time")
+	}
+	if final.Status != TaskSuccess {
+		t.Fatalf("task status = %s, error = %q, log = %s", final.Status, final.Error, final.Log)
+	}
+	if installed != 1 {
+		t.Fatalf("forward install calls = %d, want exactly 1", installed)
+	}
+	if cleaned != 1 {
+		t.Fatalf("forward cleanup calls = %d, want exactly 1 (even on success)", cleaned)
+	}
+	// The shared registry must be empty once the order ends: the token's
+	// per-challenge cleanup runs through the forward solver.
+	sharedHTTP01.mu.Lock()
+	_, stillThere := sharedHTTP01.values[fake.token]
+	sharedHTTP01.mu.Unlock()
+	if stillThere {
+		t.Fatal("shared http-01 registry still holds the token after issuance")
+	}
+}
+
+// TestIssueForwardInstallFailureFailsFast pins the pre-order guard: when the
+// serving-host forward vhost cannot be installed (agent offline, docker
+// broken…), the issuance must fail before creating any ACME order instead of
+// burning a CA order that can never validate. The cleanup must not run.
+func TestIssueForwardInstallFailureFailsFast(t *testing.T) {
+	fake := newFakeACME(t, nil, "127.0.0.1:1")
+	defer fake.close()
+	fake.idType = "dns"
+	fake.idValue = "example.com"
+
+	dir := t.TempDir()
+	h, err := NewHub(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc := &ACMEAccount{Name: "fake-ca", DirectoryURL: fake.srv.URL + "/directory", IsDefault: true}
+	if err := h.PutAccount(acc); err != nil {
+		t.Fatal(err)
+	}
+
+	cleaned := 0
+	fwd := &http01ForwardSpec{Install: func() (func(), error) {
+		return func() { cleaned++ }, fmt.Errorf("agent offline (test)")
+	}}
+	_, _, _, _, _, err = h.issueACME(acc, []string{"example.com"}, ChallengeHTTP01, nil, fwd)
+	if err == nil || !strings.Contains(err.Error(), "agent offline") {
+		t.Fatalf("want install failure surfaced, got %v", err)
+	}
+	if cleaned != 0 {
+		t.Fatalf("cleanup calls = %d, want 0 when install failed", cleaned)
+	}
+	fake.mu.Lock()
+	orders := fake.orders
+	fake.mu.Unlock()
+	if orders != 0 {
+		t.Fatalf("ACME orders created = %d, want 0 when the forward install fails", orders)
+	}
+}
+
 // TestIssueWithChallengePreferencePinsMechanism verifies that an explicit
 // challenge preference restricts issuance to that mechanism and fails fast
 // when it is unusable (no silent fallback when the user pinned a method).

@@ -646,13 +646,20 @@ function sendProxyBind(list: ProxyBindDomain[]) {
   })
 }
 
+// 本次反代配置下域名流量落地的服务主机：local = 应用主机，gateway = 网关主机。
+// http-01 签发靠它转发挑战（应用域名的解析指向这里，不指向控制端）。
+function proxyServingHostId(): string | undefined {
+  if (proxyForm.value.mode === 'gateway') return proxyForm.value.gateway_host_id || undefined
+  return app.value?.host_id || undefined
+}
+
 // 缺证书域名就地签发后重试整批绑定：只由管理员触发，失败保留提示区可重试。
 async function issueMissingAndBind(missing: string[]) {
   if (missing.length === 0) return
   savingProxy.value = true
   proxyActionLabel.value = '签发证书中…'
   try {
-    const issued = await issueDomains(missing)
+    const issued = await issueDomains(missing, proxyServingHostId())
     if (issued.state === 'in_progress') {
       // 后台仍在签发：只提示进度，不诱导「重试」重复下单（AGENTS.md §3.7）
       message.info(`${issued.error}。请勿重复发起签发`)
@@ -4208,7 +4215,7 @@ onUnmounted(() => {
                           </NButton>
                         </NAlert>
                         <span class="field-hint tip-hint">
-                          HTTP-01 验证在控制端主机临时监听 80 端口，仅当域名解析到控制端时可用；应用域名通常应选 DNS-01（需 dns-mng 自动解析）。
+                          HTTP-01 验证经域名服务主机（本页反代所在主机）临时转发到控制端应答，要求该主机 80 端口可达且能访问控制端地址；通配符域名仍只能选 DNS-01（需 dns-mng 自动解析）。
                         </span>
                       </template>
                       <span class="field-hint tip-hint">

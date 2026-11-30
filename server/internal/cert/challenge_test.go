@@ -124,7 +124,7 @@ func TestPresentTXTLeavesTTLToProvider(t *testing.T) {
 func TestIssueACMEWildcardRejectsHTTP01(t *testing.T) {
 	h := &Hub{}
 	acc := &ACMEAccount{Name: "test", DirectoryURL: "https://acme-v02.api.letsencrypt.org/directory"}
-	_, _, _, _, _, err := h.issueACME(acc, []string{"example.com", "*.example.com"}, ChallengeHTTP01, nil)
+	_, _, _, _, _, err := h.issueACME(acc, []string{"example.com", "*.example.com"}, ChallengeHTTP01, nil, nil)
 	if err == nil {
 		t.Fatal("issueACME(wildcard, http-01) = nil, want an error")
 	}
@@ -145,7 +145,7 @@ func TestIssueACMEWildcardRequiresDNS(t *testing.T) {
 		t.Fatal(err)
 	}
 	acc := &ACMEAccount{Name: "test", DirectoryURL: "https://acme-v02.api.letsencrypt.org/directory"}
-	_, _, _, _, _, err = h.issueACME(acc, []string{"*.example.com"}, ChallengeAuto, nil)
+	_, _, _, _, _, err = h.issueACME(acc, []string{"*.example.com"}, ChallengeAuto, nil, nil)
 	if err == nil {
 		t.Fatal("issueACME(wildcard, auto, no dns-mng) = nil, want an error")
 	}
@@ -223,6 +223,62 @@ func TestChallengeFailedErrorUnwrap(t *testing.T) {
 	}
 	if cfe.solverType != "http-01" {
 		t.Fatalf("solverType = %q, want http-01", cfe.solverType)
+	}
+}
+
+// TestBuildSolversForwarded pins the forwarded flavor: with a serving-host
+// forward spec the http solver is the shared-registry-only one and no local
+// :80 listener is attempted (the validated domain's DNS never points at the
+// panel in that topology, so a local bind would be useless).
+func TestBuildSolversForwarded(t *testing.T) {
+	h, err := NewHub(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := h.buildSolvers(true)
+	defer s.stop()
+	if s.http == nil {
+		t.Fatal("forwarded buildSolvers must provide an http solver")
+	}
+	if _, ok := s.http.(http01ForwardChallenge); !ok {
+		t.Fatalf("http solver type = %T, want http01ForwardChallenge", s.http)
+	}
+	if s.http.Type() != "http-01" {
+		t.Fatalf("Type() = %q, want http-01", s.http.Type())
+	}
+	// The forward solver serves from the shared registry, not from a local
+	// listener: presenting a token and cleaning it up must round-trip through
+	// ServeSharedHTTP01.
+	cleanup, err := s.http.Present("app.example.com", "fwd-tok", "fwd-tok.key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/.well-known/acme-challenge/fwd-tok", nil)
+	if !ServeSharedHTTP01(w, r) || w.Code != http.StatusOK || w.Body.String() != "fwd-tok.key" {
+		t.Fatalf("ServeSharedHTTP01 after Present: ok=%v code=%d body=%q", true, w.Code, w.Body.String())
+	}
+	cleanup()
+	w = httptest.NewRecorder()
+	if ServeSharedHTTP01(w, httptest.NewRequest(http.MethodGet, "/.well-known/acme-challenge/fwd-tok", nil)) {
+		t.Fatal("shared registry must be empty after the challenge cleanup")
+	}
+	// stop() on a forward-only set must be a no-op (no local listener to tear
+	// down) — it must not panic.
+	s.stop()
+}
+
+// TestAllWildcard pins the skip guard for the forward install: a wildcard-only
+// order can never use http-01 (every authz is dns-01 only), so the serving
+// host's forward vhost would be a wasted agent round-trip.
+func TestAllWildcard(t *testing.T) {
+	if !allWildcard([]string{"*.a.com", "*.b.com"}) {
+		t.Fatal("allWildcard must be true for wildcard-only identifiers")
+	}
+	for _, ids := range [][]string{{"a.com"}, {"a.com", "*.b.com"}, {"*.a.com", "1.2.3.4"}, {}} {
+		if allWildcard(ids) {
+			t.Fatalf("allWildcard(%v) = true, want false", ids)
+		}
 	}
 }
 

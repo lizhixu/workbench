@@ -184,9 +184,22 @@ export interface CertLog {
   updated_at: string
 }
 
-export function issueCert(domains: string[], accountId?: string, challenge?: ChallengeMode) {
+// proxyHostId：域名流量落地的服务主机（local = 应用主机，gateway = 网关主机）。
+// 提供时，http-01 签发会在该主机临时下发 ACME 转发 vhost（挑战请求回转发到控制端），
+// 让 CA 能通过域名真实指向的主机完成验证——不提供则 http-01 仅在控制端本地监听 80。
+export function issueCert(
+  domains: string[],
+  accountId?: string,
+  challenge?: ChallengeMode,
+  proxyHostId?: string,
+) {
   return unwrap<{ ok: boolean; task_id?: string; cert_id?: string; data?: IssueTask; message: string }>(
-    http.post('/certs/issue', { domains, account_id: accountId, challenge: challenge || undefined }),
+    http.post('/certs/issue', {
+      domains,
+      account_id: accountId,
+      challenge: challenge || undefined,
+      proxy_host_id: proxyHostId || undefined,
+    }),
   )
 }
 

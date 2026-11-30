@@ -71,7 +71,7 @@ func TestBuildSolversSharedHTTP01Fallback(t *testing.T) {
 	}
 
 	// No probe wired: unavailable, exactly like before the shared responder.
-	s := h.buildSolvers()
+	s := h.buildSolvers(false)
 	s.stop()
 	if s.hasAny() {
 		t.Fatal("solver set must be empty when the bind fails and no external stack serves :80")
@@ -80,7 +80,7 @@ func TestBuildSolversSharedHTTP01Fallback(t *testing.T) {
 	SetSharedHTTP01Probe(func() bool { return true })
 	defer SetSharedHTTP01Probe(nil)
 
-	s = h.buildSolvers()
+	s = h.buildSolvers(false)
 	defer s.stop()
 	if s.http == nil {
 		t.Fatal("http-01 solver must stay usable while the external stack serves :80")

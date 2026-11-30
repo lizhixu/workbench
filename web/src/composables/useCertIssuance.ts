@@ -79,7 +79,10 @@ export function useCertIssuance() {
   }
 
   // 把域名批量签发为一张证书。日志弹窗复用证书中心的任务日志（实时轮询）。
-  async function issueDomains(domains: string[]): Promise<IssueOutcome> {
+  // proxyHostId：域名服务主机（应用主机/网关主机）；提供后 http-01 经服务主机
+  // 上的临时转发 vhost 应答（应用域名的解析从不指向控制端，不转发则 http-01
+  // 结构上不可能成功）；DNS-01 不受影响。
+  async function issueDomains(domains: string[], proxyHostId?: string): Promise<IssueOutcome> {
     if (domains.length === 0) return { ok: true, state: 'success' }
     if (!canIssue.value) {
       return { ok: false, state: 'failed', error: '当前账号无证书签发权限，请联系管理员签发覆盖证书后重试' }
@@ -89,7 +92,7 @@ export function useCertIssuance() {
     }
     let taskId = ''
     try {
-      const res = await issueCert(domains, accountId.value || undefined, challenge.value || undefined)
+      const res = await issueCert(domains, accountId.value || undefined, challenge.value || undefined, proxyHostId)
       if (!res.ok || !res.task_id) {
         return { ok: false, state: 'failed', error: res.message || '证书签发受理失败' }
       }

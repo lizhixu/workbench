@@ -1072,3 +1072,73 @@ func TestProxyBindReqForceHTTPS(t *testing.T) {
 		t.Errorf("force_https decode = %+v", req.Domains)
 	}
 }
+
+// TestBuildAcmeForwardVhost pins the rendered temporary vhost: listen 80, the
+// whitelist-validated server_name list, and a challenge location that
+// forwards the original URI (proxy_pass without a URI part) to the panel base.
+func TestBuildAcmeForwardVhost(t *testing.T) {
+	got := BuildAcmeForwardVhost([]string{"api.example.com", "www.example.com"}, "https://panel.example.com")
+	for _, want := range []string{
+		"listen 80;",
+		"server_name api.example.com www.example.com;",
+		"location ^~ /.well-known/acme-challenge/",
+		"proxy_pass https://panel.example.com;",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("vhost missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "proxy_pass https://panel.example.com/;") {
+		t.Error("proxy_pass must not carry a URI part, or the challenge path would be rewritten")
+	}
+}
+
+// TestValidPanelBase: the forward target is interpolated into proxy_pass, so
+// anything beyond scheme://host[:port] (paths, metacharacters, no scheme)
+// must be rejected up front.
+func TestValidPanelBase(t *testing.T) {
+	for _, ok := range []string{"http://10.0.0.5:18080", "https://panel.example.com", "http://panel.local:80"} {
+		if !validPanelBase(ok) {
+			t.Errorf("validPanelBase(%q) = false, want true", ok)
+		}
+	}
+	for _, bad := range []string{"", "panel.example.com", "ftp://panel.example.com", "https://panel.example.com/path", "http://user:pass@host", "http://host;rm -rf /", "http://ho st"} {
+		if validPanelBase(bad) {
+			t.Errorf("validPanelBase(%q) = true, want false", bad)
+		}
+	}
+}
+
+// TestServingHostForDomains pins the renewal-side host resolution: local mode
+// maps to the app host, gateway mode to the recorded gateway host, and
+// unbound / unknown domains resolve nothing (http-01 then stays panel-local).
+func TestServingHostForDomains(t *testing.T) {
+	store := newTestStore(t)
+	for _, a := range []*Application{
+		{ID: "a_local", Name: "l", HostID: "h_app", ProxyMode: "local", ProxyDomains: []DomainBinding{{Domain: "api.example.com"}}},
+		{ID: "a_gw", Name: "g", HostID: "h_app2", ProxyMode: "gateway", ProxyGatewayHostID: "h_gw", ProxyDomains: []DomainBinding{{Domain: "www.shop.org"}}},
+	} {
+		if err := store.PutApp(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ph := NewProxyHandler(nil, store, nil)
+
+	if host, ok := ph.ServingHostForDomains([]string{"api.example.com"}); !ok || host != "h_app" {
+		t.Errorf("local binding: host=%q ok=%v, want h_app", host, ok)
+	}
+	if host, ok := ph.ServingHostForDomains([]string{"WWW.SHOP.ORG"}); !ok || host != "h_gw" {
+		t.Errorf("gateway binding (case-insensitive): host=%q ok=%v, want h_gw", host, ok)
+	}
+	if _, ok := ph.ServingHostForDomains([]string{"unbound.example.com"}); ok {
+		t.Error("unbound domain must not resolve a serving host")
+	}
+	if _, ok := ph.ServingHostForDomains(nil); ok {
+		t.Error("empty identifier list must not resolve a serving host")
+	}
+
+	// No store (proxy handler without the app store): never resolves.
+	if _, ok := NewProxyHandler(nil, nil, nil).ServingHostForDomains([]string{"api.example.com"}); ok {
+		t.Error("nil store must not resolve a serving host")
+	}
+}

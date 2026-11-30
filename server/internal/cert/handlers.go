@@ -25,6 +25,16 @@ type Handlers struct {
 	// binding that references a certificate, used by the delete-cert guard's
 	// force path; injected at wiring time, nil keeps the guard read-only.
 	clearAppCertBindings func(certID string) []string
+	// http01ForwardInstall provisions the serving-host ACME forward vhost
+	// for one http-01 issuance (hostID = app host for local mode / gateway
+	// host for gateway mode; panelBase = the panel address that host
+	// proxies the challenge back to). Injected at wiring time; nil keeps
+	// http-01 panel-local.
+	http01ForwardInstall func(hostID, panelBase string, domains []string) (cleanup func(), err error)
+	// panelBaseURL resolves the panel's externally reachable base for one
+	// request (scheme://host[:port]); the forward vhost proxies the CA's
+	// challenge fetch there.
+	panelBaseURL func(c *gin.Context) string
 }
 
 // PanelCertBinding describes how the panel security settings reference a
@@ -51,6 +61,40 @@ func NewHandlers(hub *Hub, panelCertInfo func() PanelCertBinding, appDomains fun
 // certificate from every app domain binding (returns the affected app names).
 func (h *Handlers) SetAppCertBindingClearer(fn func(certID string) []string) {
 	h.clearAppCertBindings = fn
+}
+
+// SetHTTP01Forward injects the serving-host ACME forward capability used by
+// the issue endpoint when the request names the host terminating the domains'
+// traffic (proxy_host_id, provided by the app binding flow): http-01 for an
+// app-bound domain can only be answered through that host — its DNS never
+// points at the panel. Either hook may be nil (feature disabled).
+func (h *Handlers) SetHTTP01Forward(install func(hostID, panelBase string, domains []string) (cleanup func(), err error), panelBase func(c *gin.Context) string) {
+	h.http01ForwardInstall = install
+	h.panelBaseURL = panelBase
+}
+
+// forwardSpecForRequest builds the issuance's http-01 forward spec: an
+// explicit proxy_host_id wins (the app binding flow knows its serving host);
+// without one the domain→binding lookup factory serves already-bound domains
+// (e.g. re-issuing from the cert center). nil when no serving host is known —
+// http-01 then stays panel-local and its legacy reachability rules apply.
+func (h *Handlers) forwardSpecForRequest(c *gin.Context, hostID string, domains []string, ch ChallengePreference) *http01ForwardSpec {
+	if ch != ChallengeAuto && ch != ChallengeHTTP01 {
+		return nil
+	}
+	if hostID != "" {
+		if h.http01ForwardInstall == nil || h.panelBaseURL == nil {
+			return nil
+		}
+		base := strings.TrimSpace(h.panelBaseURL(c))
+		if base == "" {
+			return nil
+		}
+		return &http01ForwardSpec{Install: func() (func(), error) {
+			return h.http01ForwardInstall(hostID, base, domains)
+		}}
+	}
+	return h.hub.forwardSpecForDomains(domains)
 }
 
 // Register mounts routes. Config reads are open to all roles (the UI shows
@@ -375,6 +419,13 @@ func (h *Handlers) issueCert(c *gin.Context) {
 		// Challenge pins the ACME challenge mechanism: "" (auto),
 		// "http-01", "dns-01" or "dns-01-manual".
 		Challenge string `json:"challenge"`
+		// ProxyHostID names the host that terminates the domains' traffic
+		// (app host for local mode / gateway host for gateway mode). With it,
+		// an http-01 issuance installs a temporary ACME forward vhost on
+		// that host: the CA's challenge fetch follows the domains' DNS
+		// there, never to the panel — without the forward, http-01 can
+		// never validate an app-bound domain (the binding paradox).
+		ProxyHostID string `json:"proxy_host_id"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -403,7 +454,8 @@ func (h *Handlers) issueCert(c *gin.Context) {
 		return
 	}
 
-	task, cert, err := h.hub.StartIssueTask(req.Domains, req.AccountID, ch)
+	fwd := h.forwardSpecForRequest(c, strings.TrimSpace(req.ProxyHostID), req.Domains, ch)
+	task, cert, err := h.hub.StartIssueTaskWithForward(req.Domains, req.AccountID, ch, fwd)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -617,7 +669,7 @@ func (h *Handlers) reissueCert(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ok": true, "order": order, "message": "手动 DNS-01 订单已创建，请按指引添加 TXT 解析"})
 		return
 	}
-	task, _, err := h.hub.StartReissueTask(id, req.Domains, req.AccountID, ch)
+	task, _, err := h.hub.StartReissueTaskWithForward(id, req.Domains, req.AccountID, ch, h.forwardSpecForRequest(c, "", req.Domains, ch))
 	if err != nil {
 		if errors.Is(err, ErrCertificateBeingIssued) {
 			c.JSON(http.StatusConflict, gin.H{"error": "该证书正在签发中，请等待签发完成后再重新签发"})

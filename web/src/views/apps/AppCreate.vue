@@ -1566,7 +1566,12 @@ async function bindDomainsWithCert(appId: string) {
     failureNotes.push('当前账号无证书签发权限，请联系管理员签发覆盖证书')
   } else {
     creatingLabel.value = '签发证书中…'
-    const issued = await issueDomains(missing)
+    // http-01 经域名服务主机转发应答（应用刚创建成功，服务主机已知：
+    // local = 应用主机，gateway = 网关主机）；DNS-01 不受影响。
+    const servingHost = form.proxy_mode === 'gateway'
+      ? form.gateway_host_id || undefined
+      : form.host_id || undefined
+    const issued = await issueDomains(missing, servingHost)
     if (issued.ok) {
       creatingLabel.value = '绑定反代中…'
       try {
@@ -2582,7 +2587,7 @@ onMounted(loadData)
                 </template>
               </span>
               <span v-if="hasUncoveredDomains && canIssue && issueAccounts.length > 0" class="field-hint tip-hint">
-                HTTP-01 验证在控制端主机临时监听 80 端口，仅当域名解析到控制端时可用；应用域名通常应选 DNS-01（需 dns-mng 自动解析）。
+                HTTP-01 验证经域名服务主机（反代所在主机）临时转发到控制端应答，要求该主机 80 端口可达且能访问控制端地址；通配符域名仍只能选 DNS-01（需 dns-mng 自动解析）。
               </span>
               <span v-if="hasUncoveredDomains" class="field-hint tip-hint">
                 通配符域名（如 *.example.com）不支持在线自动签发：请先到

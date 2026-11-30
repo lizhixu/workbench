@@ -355,12 +355,12 @@ Body `{domains: [{domain, cert_id?, force_https?}], mode: local|gateway, gateway
 | GET | `/certs/:id/download` | 下载公钥链附件 `<主域名>.crt`（仅公钥链、不打包私钥；登录即可、只读免操作审计；浏览器导航下载走 `?token=` 查询参数惯例） |
 | POST | `/certs/:id/key` | 查看私钥明文 `{data:{key_pem}}`（adminOnly + 审计 `cert_key_reveal` / high；常规响应一律剥离私钥，本端点是唯一显式出口） |
 | POST | `/certs/accounts/:id/key` | 查看 ACME 账户 EAB HMAC Key 明文 `{data:{eab_hmac_key}}`（adminOnly + 审计 `cert_account_key_reveal` / high；常规响应只给掩码，本端点是唯一显式出口；账户未配置 EAB 返回 404） |
-| POST | `/certs/issue` | ACME 签发 `{domains[], account_id?, challenge?}`。异步，202 受理返回 `{ok:true, task_id, cert_id, message}`；`challenge`：`""` 自动 / `"http-01"` / `"dns-01"` / `"dns-01-manual"`，显式指定后不再自动回退 |
+| POST | `/certs/issue` | ACME 签发 `{domains[], account_id?, challenge?, proxy_host_id?}`。异步，202 受理返回 `{ok:true, task_id, cert_id, message}`；`challenge`：`""` 自动 / `"http-01"` / `"dns-01"` / `"dns-01-manual"`，显式指定后不再自动回退；`proxy_host_id` 指定域名流量落地的服务主机（local=应用主机 / gateway=网关主机），http-01 签发期间在该主机临时下发 ACME 转发 vhost（`/.well-known/acme-challenge/` 反代回控制端、订单结束自动清理），使 CA 能按域名解析走到真实服务主机完成验证——应用绑定流程传入；未传时对已绑定域名自动按绑定关系解析服务主机，其余保持控制端本地 :80 应答 |
 | GET | `/certs/:id/log` | 证书执行日志（只读）：`{data:{id, running, log, updated_at}}`。优先读续期中 liveLogs，无活跃任务回退读落盘 `<crt_id>.log`；登录即可、免操作审计 |
 | GET | `/certs/tasks` | 签发任务列表（只读）：`{data: IssueTask[]}`（精简载荷，不含大文本 log；登录即可、免操作审计） |
 | GET | `/certs/tasks/:taskID` | 签发任务状态与日志（只读）：`{data: IssueTask}`（含全量步骤日志，运行中叠加 live log；登录即可、免操作审计） |
 | POST | `/certs/import` | 上传已有证书 `{cert_pem, key_pem}`（服务端校验 PEM 与私钥匹配，入库后进入已签发列表，不自动续期） |
-| POST | `/certs/:id/renew` | 续期（ACME 重新签发，按记录存量验证方式；未存则自动） |
+| POST | `/certs/:id/renew` | 续期（ACME 重新签发，按记录存量验证方式；未存则自动）。http-01 且域名已绑定应用时自动经服务主机转发 vhost 应答（见 `/certs/issue` 的 `proxy_host_id` 说明） |
 | POST | `/certs/:id/reissue` | 按新配置重新签发 `{domains, account_id, challenge}`（异步任务 202；手动 DNS-01 返回 order 走两阶段确认；adminOnly + 审计 `cert_reissue` / high） |
 | PUT | `/certs/:id/remark` | 编辑管理员备注 `{remark}`（≤200 字，仅元信息；adminOnly + 审计） |
 | DELETE | `/certs/:id` | 删除证书 |
@@ -412,3 +412,5 @@ Body `{domains: [{domain, cert_id?, force_https?}], mode: local|gateway, gateway
 | 端点 | 说明 |
 | --- | --- |
 | `WS /ws/terminal/:sid` | 终端 IO（浏览器 ↔ 控制端 ↔ Agent） |
+
+> AI生成

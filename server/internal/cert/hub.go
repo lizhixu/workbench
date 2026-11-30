@@ -129,6 +129,42 @@ type Hub struct {
 	// certificate is re-distributed to the nginx hosts serving bound app
 	// domains; see SetOnRenewed for the execution contract.
 	onRenewed func(*Certificate)
+	// http01ForwardFactory resolves the serving-host ACME forward vhost for
+	// background flows (renew / auto-renew): app-bound domains point their DNS
+	// at the serving host, not at the panel, so http-01 can only be answered
+	// through a temporary forward vhost on that host. Injected by the wiring
+	// layer; nil keeps http-01 panel-local (legacy behavior).
+	http01ForwardFactory HTTP01ForwardFactory
+}
+
+// SetHTTP01ForwardFactory injects the serving-host forward resolver used by
+// renew / auto-renew (no request carries the serving host there). The
+// handler-driven paths (issue with proxy_host_id, reissue) build their
+// http01ForwardSpec directly and never consult this factory. A nil factory
+// disables background-forwarded http-01.
+func (h *Hub) SetHTTP01ForwardFactory(fn HTTP01ForwardFactory) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.http01ForwardFactory = fn
+}
+
+// forwardSpecForDomains resolves the background forward spec for one
+// issuance's identifiers via the injected factory; nil when no factory is
+// wired or no serving host / panel base is resolvable. Must never be called
+// while holding h.mu (the factory reads the stores injected at wiring time
+// and may itself take locks).
+func (h *Hub) forwardSpecForDomains(domains []string) *http01ForwardSpec {
+	h.mu.RLock()
+	fn := h.http01ForwardFactory
+	h.mu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	install, ok := fn(domains)
+	if !ok || install == nil {
+		return nil
+	}
+	return &http01ForwardSpec{Install: install}
 }
 
 // SetRenewBeforeDaysProvider injects the auto-renew lead-time source.
@@ -832,10 +868,13 @@ func (h *Hub) markIssueFailed(id, msg string) {
 // via dns-mng when HTTP-01 is unavailable or fails; wildcards require
 // DNS-01; IP identifiers (RFC 8738) require HTTP-01. An explicit non-auto
 // challenge preference restricts the flow to that mechanism.
-func (h *Hub) issueACME(acc *ACMEAccount, identifiers []string, ch ChallengePreference, clog *certLogger) (certPEM, keyPEM []byte, notBefore, notAfter time.Time, issuer string, err error) {
+func (h *Hub) issueACME(acc *ACMEAccount, identifiers []string, ch ChallengePreference, clog *certLogger, fwd *http01ForwardSpec) (certPEM, keyPEM []byte, notBefore, notAfter time.Time, issuer string, err error) {
 	if clog != nil {
 		clog.Logf("准备账户", "使用 ACME 账户 %q (%s), 目标标识符: %s", acc.Name, acc.Email, strings.Join(identifiers, ", "))
 		clog.Logf("挑战选择", "首选验证机制: %s", string(ch))
+		if fwd != nil {
+			clog.Logf("挑战选择", "HTTP-01 将经域名服务主机（反代 Nginx）转发回控制端验证，签发期间临时下发转发 vhost")
+		}
 	}
 	if !ch.Valid() {
 		if clog != nil {
@@ -857,7 +896,7 @@ func (h *Hub) issueACME(acc *ACMEAccount, identifiers []string, ch ChallengePref
 		}
 		return nil, nil, time.Time{}, time.Time{}, "", fmt.Errorf("%s", msg)
 	}
-	solvers := h.buildSolvers()
+	solvers := h.buildSolvers(fwd != nil)
 	defer solvers.stop()
 	solvers, err = solvers.applyPreference(ch)
 	if err != nil {
@@ -904,6 +943,31 @@ func (h *Hub) issueACME(acc *ACMEAccount, identifiers []string, ch ChallengePref
 	}
 	if err := acmeClient.ensureAccount(accountKey); err != nil {
 		return nil, nil, time.Time{}, time.Time{}, "", fmt.Errorf("acme account (%s): %w", acc.Name, err)
+	}
+
+	// Install the serving-host forward vhost for the challenge window: the
+	// CA's http-01 fetch follows the domain's DNS to the app/gateway host,
+	// so only that host can answer /.well-known/acme-challenge/ on :80.
+	// Installed after account preparation on purpose (a broken account must
+	// not cost an agent round-trip) and cleaned up no matter how the order
+	// ends. Skipped when http-01 cannot be used at all (dns-01 pinned, no
+	// usable http solver, wildcard-only identifiers).
+	if fwd != nil && fwd.Install != nil && solvers.http != nil && !allWildcard(identifiers) {
+		cleanup, err := fwd.Install()
+		if err != nil {
+			if clog != nil {
+				clog.Warnf("挑战选择", "下发 HTTP-01 转发 vhost 失败: %v", err)
+			}
+			return nil, nil, time.Time{}, time.Time{}, "", fmt.Errorf("HTTP-01 验证转发配置下发失败: %w", err)
+		}
+		if clog != nil {
+			clog.Logf("挑战选择", "HTTP-01 转发 vhost 已下发，验证结束后自动清理")
+		}
+		defer func() {
+			if cleanup != nil {
+				cleanup()
+			}
+		}()
 	}
 
 	certPEM, keyPEM, notBefore, notAfter, issuer, err = acmeClient.obtainCertificate(accountKey, identifiers, solvers)
@@ -956,7 +1020,7 @@ func (h *Hub) IssueWithChallenge(identifiers []string, accountID string, ch Chal
 	clog := newCertLogger("issue_"+randomHex(4), h.log)
 	h.acmeMu.Lock()
 	defer h.acmeMu.Unlock()
-	certPEM, keyPEM, notBefore, notAfter, issuer, err := h.issueACME(acc, clean, ch, clog)
+	certPEM, keyPEM, notBefore, notAfter, issuer, err := h.issueACME(acc, clean, ch, clog, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -981,8 +1045,21 @@ func (h *Hub) IssueWithChallenge(identifiers []string, accountID string, ch Chal
 	return c, nil
 }
 
-// StartIssueTask creates a background ACME issuance task and returns its tracking record.
+// StartIssueTask creates a background ACME issuance task and returns its
+// tracking record. HTTP-01 is validated panel-locally (temporary :80 listener
+// or the panel's own listener); use StartIssueTaskWithForward when the
+// domains' traffic lands on a remote serving host.
 func (h *Hub) StartIssueTask(identifiers []string, accountID string, ch ChallengePreference) (*IssueTask, *Certificate, error) {
+	return h.StartIssueTaskWithForward(identifiers, accountID, ch, nil)
+}
+
+// StartIssueTaskWithForward is StartIssueTask with a serving-host ACME
+// forward spec: when http-01 is usable for the identifiers, the spec's
+// Install provisions a temporary vhost on the host that terminates the
+// domains' traffic (app host in local mode, gateway host in gateway mode)
+// which forwards /.well-known/acme-challenge/ back to the panel, letting the
+// CA's fetch reach the only host the domain actually points at.
+func (h *Hub) StartIssueTaskWithForward(identifiers []string, accountID string, ch ChallengePreference, fwd *http01ForwardSpec) (*IssueTask, *Certificate, error) {
 	clean := make([]string, 0, len(identifiers))
 	for _, d := range identifiers {
 		d = strings.TrimSpace(strings.ToLower(d))
@@ -1038,7 +1115,7 @@ func (h *Hub) StartIssueTask(identifiers []string, accountID string, ch Challeng
 		h.acmeMu.Lock()
 		defer h.acmeMu.Unlock()
 		clog.Logf("准备账户", "启动证书签发任务 [%s], 域名/IP: %s, 挑战机制: %s", task.ID, strings.Join(clean, ", "), string(ch))
-		certPEM, keyPEM, notBefore, notAfter, issuer, err := h.issueACME(acc, clean, ch, clog)
+		certPEM, keyPEM, notBefore, notAfter, issuer, err := h.issueACME(acc, clean, ch, clog, fwd)
 		if err != nil {
 			clog.Warnf("完成入库", "证书签发失败: %v", err)
 			h.markIssueFailed(certID, err.Error())
@@ -1097,6 +1174,14 @@ func (h *Hub) StartIssueTask(identifiers []string, accountID string, ch Challeng
 // (they describe how the record is managed, not the material); a manual
 // challenge is never persisted — it cannot run unattended.
 func (h *Hub) StartReissueTask(id string, identifiers []string, accountID string, ch ChallengePreference) (*IssueTask, *Certificate, error) {
+	return h.StartReissueTaskWithForward(id, identifiers, accountID, ch, nil)
+}
+
+// StartReissueTaskWithForward is StartReissueTask with a serving-host ACME
+// forward spec (see StartIssueTaskWithForward): renewing an app-bound
+// certificate over http-01 needs the same serving-host forward vhost —
+// the domain still points at the app/gateway host, never at the panel.
+func (h *Hub) StartReissueTaskWithForward(id string, identifiers []string, accountID string, ch ChallengePreference, fwd *http01ForwardSpec) (*IssueTask, *Certificate, error) {
 	clean := make([]string, 0, len(identifiers))
 	for _, d := range identifiers {
 		d = strings.TrimSpace(strings.ToLower(d))
@@ -1184,7 +1269,7 @@ func (h *Hub) StartReissueTask(id string, identifiers []string, accountID string
 		h.acmeMu.Lock()
 		defer h.acmeMu.Unlock()
 		clog.Logf("准备账户", "启动证书重新签发任务 [%s], 域名/IP: %s, 挑战机制: %s", task.ID, strings.Join(clean, ", "), string(ch))
-		certPEM, keyPEM, notBefore, notAfter, issuer, err := h.issueACME(acc, clean, ch, clog)
+		certPEM, keyPEM, notBefore, notAfter, issuer, err := h.issueACME(acc, clean, ch, clog, fwd)
 		if err != nil {
 			clog.Warnf("完成入库", "证书重新签发失败: %v", err)
 			h.markError(id, err.Error())
@@ -1346,7 +1431,16 @@ func (h *Hub) Renew(id string) (*Certificate, error) {
 		acc = got
 	}
 
-	certPEM, keyPEM, notBefore, notAfter, issuer, err := h.issueACME(acc, c.Domains, c.effectiveChallenge(), clog)
+	// Renewal runs without a request context, so the serving host for http-01
+	// comes from the injected factory (domain → app binding → app/gateway
+	// host). Nothing found (unbound domains, panel-domain certs, IP certs)
+	// keeps panel-local validation.
+	ch := c.effectiveChallenge()
+	var fwd *http01ForwardSpec
+	if ch == ChallengeAuto || ch == ChallengeHTTP01 {
+		fwd = h.forwardSpecForDomains(c.Domains)
+	}
+	certPEM, keyPEM, notBefore, notAfter, issuer, err := h.issueACME(acc, c.Domains, ch, clog, fwd)
 	if err != nil {
 		clog.Warnf("完成入库", "证书续期失败: %v", err)
 		_ = h.SaveCertLog(id, clog.String())

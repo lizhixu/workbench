@@ -299,6 +299,7 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 	// Linked applications (Dokploy-style lifecycle: GitHub App, CI images,
 	// auto-deploy, rollback, build log). Mutations are audited; webhook
 	// endpoints are public with per-app token or HMAC authentication.
+	var proxyHandler *apps.ProxyHandler
 	if appStore != nil {
 		appWrite := authed.Group("", auth.RequireRole(auth.RoleAdmin, auth.RoleOperator), h.auditMutation())
 		appHandlers := apps.NewAppHandlers(reg, appStore, appEngine)
@@ -330,6 +331,7 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 			ph.SetNetworkStore(networkStore)
 			ph.SetLogger(log)
 			ph.Register(appWrite)
+			proxyHandler = ph
 			// The deployment engine needs the proxy handler to re-point a bound
 			// domain when an application migrates to another host (and to roll it
 			// back on failure).
@@ -403,6 +405,38 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 			}
 			return names
 		})
+		// HTTP-01 via the serving host: app-bound domains point their DNS at
+		// the app/gateway host, never at the panel, so http-01 for them is
+		// answered through a temporary forward vhost on that host (proxied
+		// back to the panel's shared challenge registry). The issue endpoint
+		// receives the serving host explicitly from the binding flow
+		// (proxy_host_id); renew / auto-renew resolve it from the bound apps.
+		if proxyHandler != nil {
+			certHandlers.SetHTTP01Forward(
+				proxyHandler.InstallHTTP01Forward,
+				func(c *gin.Context) string {
+					base, _ := settings.RequestBaseURL(c, settingsStore)
+					return base
+				},
+			)
+			certHub.SetHTTP01ForwardFactory(func(domains []string) (func() (func(), error), bool) {
+				host, found := proxyHandler.ServingHostForDomains(domains)
+				if !found {
+					return nil, false
+				}
+				// Background renewals carry no request: only a bound panel
+				// domain yields an address the serving host can reliably
+				// reach. An unbound panel (IP access only) keeps http-01
+				// panel-local for renewals, exactly as before.
+				base, ok := settingsStore.BaseURL("", "")
+				if !ok || strings.TrimSpace(base) == "" {
+					return nil, false
+				}
+				return func() (func(), error) {
+					return proxyHandler.InstallHTTP01Forward(host, base, domains)
+				}, true
+			})
+		}
 		certHandlers.Register(
 			authed.Group(""),
 			adminOnly.Group("", h.auditMutation()),

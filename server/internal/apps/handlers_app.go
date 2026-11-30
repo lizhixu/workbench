@@ -27,8 +27,11 @@ type AppHandlers struct {
 	settings *settings.Store
 	ai       AIDiagnoseFunc
 
-	imageInspector ImageInspectFunc
-	repoInspector  RepoInspectFunc
+	imageInspector     ImageInspectFunc
+	imageAuthInspector ImageAuthInspectFunc
+	imageVault         ImageVaultFunc
+	repoInspector      RepoInspectFunc
+	containerInspector ContainerInspectFunc
 }
 
 // NewAppHandlers creates the application management handlers.
@@ -70,6 +73,7 @@ func (h *AppHandlers) RegisterAppRoutes(readRG, writeRG, public *gin.RouterGroup
 	// mutated, so these stay on the read group without operation audit.
 	readRG.POST("/apps/inspect-image", h.inspectImage)
 	readRG.POST("/apps/inspect-repo", h.inspectRepo)
+	readRG.POST("/apps/inspect-container", h.inspectContainer)
 
 	writeRG.POST("/apps", h.createApp)
 	writeRG.PUT("/apps/:id", h.updateApp)
@@ -146,6 +150,8 @@ type createAppReq struct {
 	Volumes         []string          `json:"volumes"`
 	HealthcheckURL  string            `json:"healthcheck_url"`
 	ContainerName   string            `json:"container_name"`
+	AdoptContainer      string `json:"adopt_container"`
+	AdoptComposeProject string `json:"adopt_compose_project"`
 	// Mesh Forwarding (TCP Relay via an entry host)
 	MeshForwardEnabled    bool   `json:"mesh_forward_enabled"`
 	MeshForwardHostID     string `json:"mesh_forward_host_id"`
@@ -222,6 +228,19 @@ func (r *createAppReq) validate() error {
 			r.BuildContext = ctxDir
 		}
 	}
+	if ac := strings.TrimSpace(r.AdoptContainer); ac != "" {
+		if strings.HasPrefix(ac, "-") || strings.ContainsAny(ac, " \t\r\n") {
+			return fmt.Errorf("待接管容器名称非法")
+		}
+	}
+	if ap := strings.TrimSpace(r.AdoptComposeProject); ap != "" {
+		if strings.HasPrefix(ap, "-") || strings.ContainsAny(ap, " \t\r\n") {
+			return fmt.Errorf("待接管 Compose 项目名非法")
+		}
+		if strings.HasPrefix(ap, "watchman-app_") {
+			return fmt.Errorf("不能接管 Watchman 自身管理的 Compose 项目")
+		}
+	}
 	return nil
 }
 
@@ -270,6 +289,19 @@ func (h *AppHandlers) createApp(c *gin.Context) {
 	if err := req.validate(); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
+	}
+	if ap := strings.TrimSpace(req.AdoptComposeProject); ap != "" {
+		appLookup := func(id string) bool {
+			if h.store == nil {
+				return false
+			}
+			_, ok := h.store.GetApp(id)
+			return ok
+		}
+		if isWatchmanComposeProject(ap, appLookup) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "不能接管 Watchman 自身管理的 Compose 项目"})
+			return
+		}
 	}
 	if h.reg.Hub(req.HostID) == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "目标主机 Agent 不在线"})
@@ -332,6 +364,8 @@ func (h *AppHandlers) createApp(c *gin.Context) {
 		Volumes:               req.Volumes,
 		HealthcheckURL:        req.HealthcheckURL,
 		ContainerName:         containerName,
+		AdoptContainer:        strings.TrimSpace(req.AdoptContainer),
+		AdoptComposeProject:   strings.TrimSpace(req.AdoptComposeProject),
 		CreatedAt:             time.Now(),
 	}
 

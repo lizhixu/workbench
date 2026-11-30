@@ -203,7 +203,7 @@
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/apps` | 应用列表（全部来源统一管理） |
-| POST | `/apps` | 创建应用（创建即自动入队首轮部署） |
+| POST | `/apps` | 创建应用（创建即自动入队首轮部署；支持可选 `adopt_container` / `adopt_compose_project` 接管主机既有容器或 Compose 栈并在首轮部署安全切换与留存 `-prev` 快照） |
 | GET | `/apps/catalog` | 内置模板目录（声明式 Catalog） |
 | GET | `/apps/:id` | 应用详情 |
 | PUT | `/apps/:id` | 部分更新（PATCH 语义）：未提交的键保持原值，显式 `false` / `""` / `{}` 才清空。`host_id` / `source_type` / `container_name` 不可改；镜像地址仅 `image` 来源可改；Git 仓库/分支/凭据/构建配置与 `image` 的 `registry_vault_id`/`ci_repo`/`auto_deploy` 均可通过该接口更新 |
@@ -225,8 +225,9 @@
 | PUT | `/apps/:id/proxy` | 绑定域名（全量替换） |
 | DELETE | `/apps/:id/proxy` | 解绑（同时清理应用主机与网关主机配置） |
 | GET/POST | `/apps/webhook/:token` | 应用级通用 Webhook 触发器（token-in-path 或 `Authorization: Bearer <token>` 鉴权，安全入口豁免）：`git` 来源校验分支与 `watch_paths` 后触发构建（`trigger=webhook`）；`image` / `raw_compose` 来源支持 CI 触发镜像升级（免 `branch` 校验，可传 `{tag?, image?, actor?}` 仅允许同镜像仓库切换 tag，`trigger=ci` 或 `webhook`），全部结果写入应用触发动态 |
-| POST | `/apps/inspect-image` | 镜像元数据免拉取只读探测 `{image}` → Registry V2 / OCI 真实端口 / 环境变量 / 卷 / 启动命令 |
-| POST | `/apps/inspect-repo` | GitHub 仓库探测 `{repo_url, branch?, auth_vault_id?, build_context?}` → 目标/默认分支、Dockerfile / Compose / `.env.example` 解析（只读，按 `Vault > GitHub App 安装令牌 > 公开匿名` 取数） |
+| POST | `/apps/inspect-image` | 镜像元数据免拉取只读探测 `{image, registry_vault_id?}` → Registry V2 / OCI 真实端口 / 环境变量 / 卷 / 启动命令；支持选填私有仓库 Vault 凭据（Basic / Bearer 令牌交换），探测失败返回 HTTP 200 `{data: null, error}` 防止代理网关拦截 502 |
+| POST | `/apps/inspect-repo` | GitHub 仓库探测 `{repo_url, branch?, auth_vault_id?, build_context?}` → 目标/默认分支、Dockerfile / Compose / `.env.example` 解析（只读，按 `Vault > GitHub App 安装令牌 > 公开匿名` 取数，探测失败返回 HTTP 200 `{data: null, error}`） |
+| POST | `/apps/inspect-container` | 主机既有 Docker 容器只读探测 `{host_id, container}`（仅 admin/operator，受频控，免审计，失败返回 HTTP 200 `{data: null, error}`）→ 联合 `docker inspect` + 本地 `docker image inspect` 对比剔除镜像固有 ENV 与默认 `Cmd`/`Entrypoint`/`WorkingDir`，识别内部挂载与外部 Compose 栈，按需推荐 `image` 或自动合成自包含 `compose_content`（绝对挂载路径 + `external: true` 命名卷/外部网络），并检测重复纳管 |
 
 ### 应用中心：域名绑定（`PUT /apps/:id/proxy`）
 

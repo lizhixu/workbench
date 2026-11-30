@@ -492,16 +492,30 @@ func (e *Engine) runWithPin(ctx context.Context, app *Application, dep *Deployme
 			}
 		}
 
+		var parkedSources []adoptedParkedContainer
+		if app.LastDeployAt.IsZero() && (strings.TrimSpace(app.AdoptComposeProject) != "" || strings.TrimSpace(app.AdoptContainer) != "") {
+			var parkErr error
+			parkedSources, parkErr = e.quiesceAdoptedComposeSources(ctx, hub, app, logBuf)
+			if parkErr != nil {
+				fail("%v", parkErr)
+				return
+			}
+		}
+
 		composeCmd := fmt.Sprintf("docker compose -f %s -p %s up -d --remove-orphans",
 			shellQuote(composePath), shellQuote("watchman-"+app.ID))
 		logBuf.WriteString("$ " + composeCmd + "\n")
 		if cancelled() {
+			if len(parkedSources) > 0 {
+				e.restoreAdoptedComposeSources(hub, composePath, "watchman-"+app.ID, parkedSources, logBuf)
+			}
 			return
 		}
 		res, err := execOnAgent(ctx, hub, "compose-up-"+randomToken(4), composeCmd, buildTimeout, deployStallSec, logBuf)
 		if err != nil {
 			if ctx.Err() == nil {
-				fail("Docker Compose 启动失败: %v", err)
+				note := e.restoreAdoptedComposeSources(hub, composePath, "watchman-"+app.ID, parkedSources, logBuf)
+				fail("Docker Compose 启动失败: %v%s", err, note)
 				return
 			}
 			// Cancelled mid-exec: execOnAgent already stopped the
@@ -509,12 +523,18 @@ func (e *Engine) runWithPin(ctx context.Context, app *Application, dep *Deployme
 			// still be up. Fall through to the ctx.Err() teardown
 			// below instead of failing the (already cancelled) record.
 		} else if res.GetExitCode() != 0 {
-			fail("Docker Compose 启动失败 (exit %d)", res.GetExitCode())
+			note := e.restoreAdoptedComposeSources(hub, composePath, "watchman-"+app.ID, parkedSources, logBuf)
+			fail("Docker Compose 启动失败 (exit %d)%s", res.GetExitCode(), note)
 			return
 		}
 		// The app may have been deleted while `up` was running: do not
 		// leave an orphan stack behind a deleted record.
 		if _, ok := e.store.GetApp(app.ID); !ok {
+			if len(parkedSources) > 0 {
+				e.restoreAdoptedComposeSources(hub, composePath, "watchman-"+app.ID, parkedSources, logBuf)
+				fail("应用在部署期间已被删除，部署已中止")
+				return
+			}
 			downRes, downErr := execOnAgent(context.Background(), hub, "compose-down-"+randomToken(4),
 				fmt.Sprintf("docker compose -f %s -p %s down", shellQuote(composePath), shellQuote("watchman-"+app.ID)), 60, deployStallSec, nil)
 			if downErr != nil || downRes.GetExitCode() != 0 {
@@ -526,6 +546,11 @@ func (e *Engine) runWithPin(ctx context.Context, app *Application, dep *Deployme
 			return
 		}
 		if ctx.Err() != nil {
+			if len(parkedSources) > 0 {
+				e.restoreAdoptedComposeSources(hub, composePath, "watchman-"+app.ID, parkedSources, logBuf)
+				e.cleanupCancelled(app, dep, hub, "", "", logBuf)
+				return
+			}
 			// `compose up -d` is interrupted mid-exec when the operator
 			// cancels (execOnAgent stops the command on the agent), but
 			// a half-started stack may still be up: tear it down
@@ -717,15 +742,19 @@ func (e *Engine) deploySingleContainer(ctx context.Context, hub *rpc.Hub, app *A
 	if container == "" {
 		container = "watchman-app-" + app.ID
 	}
+	adoptTarget := ""
+	if app.LastDeployAt.IsZero() {
+		adoptTarget = strings.TrimSpace(app.AdoptContainer)
+	}
 	nextName := nextContainerName(container, dep.ID)
 
-	// stoppedOld tracks whether the live container was stopped by the
-	// stop-first step below. A cancel that lands after the stop must
-	// restart it: without that the app is left down with only a
-	// "cancelled" record to show for it. `docker start` on an
-	// already-running container is a harmless no-op, so a double
-	// restart (handler path + pipeline path) is safe.
+	// stoppedOld tracks whether the live (or adopted) container was stopped by
+	// the stop-first step below. A cancel that lands after the stop must
+	// restart stopTarget: without that the app is left down with only a
+	// "cancelled" record to show for it. `docker start` on an already-running
+	// container is a harmless no-op, so a double restart is safe.
 	stoppedOld := false
+	stopTarget := ""
 
 	cancelled := func() bool {
 		if ctx.Err() == nil {
@@ -735,13 +764,14 @@ func (e *Engine) deploySingleContainer(ctx context.Context, hub *rpc.Hub, app *A
 			// Remove the replacement FIRST: it holds the host ports,
 			// so `docker start` of the old container would fail with
 			// "port is already allocated" while it is still there.
-			// (The docker-run error branch already does it in this
-			// order; the cancel path did it backwards and the restart
-			// never landed for port-bound apps.)
 			if hub != nil && nextName != "" {
 				removeContainerFn(e, hub, nextName)
 			}
-			e.restartOldContainer(hub, container, logBuf)
+			target := stopTarget
+			if target == "" {
+				target = container
+			}
+			e.restartOldContainer(hub, target, logBuf)
 		}
 		e.cleanupCancelled(app, dep, hub, nextName, "", logBuf)
 		return true
@@ -770,33 +800,29 @@ func (e *Engine) deploySingleContainer(ctx context.Context, hub *rpc.Hub, app *A
 	if cancelled() {
 		return
 	}
-	stopOld, err := e.preflightSingleContainer(ctx, hub, app, container, meshIP, logBuf)
+	var err error
+	stopTarget, err = e.preflightSingleContainer(ctx, hub, app, container, adoptTarget, meshIP, logBuf)
 	if err != nil {
 		fail("%v", err)
 		return
 	}
 
-	// Stop-first: when the live container still holds a required host
-	// port, the rolling replace cannot bind the same port while the old
-	// one runs. Stop it first (brief downtime), then start the
-	// replacement. The swap step below is unchanged: it renames the
-	// (now stopped) live container to -prev and the replacement to the
-	// live name. Any failure after the stop restarts the old container
-	// (rollbackNote, and the cancelled() closure above) so the app is
-	// never left down with a failed record to show for it.
-	if stopOld {
+	// Stop-first: when the live (or adopted) container still holds a required
+	// host port (or is the source container being taken over), stop it first
+	// (brief downtime), then start the replacement.
+	if stopTarget != "" {
 		if cancelled() {
 			return
 		}
-		logBuf.WriteString("旧容器仍在运行并占用端口，先停止旧容器再启动新容器（短暂停机）\n")
-		if !e.stopOldContainer(ctx, hub, container, logBuf) {
+		logBuf.WriteString("旧容器仍在运行或待接管，先停止旧容器再启动新容器（短暂停机）\n")
+		if !e.stopOldContainer(ctx, hub, stopTarget, logBuf) {
 			fail("停止旧容器失败，部署已中止（旧容器仍在运行，端口未释放）")
 			return
 		}
 		stoppedOld = true
 	}
 
-	// rollbackNote restarts the live container after a stop-first deploy
+	// rollbackNote restarts the live/adopted container after a stop-first deploy
 	// failed past the stop, and returns the suffix to append to the
 	// failure message. It must run before fail(): fail() snapshots the
 	// log buffer into the record at call time, so rollback lines written
@@ -805,7 +831,11 @@ func (e *Engine) deploySingleContainer(ctx context.Context, hub *rpc.Hub, app *A
 		if !stoppedOld {
 			return ""
 		}
-		if e.restartOldContainer(hub, container, logBuf) {
+		target := stopTarget
+		if target == "" {
+			target = container
+		}
+		if e.restartOldContainer(hub, target, logBuf) {
 			return "（旧容器已重新启动）"
 		}
 		return "（旧容器回滚启动失败，仍处于停止状态，请在 Docker 页手动启动）"
@@ -927,22 +957,33 @@ docker inspect --format '{{.State.Status}}' %[2]s`,
 			// it) before finalizing as cancelled, or the app is left
 			// down with only a "cancelled" record to show for it.
 			e.rollbackSwap(hub, container, nextName, logBuf)
+			if stopTarget != "" && stopTarget != container && stoppedOld {
+				e.restartOldContainer(hub, stopTarget, logBuf)
+			}
 			cancelled()
 			return
 		}
-		fail("容器切换失败: %v%s", err, e.swapRollbackNote(hub, container, nextName, logBuf))
+		note := e.swapRollbackNote(hub, container, nextName, logBuf)
+		if note == "" && stopTarget != "" && stopTarget != container && stoppedOld {
+			note = rollbackNote()
+		}
+		fail("容器切换失败: %v%s", err, note)
 		return
 	}
 	if res.GetExitCode() != 0 {
-		fail("容器切换失败 (exit %d)%s", res.GetExitCode(), e.swapRollbackNote(hub, container, nextName, logBuf))
+		note := e.swapRollbackNote(hub, container, nextName, logBuf)
+		if note == "" && stopTarget != "" && stopTarget != container && stoppedOld {
+			note = rollbackNote()
+		}
+		fail("容器切换失败 (exit %d)%s", res.GetExitCode(), note)
 		return
 	}
 
 	// The live name now belongs to the replacement: a cancel landing
 	// after this point must not "restart" it as if it were the old one.
-	// (With stop-first the old container was already stopped before the
-	// run; the swap script still renames it to -prev, keeping it around
-	// for inspection, and the next deploy drops it.)
+	if stopTarget != "" && stopTarget != container {
+		logBuf.WriteString(fmt.Sprintf("原被接管容器 %s 已停止留存（确认新容器运行稳定后可按需清理）\n", stopTarget))
+	}
 	stoppedOld = false
 
 	// Step 6: prune old image tags built by Watchman (keep the newest 5 for
@@ -1039,15 +1080,15 @@ func portBindingConflicts(newIP string, newPort int, held publishedPort) bool {
 // live container and the -prev rollback are never touched. A preflight
 // transport failure is fail-open with a WARN: docker-run stays the final
 // arbiter, and a flaky agent must not mask the real error.
-func (e *Engine) preflightSingleContainer(ctx context.Context, hub *rpc.Hub, app *Application, container, meshIP string, logBuf *logBuffer) (stopOld bool, err error) {
+func (e *Engine) preflightSingleContainer(ctx context.Context, hub *rpc.Hub, app *Application, container, adoptTarget, meshIP string, logBuf *logBuffer) (stopTarget string, err error) {
 	res, err := execOnAgent(ctx, hub, "deploy-preflight-"+randomToken(4), "docker ps -a --format '{{.Names}} {{.Ports}}'", 30, deployStallSec, nil)
 	if err != nil {
 		logBuf.WriteString(fmt.Sprintf("WARN: 部署前预检失败（%v），继续部署\n", err))
-		return false, nil
+		return "", nil
 	}
 	if res.GetExitCode() != 0 {
 		logBuf.WriteString(fmt.Sprintf("WARN: 部署前预检失败 (exit %d)，继续部署\n", res.GetExitCode()))
-		return false, nil
+		return "", nil
 	}
 	names, bindings := parseDockerPsPorts(string(res.GetStdout()))
 
@@ -1084,21 +1125,46 @@ func (e *Engine) preflightSingleContainer(ctx context.Context, hub *rpc.Hub, app
 					continue
 				}
 				if strings.HasPrefix(name, sweepPrefix) {
-					return false, fmt.Errorf("端口 %d 仍被上次失败残留的容器 %s 占用（清理失败），请在 Docker 页手动移除该容器后重试", pm.Host, name)
+					return "", fmt.Errorf("端口 %d 仍被上次失败残留的容器 %s 占用（清理失败），请在 Docker 页手动移除该容器后重试", pm.Host, name)
 				}
 				if name == container {
-					// The live container holds the port: not a failure.
-					// The caller stops it first, then starts the
-					// replacement (stop-first). Keep scanning: a foreign
-					// holder on another port must still fail fast.
-					stopOld = true
+					// The live container holds the port: stop-first will handle it.
+					stopTarget = container
 					continue
 				}
-				return false, fmt.Errorf("端口 %d 已被容器 %s 占用（不是本应用的容器），请先移除该容器或更换端口后重试", pm.Host, name)
+				if adoptTarget != "" && name == adoptTarget {
+					// Initial takeover: allow stopping the source container even if renamed.
+					if stopTarget == "" {
+						stopTarget = adoptTarget
+					}
+					continue
+				}
+				return "", fmt.Errorf("端口 %d 已被容器 %s 占用（不是本应用的容器），请先移除该容器或更换端口后重试", pm.Host, name)
 			}
 		}
 	}
-	return stopOld, nil
+
+	// 3. Portless or stopped-port adoption: only mark stopTarget if the target
+	// exists AND is actually running (via port bindings or explicit state check),
+	// so a previously stopped container is never falsely booted on rollback.
+	if adoptTarget != "" && stopTarget == "" {
+		for _, name := range names {
+			if name != adoptTarget {
+				continue
+			}
+			if len(bindings[name]) > 0 {
+				stopTarget = adoptTarget
+				break
+			}
+			stRes, stErr := execOnAgent(ctx, hub, "adopt-state-"+randomToken(4),
+				fmt.Sprintf("docker inspect --format '{{.State.Running}}' %s", shellQuote(adoptTarget)), 15, deployStallSec, nil)
+			if stErr == nil && stRes.GetExitCode() == 0 && strings.TrimSpace(string(stRes.GetStdout())) == "true" {
+				stopTarget = adoptTarget
+			}
+			break
+		}
+	}
+	return stopTarget, nil
 }
 
 // stopOldContainer stops the live container so the replacement can bind

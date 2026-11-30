@@ -322,7 +322,7 @@ web/
 
 #### 功能点
 - **容器管理**：子 Tab `容器`。展示 Checkbox、`状态` (Green Pill `运行中 4月9天` / Red Pill `已停止`)、`名称` (容器名 + ID 如 `plex 2a0a02d23c1`)、`镜像` (`linuxserver/plex:...`)、`资源使用` (`CPU 0.2%, 内存 165.7 MB`)、`暴露端口`、`创建时间`。支持启动、停止、重启、查看日志、一键进入容器终端及批量操作。
-- **纳管状态列**：识别容器 `watchman.app=<appID>` 标签——应用中心部署的容器显示「应用中心纳管」并可跳转应用详情；标签对应应用已删除显示警告；外部/临时容器如实标注。
+- **纳管状态列**：识别容器 `watchman.app=<appID>` 与 `com.docker.compose.project=watchman-<appID>` 标签——应用中心部署的容器显示「应用中心纳管」并可跳转应用详情；标签对应应用已删除显示警告；外部/临时容器如实标注。容器操作列对「外部/临时」及「纳管记录已删除」的业务容器（排除系统反代与中继容器）提供「纳管」入口（仅 `admin`/`operator` 可见），跳转 `/apps/create?host_id=<当前主机>&adopt_container=<容器名>`。
 - **部署新应用**：容器页签工具栏的「部署新应用」按钮跳转 `/apps/create?host_id=<当前主机>`（预选目标主机），由应用中心完成创建部署。
 - **镜像管理**：子 Tab `镜像`。列表展示镜像 ID、Tag、大小、创建时间、使用状态（使用中/未使用，按是否被任意容器引用，含已停止容器）；支持单个删除、批量清理悬空镜像 (Prune)、拉取镜像（输入 `repo:tag`）；「深度清理」入口带 `docker system df` 预览与分项回收量回显（已停止容器、未使用镜像/网络、构建缓存，可选同时清理未使用卷；应用中心纳管的已停止容器与 -prev 回滚容器受保护不删除）；工具栏提供「镜像加速」入口，支持查看与修改 `daemon.json` 中的 `registry-mirrors`，内置常用国内加速源快捷添加，保存后平滑重载 Docker 守护进程。
 - **系统清理（主机详情独立页签，与 Docker 页签并列）**：先预览每类可回收量（APT 缓存、journal 日志、临时文件、旧日志），勾选后确认执行，分项回显每步回收量；仅 Debian/Ubuntu，其余系统直接提示不支持；执行为高危审计操作。
@@ -335,7 +335,7 @@ web/
 > 原主机级「应用市场」Tab（`/hosts/:id/apps`）已废弃删除，全部部署能力收敛到全局应用中心。
 
 #### 功能点
-- **统一创建入口** (`/apps/create`)：四种正交部署来源——应用模板（Nginx/Redis/MySQL/雷池 WAF 等，`GET /apps/catalog` 声明式目录，动态渲染参数表单）、容器镜像（输入 `repo:tag`，支持私有镜像仓库 Vault 凭据与 CI Webhook 自动升级）、Compose 编排（在线 YAML）、Git 源码仓库。选择 Git 来源时默认为纯 GitHub App 选仓模式（展示单个仓库下拉，支持按安装账号/组织筛选、展示私有/语言标识、自动带出真实默认分支与仓库探测；未授权仓库提供行内跳转调整授权与原地同步），并支持切回「手动 Git 地址 + 凭据金库」以接入非 App 覆盖仓库或 GitLab/Gitee/自建 Git（填入已安装 GitHub App 的仓库 URL 自动识别为 App 托管）。Git 表单正式开放 `build_context`（工作子目录/构建上下文）填写；选定 GitHub 仓库后可一键切换为 **「GitHub Actions 远程构建（零编译部署）」**，以镜像部署 + CI Webhook 落库，避免低配主机本地编译 OOM。
+- **统一创建入口** (`/apps/create`)：四种正交部署来源——应用模板（Nginx/Redis/MySQL/雷池 WAF 等，`GET /apps/catalog` 声明式目录，动态渲染参数表单）、容器镜像（输入 `repo:tag`，支持私有镜像仓库 Vault 凭据与 CI Webhook 自动升级）、Compose 编排（在线 YAML）、Git 源码仓库。支持从 Docker 管理页以 `?host_id=&adopt_container=` 进入「接管既有容器」流程：页面自动调用 `POST /apps/inspect-container` 并以轻量提示条（`NAlert`）展示接管对象、自动选择的模式（标准单容器 → 容器镜像，外部 Compose 栈或高级运行参数 → Compose 编排）、兼容性警告（如匿名卷）及切换期短暂停机提醒，同时自动预填表单。选择 Git 来源时默认为纯 GitHub App 选仓模式（展示单个仓库下拉，支持按安装账号/组织筛选、展示私有/语言标识、自动带出真实默认分支与仓库探测；未授权仓库提供行内跳转调整授权与原地同步），并支持切回「手动 Git 地址 + 凭据金库」以接入非 App 覆盖仓库或 GitLab/Gitee/自建 Git（填入已安装 GitHub App 的仓库 URL 自动识别为 App 托管）。Git 表单正式开放 `build_context`（工作子目录/构建上下文）填写；选定 GitHub 仓库后可一键切换为 **「GitHub Actions 远程构建（零编译部署）」**，以镜像部署 + CI Webhook 落库，避免低配主机本地编译 OOM。
 - **端口绑定范围**：每条端口映射可选「公网开放」（绑定 0.0.0.0）或「仅异地组网」（只绑定主机 Tailscale IP，公网不可达），联动展示所选主机的组网 IP。
 - **创建时绑定域名**：填写域名与反代模式（节点本地 / 统一网关），提交依次执行 创建应用 → 自动签发证书（默认 ACME 账户）→ 下发 Nginx 反代并热加载；绑定失败不回滚应用。
 - **应用管理**：应用列表/详情支持部署、升级、回滚（Git 按 commit、Compose 按编排快照、镜像按历史 `image_ref` 快照）、启停、查看构建日志、部署历史、AI 排障诊断；详情页「编辑配置」弹窗完整支持 Git 源字段（分支——App 范围支持实时下拉、仓库地址、Git Vault 凭据、构建模式/路径、`build_context`、构建超时、`auto_deploy` 开关与 `watch_paths`）与 `image` 源字段（镜像地址、私有镜像 Vault 凭据、关联源仓库、CI 自动触发开关）；概览页精简自动部署状态为清晰的「GitHub App 托管 / 手动或 CI Webhook」，并针对 CI 联动镜像应用提供「查看 GitHub Actions 工作流配置」弹窗（一键复制 `.github/workflows/watchman-deploy.yml`），同时在概览/历史页签展示最近推送与 CI 触发动态（含分支不匹配、`watch_paths` 未命中等跳过理由）；健康检查探活失败自动保留旧版本（`-next`/`-prev` 滚动替换）。

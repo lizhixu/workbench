@@ -54,6 +54,8 @@ export interface AppEntity {
   volumes?: string[]
   healthcheck_url?: string
   container_name?: string
+  adopt_container?: string
+  adopt_compose_project?: string
   domain?: string
   proxy_domains?: DomainBinding[]
   proxy_mode?: 'local' | 'gateway'
@@ -115,6 +117,8 @@ export interface AppCreateRequest {
   volumes?: string[]
   healthcheck_url?: string
   container_name?: string
+  adopt_container?: string
+  adopt_compose_project?: string
 }
 
 export interface EnvField {
@@ -513,17 +517,28 @@ export interface RepoMetadata {
 
 // 探测接口放宽单请求超时：服务端 ctx 预算为镜像 15s / 仓库 20s，
 // 默认 http 实例 15s 超时会在后端即将返回前误报失败。
-export function inspectImage(image: string) {
-  return unwrap<{ data: ImageMetadata }>(
-    http.post('/apps/inspect-image', { image }, { timeout: 20000 }),
-  ).then((r) => r.data)
+// 上游探测失败由服务端以 200 {data: null, error} 返回（避免 Cloudflare 等反代拦截 502）。
+export function inspectImage(image: string, opts?: { registry_vault_id?: string }) {
+  return unwrap<{ data: ImageMetadata | null; error?: string }>(
+    http.post(
+      '/apps/inspect-image',
+      {
+        image,
+        registry_vault_id: opts?.registry_vault_id || undefined,
+      },
+      { timeout: 20000 },
+    ),
+  ).then((r) => {
+    if (!r.data) throw new Error(r.error || '镜像元数据读取失败')
+    return r.data
+  })
 }
 
 export function inspectRepo(
   repoUrl: string,
   opts?: { branch?: string; build_context?: string; auth_vault_id?: string },
 ) {
-  return unwrap<{ data: RepoMetadata }>(
+  return unwrap<{ data: RepoMetadata | null; error?: string }>(
     http.post(
       '/apps/inspect-repo',
       {
@@ -534,5 +549,43 @@ export function inspectRepo(
       },
       { timeout: 30000 },
     ),
-  ).then((r) => r.data)
+  ).then((r) => {
+    if (!r.data) throw new Error(r.error || '仓库配置读取失败')
+    return r.data
+  })
+}
+
+export interface ContainerAdoptPlan {
+  host_id: string
+  container_id: string
+  container_name: string
+  container_state: string
+  recommended_source_type: 'image' | 'raw_compose'
+  promotion_reasons?: string[]
+  already_managed_app_id?: string
+  already_managed_app_name?: string
+  was_orphan_watchman?: boolean
+  adopt_container?: string
+  adopt_compose_project?: string
+  compose_services_count?: number
+  name: string
+  image: string
+  ports?: PortMapping[]
+  env_vars?: Record<string, string>
+  volumes?: string[]
+  compose_content?: string
+  warnings?: string[]
+}
+
+export function inspectContainer(hostId: string, container: string) {
+  return unwrap<{ data: ContainerAdoptPlan | null; error?: string }>(
+    http.post(
+      '/apps/inspect-container',
+      { host_id: hostId, container },
+      { timeout: 30000 },
+    ),
+  ).then((r) => {
+    if (!r.data) throw new Error(r.error || '读取主机容器配置失败')
+    return r.data
+  })
 }

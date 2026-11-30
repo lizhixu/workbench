@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onActivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, h, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   NAlert, NButton, NCard, NCollapse, NCollapseItem, NDynamicInput, NForm, NFormItem, NGi, NGrid, NIcon, NInput, NInputNumber,
@@ -9,8 +9,8 @@ import {
   ArrowBackOutline, LogoGithub, RefreshOutline,
 } from '@vicons/ionicons5'
 import {
-  createApp, listAppCatalog, inspectImage, inspectRepo,
-  type AppEntity, type AppTemplate, type ImageMetadata, type PortMapping, type RepoMetadata,
+  createApp, listAppCatalog, inspectContainer, inspectImage, inspectRepo,
+  type AppEntity, type AppTemplate, type ContainerAdoptPlan, type ImageMetadata, type PortMapping, type RepoMetadata,
 } from '../../api/apps'
 import {
   bindProxy, getCertCover, listCerts,
@@ -494,6 +494,7 @@ const imageProbe = ref<{ loading: boolean; data: ImageMetadata | null; error: st
   loading: false, data: null, error: '',
 })
 let lastProbedImage = ''
+let lastProbedRegistryVault = ''
 
 function plausibleImageRef(v: string): boolean {
   const s = v.trim()
@@ -503,16 +504,24 @@ function plausibleImageRef(v: string): boolean {
 
 async function probeImage() {
   const v = form.image.trim()
+  const vaultId = form.registry_vault_id || ''
   if (imageProbe.value.data || imageProbe.value.error) {
     imageProbe.value = { loading: false, data: null, error: '' }
   }
   if (!plausibleImageRef(v)) return
   lastProbedImage = v
+  lastProbedRegistryVault = vaultId
   const seq = ++probeSeq
   imageProbe.value.loading = true
   try {
-    const meta = await inspectImage(v)
-    if (seq !== probeSeq || lastProbedImage !== form.image.trim()) return
+    const meta = await inspectImage(v, { registry_vault_id: vaultId || undefined })
+    if (
+      seq !== probeSeq ||
+      lastProbedImage !== form.image.trim() ||
+      lastProbedRegistryVault !== (form.registry_vault_id || '')
+    ) {
+      return
+    }
     imageProbe.value = { loading: false, data: meta, error: '' }
   } catch (e: any) {
     if (seq !== probeSeq) return
@@ -524,6 +533,16 @@ watch(() => form.image, () => {
   if (form.image.trim() !== lastProbedImage) {
     lastProbedImage = ''
     imageProbe.value = { loading: false, data: null, error: '' }
+  }
+})
+
+watch(() => form.registry_vault_id, (val) => {
+  const nextVault = val || ''
+  if (nextVault !== lastProbedRegistryVault) {
+    lastProbedRegistryVault = ''
+    if (effectiveIsImage.value && plausibleImageRef(form.image)) {
+      void probeImage()
+    }
   }
 })
 
@@ -1244,8 +1263,114 @@ async function loadData() {
     const online = hosts.value.filter((h) => h.status === 'online')
     if (online.length === 1) form.host_id = online[0].id
   }
+  await syncAdoptFromRoute()
   await checkGitHubStatus()
 }
+
+// ---- 接管既有 Docker 容器 / 外部 Compose 栈 ----
+const adoptPlan = ref<ContainerAdoptPlan | null>(null)
+const adoptLoading = ref(false)
+const adoptError = ref('')
+const adoptLastQueryKey = ref('')
+let adoptSeq = 0
+
+function applyAdoptPlan(plan: ContainerAdoptPlan) {
+  if (hosts.value.some((h) => h.id === plan.host_id && h.status === 'online')) {
+    form.host_id = plan.host_id
+  }
+  form.name = plan.name || ''
+  form.image = plan.image || ''
+  form.ports = plan.ports && plan.ports.length > 0
+    ? plan.ports.map((p) => ({
+        host: p.host,
+        container: p.container,
+        bind_scope: p.bind_scope === 'mesh' ? 'mesh' : 'public',
+      }))
+    : [{ host: 0, container: 0, bind_scope: 'public' }]
+  form.env_vars_text = plan.env_vars && Object.keys(plan.env_vars).length > 0
+    ? Object.entries(plan.env_vars).map(([k, v]) => `${k}=${v}`).join('\n')
+    : ''
+  form.volumes_text = plan.volumes && plan.volumes.length > 0
+    ? plan.volumes.join('\n')
+    : ''
+  if (plan.recommended_source_type === 'raw_compose' && plan.compose_content) {
+    sourceMode.value = 'compose'
+    form.compose_content = plan.compose_content
+    // Multi-container Compose stacks generate service container names; single-container
+    // promoted stacks preserve the original container name for status & purge parity.
+    form.container_name = plan.adopt_compose_project ? '' : (plan.container_name || '')
+  } else {
+    sourceMode.value = 'image'
+    form.container_name = plan.container_name || ''
+  }
+}
+
+async function runAdoptInspect(hostId: string, container: string) {
+  const seq = ++adoptSeq
+  adoptLoading.value = true
+  adoptError.value = ''
+  adoptPlan.value = null
+  try {
+    const plan = await inspectContainer(hostId, container)
+    if (seq !== adoptSeq) return
+    adoptPlan.value = plan
+    if (!plan.already_managed_app_id) {
+      applyAdoptPlan(plan)
+    }
+  } catch (e: any) {
+    if (seq !== adoptSeq) return
+    adoptError.value = e?.message || '读取主机容器配置失败'
+  } finally {
+    if (seq === adoptSeq) adoptLoading.value = false
+  }
+}
+
+async function syncAdoptFromRoute() {
+  if (route.name !== 'app-create') return
+  const qHost = typeof route.query.host_id === 'string' ? route.query.host_id.trim() : ''
+  const qAdopt = typeof route.query.adopt_container === 'string' ? route.query.adopt_container.trim() : ''
+  if (!qHost || !qAdopt) return
+  const key = `${qHost}::${qAdopt}`
+  if (key === adoptLastQueryKey.value) return
+  adoptLastQueryKey.value = key
+  await runAdoptInspect(qHost, qAdopt)
+}
+
+function exitAdoptMode() {
+  adoptSeq++
+  adoptPlan.value = null
+  adoptError.value = ''
+  adoptLoading.value = false
+  adoptLastQueryKey.value = ''
+  if (route.query.adopt_container) {
+    const nextQuery = { ...route.query }
+    delete nextQuery.adopt_container
+    router.replace({ name: 'app-create', query: nextQuery })
+  }
+}
+
+function openExistingManagedApp(appID: string, appName?: string) {
+  workspace.openTab({
+    key: `/apps/${appID}`,
+    title: `应用 ${appName || appID}`,
+    path: `/apps/${appID}`,
+    closable: true,
+    viewName: 'AppDetail',
+  })
+  router.push(`/apps/${appID}`)
+}
+
+watch(
+  () => [route.name, route.query.host_id, route.query.adopt_container],
+  () => {
+    if (route.name !== 'app-create') return
+    const qHost = typeof route.query.host_id === 'string' ? route.query.host_id.trim() : ''
+    if (qHost && hosts.value.some((h) => h.id === qHost && h.status === 'online') && !adoptPlan.value) {
+      form.host_id = qHost
+    }
+    void syncAdoptFromRoute()
+  },
+)
 
 async function checkGitHubStatus() {
   await fetchAppInstalledRepos()
@@ -1312,14 +1437,21 @@ function openGitHubAppInstallPage() {
   }
 }
 
-// 从系统设置连好/断开 GitHub App 后切回本页时刷新仓库列表。
+// 从系统设置连好/断开 GitHub App 后切回本页时刷新仓库列表；同时同步路由携带的接管参数。
 let githubActivatedOnce = false
 onActivated(() => {
   if (!githubActivatedOnce) {
     githubActivatedOnce = true
     return
   }
+  void syncAdoptFromRoute()
   void checkGitHubStatus()
+})
+
+onDeactivated(() => {
+  // Leaving the cached create view resets query dedup so clicking "纳管" again
+  // on the same container from Docker view always re-inspects live container state.
+  adoptLastQueryKey.value = ''
 })
 
 function validate(): string | null {
@@ -1511,11 +1643,19 @@ async function submit() {
       mesh_forward_entry_port: form.mesh_forward_enabled ? form.mesh_forward_entry_port ?? undefined : undefined,
       mesh_forward_target_port: form.mesh_forward_enabled ? form.mesh_forward_target_port ?? undefined : undefined,
       // Compose 模式下表单端口/env/卷/健康检查不参与部署（编排文件本身就是权威），提交时清空。
-      env_vars: isGitCompose.value ? {} : parsedEnvVars.value,
-      ports: isGitCompose.value ? [] : form.ports.filter((p) => p.host > 0 && p.container > 0),
-      volumes: isGitCompose.value ? [] : parsedVolumes.value,
-      healthcheck_url: isGitCompose.value ? '' : form.healthcheck_url.trim(),
+      env_vars: isComposeMode.value ? {} : parsedEnvVars.value,
+      ports: isComposeMode.value ? [] : form.ports.filter((p) => p.host > 0 && p.container > 0),
+      volumes: isComposeMode.value ? [] : parsedVolumes.value,
+      healthcheck_url: isComposeMode.value ? '' : form.healthcheck_url.trim(),
       container_name: form.container_name.trim() || undefined,
+      adopt_container:
+        adoptPlan.value && !adoptPlan.value.already_managed_app_id && (mode === 'image' || mode === 'compose')
+          ? adoptPlan.value.adopt_container || undefined
+          : undefined,
+      adopt_compose_project:
+        adoptPlan.value && !adoptPlan.value.already_managed_app_id && mode === 'compose'
+          ? adoptPlan.value.adopt_compose_project || undefined
+          : undefined,
     })) as AppEntity
 
     // 可选的创建时域名绑定：多域名显式证书编排见 bindDomainsWithCert
@@ -1583,6 +1723,89 @@ onMounted(loadData)
           前往配置
         </NButton>
       </NAlert>
+      <NAlert
+        v-if="adoptLoading"
+        type="info"
+        :show-icon="true"
+        style="margin-bottom: 12px"
+      >
+        <template #header>正在读取主机既有容器配置…</template>
+        正在从目标主机解析容器镜像、端口映射、挂载卷、环境变量与 Compose 编排信息，请稍候。
+      </NAlert>
+      <NAlert
+        v-else-if="adoptError"
+        type="error"
+        :show-icon="true"
+        closable
+        style="margin-bottom: 12px"
+        @close="exitAdoptMode"
+      >
+        <template #header>读取既有容器配置失败</template>
+        <div>{{ adoptError }}</div>
+        <NSpace style="margin-top: 8px">
+          <NButton
+            size="tiny"
+            secondary
+            type="error"
+            @click="() => runAdoptInspect(String(route.query.host_id || ''), String(route.query.adopt_container || ''))"
+          >
+            重试读取
+          </NButton>
+          <NButton size="tiny" quaternary @click="exitAdoptMode">退出接管，改用常规创建</NButton>
+        </NSpace>
+      </NAlert>
+      <NAlert
+        v-else-if="adoptPlan?.already_managed_app_id"
+        type="warning"
+        :show-icon="true"
+        style="margin-bottom: 12px"
+      >
+        <template #header>该容器已在应用中心纳管</template>
+        <div>
+          容器「{{ adoptPlan.container_name }}」当前已归属应用「{{ adoptPlan.already_managed_app_name || adoptPlan.already_managed_app_id }}」，无需重复接管。
+        </div>
+        <NSpace style="margin-top: 8px">
+          <NButton
+            size="tiny"
+            type="primary"
+            secondary
+            @click="openExistingManagedApp(adoptPlan.already_managed_app_id!, adoptPlan.already_managed_app_name)"
+          >
+            前往应用详情
+          </NButton>
+          <NButton size="tiny" quaternary @click="exitAdoptMode">改为创建新应用</NButton>
+        </NSpace>
+      </NAlert>
+      <NAlert
+        v-else-if="adoptPlan"
+        type="info"
+        :show-icon="true"
+        closable
+        style="margin-bottom: 12px"
+        @close="exitAdoptMode"
+      >
+        <template #header>
+          容器接管模式：{{ adoptPlan.container_name }}
+          （{{ adoptPlan.recommended_source_type === 'raw_compose' ? '已自动切换 Compose 编排' : '容器镜像模式' }}）
+        </template>
+        <div class="adopt-summary">
+          <div>
+            原容器状态：<strong>{{ adoptPlan.container_state }}</strong>
+            <span v-if="adoptPlan.adopt_compose_project"> · Compose 项目 <strong>{{ adoptPlan.adopt_compose_project }}</strong>（共 {{ adoptPlan.compose_services_count || 1 }} 个容器）</span>
+            <span v-else> · 镜像 <strong>{{ adoptPlan.image }}</strong></span>
+          </div>
+          <ul v-if="adoptPlan.promotion_reasons?.length" class="adopt-list">
+            <li v-for="(r, idx) in adoptPlan.promotion_reasons" :key="`pr-${idx}`">{{ r }}</li>
+          </ul>
+          <ul v-if="adoptPlan.warnings?.length" class="adopt-list adopt-warns">
+            <li v-for="(w, idx) in adoptPlan.warnings" :key="`w-${idx}`">{{ w }}</li>
+          </ul>
+          <div class="adopt-tip">
+            提交后将在首轮部署时短暂停机停止原容器、拉起纳管实例并保留原容器为 -prev 冷备快照；若拉起或探活失败将自动恢复原容器。
+          </div>
+        </div>
+      </NAlert>
+
       <NSpace vertical size="large">
         <!-- 部署来源 -->
         <NFormItem label="部署来源" required>
@@ -1889,6 +2112,9 @@ onMounted(loadData)
                   <div v-else-if="imageProbe.data" class="probe-bar ok">
                     <span class="probe-text">已识别镜像配置：{{ imageProbeSummary }}</span>
                     <NButton size="tiny" secondary type="primary" @click="applyImageProbe">按镜像配置填入</NButton>
+                  </div>
+                  <div v-else-if="imageProbe.error" class="probe-bar warn">
+                    {{ imageProbe.error }}（尚未首次推送时属正常，不影响创建与手动填写）
                   </div>
                 </NSpace>
                 <template #feedback>
@@ -2664,5 +2890,24 @@ onMounted(loadData)
   .probe-text {
     color: var(--text-secondary);
   }
+}
+
+.adopt-summary {
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.adopt-list {
+  margin: 4px 0 0 16px;
+  padding: 0;
+}
+
+.adopt-warns {
+  color: var(--text-warning, #d48806);
+}
+
+.adopt-tip {
+  margin-top: 4px;
+  color: var(--text-secondary);
 }
 </style>

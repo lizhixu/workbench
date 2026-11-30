@@ -55,6 +55,11 @@ type Application struct {
 	Volumes        []string          `json:"volumes,omitempty"`         // "host:container" docker -v specs
 	HealthcheckURL string            `json:"healthcheck_url,omitempty"` // e.g. "http://127.0.0.1:8080/healthz"
 	ContainerName  string            `json:"container_name,omitempty"`
+	// Takeover tracking: non-empty only when adopted from an unmanaged host
+	// container or external Compose stack. Honored exclusively before the
+	// first successful deployment (LastDeployAt.IsZero()).
+	AdoptContainer      string `json:"adopt_container,omitempty"`
+	AdoptComposeProject string `json:"adopt_compose_project,omitempty"`
 
 	// Mesh Forwarding (TCP Relay via an entry host).
 	// When enabled, an alpine/socat relay container runs on MeshForwardHostID,

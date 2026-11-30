@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, h } from 'vue'
+import { ref, computed, onActivated, onMounted, h } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   NCard,
@@ -429,6 +429,18 @@ function openDeployApp() {
   router.push(`/apps/create?host_id=${hostId}`)
 }
 
+function openAdoptContainer(containerName: string) {
+  const query = new URLSearchParams({ host_id: hostId, adopt_container: containerName }).toString()
+  workspace.openTab({
+    key: `/apps/create`,
+    title: '创建应用',
+    path: `/apps/create?${query}`,
+    closable: true,
+    viewName: 'AppCreate',
+  })
+  router.push(`/apps/create?${query}`)
+}
+
 // loadAll fetches containers + images in a single round trip via the
 // /docker/all endpoint, so the dashboard doesn't pay two sequential calls.
 // Coalesce concurrent calls so rapid clicks/tabs do not stack agent CLI scans.
@@ -485,29 +497,51 @@ async function loadAll(force = false) {
   return task
 }
 
-// watchmanAppLabel 从 docker ps 的 Labels 字段里提取 watchman.app=<appID>。
-// `docker ps --format {{json .}}` 把 Labels 渲染成逗号分隔的 key=value 字符串
-// （`watchman.app=app_xxx,...`），而非 JSON 对象，两种形态都兼容。
-function watchmanAppLabel(labels: unknown): string {
-  if (!labels) return ''
-  if (typeof labels === 'object') {
-    const v = (labels as Record<string, string>)['watchman.app']
-    return v || ''
-  }
-  if (typeof labels !== 'string') return ''
+// parseDockerLabels 统一解析 docker ps 的 Labels（支持对象、JSON 串与逗号分隔 kv 串）。
+function parseDockerLabels(labels: unknown): Record<string, string> {
+  if (!labels) return {}
+  if (typeof labels === 'object') return labels as Record<string, string>
+  if (typeof labels !== 'string') return {}
   try {
     const parsed = JSON.parse(labels)
     if (parsed && typeof parsed === 'object') {
-      return parsed['watchman.app'] || ''
+      return parsed as Record<string, string>
     }
   } catch {
     // Not JSON — fall through to the comma-separated key=value form.
   }
-  const entry = labels
-    .split(',')
-    .map((kv) => kv.trim())
-    .find((kv) => kv.startsWith('watchman.app='))
-  return entry ? entry.slice('watchman.app='.length) : ''
+  const out: Record<string, string> = {}
+  for (const part of labels.split(',')) {
+    const trimmed = part.trim()
+    const eq = trimmed.indexOf('=')
+    if (eq > 0) out[trimmed.slice(0, eq)] = trimmed.slice(eq + 1)
+  }
+  return out
+}
+
+// watchmanAppLabel 从 docker ps 的 Labels 字段里提取 watchman.app=<appID> 或
+// Watchman 自管 Compose 项目标签 com.docker.compose.project=watchman-<appID>
+// （外部用户恰巧命名为 watchman-xxx 的普通 Compose 栈不误判）。
+function watchmanAppLabel(labels: unknown): string {
+  const map = parseDockerLabels(labels)
+  if (map['watchman.app']) return map['watchman.app']
+  const proj = map['com.docker.compose.project'] || ''
+  if (proj.startsWith('watchman-')) {
+    const suffix = proj.slice('watchman-'.length)
+    if (managedApps.value.get(suffix) || suffix.startsWith('app_')) {
+      return suffix
+    }
+  }
+  return ''
+}
+
+// isSystemManagedContainer 识别系统自身托管的基础设施容器（反代、组网中继），
+// 避免误导操作员将其当作业务容器纳管。
+function isSystemManagedContainer(row: any): boolean {
+  const labels = parseDockerLabels(row.Labels)
+  if (labels['watchman.managed'] === 'proxy') return true
+  const name = containerNameStr(row)
+  return name === 'watchman-proxy-nginx' || name.startsWith('watchman-fwd-')
 }
 
 // loadManagedApps 拉一次全局应用清单，建立 watchman.app 标签 -> 应用实体的
@@ -1031,7 +1065,7 @@ const containerColumns = computed(() => [
   {
     title: '纳管状态',
     key: 'managed',
-    width: 110,
+    width: 115,
     render: (row: any) => {
       const appID = watchmanAppLabel(row.Labels)
       if (appID && managedApps.value.get(appID)) {
@@ -1040,6 +1074,9 @@ const containerColumns = computed(() => [
           { size: 'tiny', tertiary: true, type: 'info', onClick: () => openAppDetail(appID) },
           { default: () => '应用中心纳管' },
         )
+      }
+      if (isSystemManagedContainer(row)) {
+        return h(NTag, { size: 'small', type: 'info', bordered: false }, { default: () => '系统托管' })
       }
       if (appID) {
         return h(NTag, { size: 'small', type: 'warning', bordered: false }, { default: () => '纳管记录已删除' })
@@ -1050,9 +1087,12 @@ const containerColumns = computed(() => [
   {
     title: '操作',
     key: 'actions',
-    width: 280,
-    render: (row: any) =>
-      h(NSpace, { size: 4 }, {
+    width: 330,
+    render: (row: any) => {
+      const appID = watchmanAppLabel(row.Labels)
+      const isManaged = !!(appID && managedApps.value.get(appID))
+      const canAdopt = canInstall.value && !isManaged && !isSystemManagedContainer(row)
+      return h(NSpace, { size: 4 }, {
         default: () => [
           h(
             NButton,
@@ -1098,6 +1138,18 @@ const containerColumns = computed(() => [
             { size: 'tiny', quaternary: true, onClick: () => viewLogs(containerKey(row)) },
             { default: () => '日志' },
           ),
+          canAdopt
+            ? h(
+                NButton,
+                {
+                  size: 'tiny',
+                  type: 'info',
+                  quaternary: true,
+                  onClick: () => openAdoptContainer(containerKey(row)),
+                },
+                { default: () => '纳管' },
+              )
+            : null,
           h(
             NPopconfirm,
             { onPositiveClick: () => doOp('rm', containerKey(row)) },
@@ -1108,7 +1160,8 @@ const containerColumns = computed(() => [
             },
           ),
         ],
-      }),
+      })
+    },
   },
 ])
 
@@ -1194,6 +1247,15 @@ onMounted(() => {
   loadContainers()
   loadManagedApps()
   registerWorkspaceTab()
+})
+
+let dockerActivatedOnce = false
+onActivated(() => {
+  if (!dockerActivatedOnce) {
+    dockerActivatedOnce = true
+    return
+  }
+  void loadManagedApps()
 })
 </script>
 

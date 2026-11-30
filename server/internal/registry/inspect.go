@@ -77,9 +77,14 @@ type imageConfig struct {
 	} `json:"config"`
 }
 
-// Inspect probes a registry for the image's true runtime metadata without
-// pulling layers: manifest → config blob. Docker Hub references fall back to
-// configured pull-through mirrors when the primary host is unreachable.
+// InspectOptions configures optional authentication for InspectWithOptions.
+type InspectOptions struct {
+	Credentials *Credentials
+}
+
+// Inspect probes a registry anonymously for the image's true runtime metadata
+// without pulling layers: manifest → config blob. Docker Hub references fall
+// back to configured pull-through mirrors when the primary host is unreachable.
 //
 // Errors are descriptive Chinese strings suitable for surfacing in the UI;
 // callers should treat any error as "probe unavailable" and keep working
@@ -88,8 +93,30 @@ func Inspect(ctx context.Context, imageRef string) (*ImageMetadata, error) {
 	return NewClient().Inspect(ctx, imageRef)
 }
 
+// InspectWithOptions probes a registry using optional credentials (for private
+// GHCR / Harbor / Docker Hub repositories).
+func InspectWithOptions(ctx context.Context, imageRef string, opts InspectOptions) (*ImageMetadata, error) {
+	return NewClient().InspectWithOptions(ctx, imageRef, opts)
+}
+
+func scrubSecretErr(err error, creds *Credentials) error {
+	if err == nil || creds == nil || creds.Secret == "" {
+		return err
+	}
+	msg := strings.ReplaceAll(err.Error(), creds.Secret, "***")
+	if msg == err.Error() {
+		return err
+	}
+	return errors.New(msg)
+}
+
 // Inspect is the Client method backing the package-level Inspect.
 func (c *Client) Inspect(ctx context.Context, imageRef string) (*ImageMetadata, error) {
+	return c.InspectWithOptions(ctx, imageRef, InspectOptions{})
+}
+
+// InspectWithOptions probes a registry using optional credentials.
+func (c *Client) InspectWithOptions(ctx context.Context, imageRef string, opts InspectOptions) (*ImageMetadata, error) {
 	ref, err := ParseReference(imageRef)
 	if err != nil {
 		return nil, err
@@ -99,19 +126,21 @@ func (c *Client) Inspect(ctx context.Context, imageRef string) (*ImageMetadata, 
 		registries = append(registries, dockerHubMirrors...)
 	}
 	var lastErr error
-	for i, reg := range registries {
-		meta, err := c.inspectAgainst(ctx, ref, reg)
+	for _, reg := range registries {
+		// Never forward user credentials to third-party pull-through mirrors.
+		var creds *Credentials
+		if reg == ref.Registry {
+			creds = opts.Credentials
+		}
+		meta, err := c.inspectAgainst(ctx, ref, reg, creds)
 		if err == nil {
 			return meta, nil
 		}
-		lastErr = err
+		lastErr = scrubSecretErr(err, creds)
 		// Only mirror on transport/timeout failures: a definitive registry
 		// answer (not found / private) is already final.
-		if !isUnreachable(err) {
+		if !isUnreachable(lastErr) {
 			break
-		}
-		if i == 0 {
-			_ = reg // primary unreachable; fall through to mirrors
 		}
 	}
 	if lastErr != nil {
@@ -138,12 +167,12 @@ func isUnreachable(err error) bool {
 // inspectAgainst runs the probe against one concrete registry host. For the
 // Docker Hub fallback flow the reference's repository is reused verbatim
 // (mirrors serve the same docker.io path space including library/ prefix).
-func (c *Client) inspectAgainst(ctx context.Context, ref Reference, registry string) (*ImageMetadata, error) {
+func (c *Client) inspectAgainst(ctx context.Context, ref Reference, registry string, creds *Credentials) (*ImageMetadata, error) {
 	base := c.baseURL(registry)
 	manifestURL := fmt.Sprintf("%s/v2/%s/manifests/%s", base, ref.Repository, ref.Tag)
 
 	var doc manifestDoc
-	token, err := c.getJSON(ctx, manifestURL, manifestAccept, "", &doc)
+	auth, err := c.getJSON(ctx, manifestURL, manifestAccept, authState{creds: creds}, &doc)
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +186,7 @@ func (c *Client) inspectAgainst(ctx context.Context, ref Reference, registry str
 		}
 		subURL := fmt.Sprintf("%s/v2/%s/manifests/%s", base, ref.Repository, choice)
 		var sub manifestDoc
-		if _, err = c.getJSON(ctx, subURL, manifestAccept, token, &sub); err != nil {
+		if auth, err = c.getJSON(ctx, subURL, manifestAccept, auth, &sub); err != nil {
 			return nil, err
 		}
 		doc = sub
@@ -166,7 +195,7 @@ func (c *Client) inspectAgainst(ctx context.Context, ref Reference, registry str
 		return nil, fmt.Errorf("清单缺少 config 引用（可能是 OCI artifact 清单）")
 	}
 
-	cfg, err := c.fetchConfig(ctx, base, ref.Repository, doc.Config.Digest, token)
+	cfg, err := c.fetchConfig(ctx, base, ref.Repository, doc.Config.Digest, auth)
 	if err != nil {
 		return nil, err
 	}
@@ -238,14 +267,16 @@ func pickManifest(doc manifestDoc) string {
 
 // fetchConfig reads the config blob JSON, following registry redirects handled
 // by net/http (blob CDNs normally answer 307 to a signed URL).
-func (c *Client) fetchConfig(ctx context.Context, base, repo, digest, token string) (*imageConfig, error) {
+func (c *Client) fetchConfig(ctx context.Context, base, repo, digest string, auth authState) (*imageConfig, error) {
 	blobURL := fmt.Sprintf("%s/v2/%s/blobs/%s", base, repo, digest)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, blobURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	if auth.token != "" {
+		req.Header.Set("Authorization", "Bearer "+auth.token)
+	} else if auth.useBasic {
+		applyBasicCredentials(req, auth.creds, c.allowPrivateHosts)
 	}
 	resp, err := c.httpClient().Do(req)
 	if err != nil {

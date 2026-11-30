@@ -13,10 +13,17 @@ import (
 	"watchman/server/internal/repoinspect"
 )
 
-// ImageInspectFunc probes a container registry for an image's true runtime
-// metadata (exposed ports, env, cmd, volumes). Injected from router wiring so
-// handlers stay transport-agnostic.
+// ImageInspectFunc probes a container registry anonymously for an image's
+// true runtime metadata (exposed ports, env, cmd, volumes). Injected from
+// router wiring so handlers stay transport-agnostic.
 type ImageInspectFunc func(ctx context.Context, image string) (*registry.ImageMetadata, error)
+
+// ImageAuthInspectFunc probes a container registry with optional authentication
+// options (used when the operator picks a Vault registry credential).
+type ImageAuthInspectFunc func(ctx context.Context, image string, opts registry.InspectOptions) (*registry.ImageMetadata, error)
+
+// ImageVaultFunc resolves username/secret for a Vault credential ID.
+type ImageVaultFunc func(id string) (username, secret string, ok bool)
 
 // RepoInspectFunc probes a GitHub repository's checked-in deployment files
 // (docker-compose.yml / Dockerfile / .env.example) without cloning.
@@ -27,6 +34,13 @@ type RepoInspectFunc func(ctx context.Context, repoURL string, opts repoinspect.
 func (h *AppHandlers) SetProbers(image ImageInspectFunc, repo RepoInspectFunc) {
 	h.imageInspector = image
 	h.repoInspector = repo
+}
+
+// SetImageAuthProber injects the credential-aware image inspector and optional
+// Vault resolver used by POST /apps/inspect-image when registry_vault_id is set.
+func (h *AppHandlers) SetImageAuthProber(image ImageAuthInspectFunc, vaultFn ImageVaultFunc) {
+	h.imageAuthInspector = image
+	h.imageVault = vaultFn
 }
 
 // probeRateLimiter is a per-user fixed-window limiter for the metadata probe
@@ -104,7 +118,8 @@ func checkProbeRate(c *gin.Context) bool {
 
 // inspectImageReq is the payload for POST /apps/inspect-image.
 type inspectImageReq struct {
-	Image string `json:"image" binding:"required"`
+	Image           string `json:"image" binding:"required"`
+	RegistryVaultID string `json:"registry_vault_id"`
 }
 
 // inspectRepoReq is the payload for POST /apps/inspect-repo.
@@ -118,6 +133,11 @@ type inspectRepoReq struct {
 // inspectImage probes the registry for the image's config blob and returns
 // the extracted runtime metadata. Read-only and non-mutating, hence exempt
 // from the operation audit (diagnostic class, AGENTS.md §7).
+//
+// Upstream probe failures (missing tag, unauthenticated private repo, timeout)
+// are returned with HTTP 200 `{data: null, error: "..."}` rather than HTTP 502
+// so reverse proxies / CDNs (such as Cloudflare) never intercept the response
+// body and discard the Chinese diagnostic message.
 func (h *AppHandlers) inspectImage(c *gin.Context) {
 	if !requireProbeRole(c) || !checkProbeRate(c) {
 		return
@@ -132,16 +152,43 @@ func (h *AppHandlers) inspectImage(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "镜像地址为空或过长"})
 		return
 	}
-	if h.imageInspector == nil {
+	if h.imageAuthInspector == nil && h.imageInspector == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "镜像探测能力未启用"})
 		return
+	}
+	var opts registry.InspectOptions
+	vaultID := strings.TrimSpace(req.RegistryVaultID)
+	if vaultID != "" {
+		if h.imageVault == nil {
+			c.JSON(http.StatusOK, gin.H{"data": nil, "error": "获取镜像仓库凭据失败: vault 未启用"})
+			return
+		}
+		user, secret, ok := h.imageVault(vaultID)
+		if !ok {
+			c.JSON(http.StatusOK, gin.H{"data": nil, "error": "获取镜像仓库凭据失败: 所选凭据不存在"})
+			return
+		}
+		user = strings.TrimSpace(user)
+		if user == "" || secret == "" {
+			c.JSON(http.StatusOK, gin.H{"data": nil, "error": "所选镜像仓库凭据缺少用户名或密码/Token"})
+			return
+		}
+		opts.Credentials = &registry.Credentials{Username: user, Secret: secret}
 	}
 	// Bound the whole probe independent of client disconnects.
 	pctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 	defer cancel()
-	meta, err := h.imageInspector(pctx, image)
+	var (
+		meta *registry.ImageMetadata
+		err  error
+	)
+	if h.imageAuthInspector != nil {
+		meta, err = h.imageAuthInspector(pctx, image, opts)
+	} else {
+		meta, err = h.imageInspector(pctx, image)
+	}
 	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		c.JSON(http.StatusOK, gin.H{"data": nil, "error": err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": meta})
@@ -176,7 +223,7 @@ func (h *AppHandlers) inspectRepo(c *gin.Context) {
 		AuthVaultID:  strings.TrimSpace(req.AuthVaultID),
 	})
 	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		c.JSON(http.StatusOK, gin.H{"data": nil, "error": err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": meta})

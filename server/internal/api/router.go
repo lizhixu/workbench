@@ -304,6 +304,16 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 		appHandlers := apps.NewAppHandlers(reg, appStore, appEngine)
 		appHandlers.SetSettings(settingsStore)
 		appHandlers.SetProbers(registry.Inspect, repoInspector.InspectRepo)
+		var imgVaultFn apps.ImageVaultFunc
+		if vaultStore != nil {
+			imgVaultFn = func(id string) (string, string, bool) {
+				if cred, ok := vaultStore.Get(id); ok {
+					return cred.Username, cred.Secret, true
+				}
+				return "", "", false
+			}
+		}
+		appHandlers.SetImageAuthProber(registry.InspectWithOptions, imgVaultFn)
 		if aiAssistant != nil {
 			appHandlers.SetAI(func(ctx context.Context, command, stdout, stderr string, exitCode int32) (any, error) {
 				return aiAssistant.AnalyzeExecResult(ctx, command, stdout, stderr, exitCode)

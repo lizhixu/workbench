@@ -150,11 +150,11 @@ func TestFetchTokenRejectsPrivateRealm(t *testing.T) {
 	}, "")
 	c := &Client{}
 	// Literal private realm: refused before any HTTP request is attempted.
-	if _, err := c.fetchToken(context.Background(), &authChallenge{Realm: "http://10.1.2.3/token"}); err == nil {
+	if _, err := c.fetchToken(context.Background(), &authChallenge{Realm: "http://10.1.2.3/token"}, nil); err == nil {
 		t.Error("private literal realm should be refused")
 	}
 	// Hostname realm resolving to a private IP: refused as well.
-	if _, err := c.fetchToken(context.Background(), &authChallenge{Realm: "https://evil.example.com/token"}); err == nil {
+	if _, err := c.fetchToken(context.Background(), &authChallenge{Realm: "https://evil.example.com/token"}, nil); err == nil {
 		t.Error("private-resolving realm should be refused")
 	}
 }

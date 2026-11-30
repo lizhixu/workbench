@@ -150,7 +150,7 @@ func TestInspectAgainstMockSingleArch(t *testing.T) {
 
 	c := &Client{Scheme: "http", allowPrivateHosts: true} // mock server runs on loopback
 	ref := Reference{Registry: srv.Listener.Addr().String(), Repository: "xerxes-2/clewdr", Tag: "latest"}
-	meta, err := c.inspectAgainst(context.Background(), ref, ref.Registry)
+	meta, err := c.inspectAgainst(context.Background(), ref, ref.Registry, nil)
 	if err != nil {
 		t.Fatalf("inspectAgainst error: %v", err)
 	}
@@ -186,7 +186,7 @@ func TestInspectAgainstMockIndexPicksAmd64(t *testing.T) {
 
 	c := &Client{Scheme: "http", allowPrivateHosts: true} // mock server runs on loopback
 	ref := Reference{Registry: srv.Listener.Addr().String(), Repository: "xerxes-2/clewdr", Tag: "latest"}
-	meta, err := c.inspectAgainst(context.Background(), ref, ref.Registry)
+	meta, err := c.inspectAgainst(context.Background(), ref, ref.Registry, nil)
 	if err != nil {
 		t.Fatalf("inspectAgainst(index) error: %v", err)
 	}
@@ -204,8 +204,87 @@ func TestInspectNotFound(t *testing.T) {
 
 	c := &Client{Scheme: "http", allowPrivateHosts: true} // mock server runs on loopback
 	ref := Reference{Registry: srv.Listener.Addr().String(), Repository: "not/exist", Tag: "v9"}
-	_, err := c.inspectAgainst(context.Background(), ref, ref.Registry)
+	_, err := c.inspectAgainst(context.Background(), ref, ref.Registry, nil)
 	if err == nil {
 		t.Fatal("应对不存在镜像报错")
+	}
+}
+
+func TestInspectPrivateRegistryBearerAndBasic(t *testing.T) {
+	// 1. Private Bearer token server (mirrors GHCR/DockerHub private auth).
+	var bearerSrv *httptest.Server
+	bearerSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			u, p, ok := r.BasicAuth()
+			if !ok || u != "octocat" || p != "ghp_secret_123" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"token":"priv-token"}`))
+		case "/v2/octocat/app/manifests/latest":
+			if r.Header.Get("Authorization") != "Bearer priv-token" {
+				realm := "http://" + bearerSrv.Listener.Addr().String() + "/token"
+				w.Header().Set("Www-Authenticate", `Bearer realm="`+realm+`",service="ghcr.io",scope="repository:octocat/app:pull"`)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"schemaVersion":2,"config":{"digest":"sha256:cfg"}}`))
+		case "/v2/octocat/app/blobs/sha256:cfg":
+			if r.Header.Get("Authorization") != "Bearer priv-token" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"architecture":"amd64","os":"linux","config":{"ExposedPorts":{"3000/tcp":{}}}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer bearerSrv.Close()
+
+	c := &Client{Scheme: "http", allowPrivateHosts: true}
+	ref := Reference{Registry: bearerSrv.Listener.Addr().String(), Repository: "octocat/app", Tag: "latest"}
+	if _, err := c.inspectAgainst(context.Background(), ref, ref.Registry, nil); err == nil {
+		t.Fatal("匿名访问私有 Bearer 仓库应报错")
+	}
+	meta, err := c.inspectAgainst(context.Background(), ref, ref.Registry, &Credentials{
+		Username: "octocat", Secret: "ghp_secret_123",
+	})
+	if err != nil {
+		t.Fatalf("带凭据探测私有 Bearer 仓库失败: %v", err)
+	}
+	if len(meta.ExposedPorts) != 1 || meta.ExposedPorts[0] != 3000 {
+		t.Errorf("ExposedPorts = %v, want [3000]", meta.ExposedPorts)
+	}
+
+	// 2. Private Basic-auth registry.
+	basicSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !ok || u != "admin" || p != "harbor_pw" {
+			w.Header().Set("Www-Authenticate", `Basic realm="Harbor"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/v2/team/svc/manifests/v1":
+			_, _ = w.Write([]byte(`{"schemaVersion":2,"config":{"digest":"sha256:cfg2"}}`))
+		case "/v2/team/svc/blobs/sha256:cfg2":
+			_, _ = w.Write([]byte(`{"architecture":"amd64","os":"linux","config":{"ExposedPorts":{"9000/tcp":{}}}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer basicSrv.Close()
+
+	basicRef := Reference{Registry: basicSrv.Listener.Addr().String(), Repository: "team/svc", Tag: "v1"}
+	meta2, err := c.inspectAgainst(context.Background(), basicRef, basicRef.Registry, &Credentials{
+		Username: "admin", Secret: "harbor_pw",
+	})
+	if err != nil {
+		t.Fatalf("带凭据探测 Basic 仓库失败: %v", err)
+	}
+	if len(meta2.ExposedPorts) != 1 || meta2.ExposedPorts[0] != 9000 {
+		t.Errorf("Basic ExposedPorts = %v, want [9000]", meta2.ExposedPorts)
 	}
 }

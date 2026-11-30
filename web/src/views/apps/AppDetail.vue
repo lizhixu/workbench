@@ -2861,11 +2861,16 @@ const columns = computed<DataTableColumns<Deployment>>(() => [
     key: 'commit_hash',
     width: 132,
     render: (r) => {
+      // NTag 是 inline-flex + nowrap，td 默认 overflow: visible：CI/镜像
+      // 部署的 tag 可能很长（GitHub Actions 的 sha-<40 位> 不可变标签），
+      // 132px 定宽列里不截断会画出单元格、压住右侧「提交信息」列。
+      // 标签外层限宽、内部省略（DESIGN.md §9.4，同 AuditList 操作列），
+      // 完整引用由 title 悬停承载。
       if (r.commit_hash) {
-        return h(NTag, { size: 'small', bordered: false, type: 'info', class: 'mono-font' }, { default: () => r.commit_hash })
+        return h(NTag, { size: 'small', bordered: false, type: 'info', class: 'mono-font dep-version-tag', title: r.commit_hash }, { default: () => r.commit_hash })
       }
       if (r.image_ref) {
-        return h(NTag, { size: 'small', bordered: false, type: 'info', class: 'mono-font', title: r.image_ref }, { default: () => shortImageTag(r.image_ref) })
+        return h(NTag, { size: 'small', bordered: false, type: 'info', class: 'mono-font dep-version-tag', title: r.image_ref }, { default: () => shortImageTag(r.image_ref) })
       }
       return '—'
     },
@@ -5436,6 +5441,22 @@ onUnmounted(() => {
 :deep(.n-tabs .n-tab-pane) {
   height: 100%;
   min-height: 0;
+}
+
+/* 部署历史「版本 / Commit」列标签：外层限制在列宽内、内部文本省略，
+   长 tag（CI 的 sha-<40 位> 不可变标签）绝不溢出压到「提交信息」列
+   （NDataTable 的 td 默认 overflow: visible，不做约束就会画出单元格；
+   同 AuditList.vue 的 .audit-action-tag 口径，DESIGN.md §9.4）。 */
+:deep(.dep-version-tag) {
+  max-width: 100%;
+  vertical-align: middle;
+
+  .n-tag__content {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 }
 
 :deep(.n-tabs-pane-wrapper) {

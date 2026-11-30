@@ -24,9 +24,9 @@ import { useAuthStore } from '../../stores/auth'
 const props = defineProps<{
   host: Host
   /**
-   * 规格区默认是否展开；不传则默认展开。父级切换默认值时横幅回到
-   * 默认值（例如主机详情切进文件管理页签时收起、切出时展开）；同一
-   * 页签内用户手动点的展开/收起不受影响。
+   * 规格区默认是否展开；不传则默认展开（主机详情内各页签共用展开态）。
+   * 外部跳转独立 /files/:id 页时传 false 默认收起，为文件列表留出可视空间；
+   * 用户手动点的展开/收起不受同一页签内状态切换影响。
    */
   defaultExpanded?: boolean
 }>()

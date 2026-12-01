@@ -248,8 +248,16 @@ func (h *Hub) manualClient(accountID string, clog *certLogger) (*acmeClient, cry
 		log:          h.log,
 		clog:         clog,
 	}
-	if err := client.ensureAccount(accountKey); err != nil {
+	knownAccountURL := h.loadAccountURL(acc.ID, dirURL)
+	if err := client.ensureAccount(accountKey, knownAccountURL); err != nil {
 		return nil, nil, nil, fmt.Errorf("acme account (%s): %w", acc.Name, err)
+	}
+	if client.kid != "" && client.kid != knownAccountURL {
+		if err := h.saveAccountURL(acc.ID, dirURL, client.kid); err != nil {
+			if clog != nil {
+				clog.Warnf("准备账户", "缓存 ACME 账户 URL 失败（下次签发将重新定位账户）: %v", err)
+			}
+		}
 	}
 	return client, accountKey, acc, nil
 }

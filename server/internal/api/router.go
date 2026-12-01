@@ -1848,6 +1848,8 @@ func (h *handlers) sysInfoCall(hub *rpc.Hub, q *agentpb.SysInfoQuery) (int, []by
 
 // validCleanupCategories validates a cleanup request: non-empty, known
 // names only, no duplicates. The agent enforces the same allowlist.
+// "apt_cache" is a historical id kept for wire compatibility; it selects the
+// host's own package-manager cache (apt / dnf / yum) on the agent side.
 func validCleanupCategories(categories []string) error {
 	if len(categories) == 0 {
 		return fmt.Errorf("未选择清理类别")
@@ -1869,9 +1871,11 @@ func validCleanupCategories(categories []string) error {
 
 // systemCleanup executes a system cleanup on the target host. Categories are
 // validated against the agent's allowlist (apt_cache/journal/tmp_stale/
-// logs_old); unknown or empty selections are rejected before anything runs.
-// The agent runs one fixed argv per category and reports the reclaimed bytes
-// per step; a failed step does not stop the remaining steps.
+// logs_old; apt_cache is the historical id for the host's package-manager
+// cache — apt on Debian-family, dnf/yum on RHEL-family). Unknown or empty
+// selections are rejected before anything runs. The agent runs one fixed
+// argv per category and reports the reclaimed bytes per step; a failed step
+// does not stop the remaining steps.
 func (h *handlers) systemCleanup(c *gin.Context) {
 	var body struct {
 		Categories []string `json:"categories"`

@@ -302,8 +302,18 @@ func (a *acmeClient) directory() (map[string]string, error) {
 	return dir, nil
 }
 
-// ensureAccount registers or locates the ACME account for the account key.
-func (a *acmeClient) ensureAccount(accountKey crypto.Signer) error {
+// ensureAccount locates or registers the ACME account for the account key.
+//
+// EAB is a one-off registration credential, not a per-request one: GTS EAB
+// keys expire seven days after creation, so re-sending EAB on every issuance
+// turns the first renewal of any GTS account into
+// "Unknown external account binding (EAB) key" even though the account key
+// itself is registered and healthy. The client therefore remembers the
+// registered account URL (the RFC 8555 kid) in knownURL and verifies it with
+// POST-as-GET; with no cached URL it first asks the CA whether the key is
+// already registered (onlyReturnExisting, which needs no EAB) before paying
+// for a registration attempt that does require a live EAB key.
+func (a *acmeClient) ensureAccount(accountKey crypto.Signer, knownURL string) error {
 	// Fail before the network round-trip when the CA's contact policy cannot
 	// be satisfied: GTS answers "Accounts must have at least one contact."
 	// which reads as an opaque CA fault to the operator.
@@ -319,10 +329,21 @@ func (a *acmeClient) ensureAccount(accountKey crypto.Signer) error {
 	}
 	a.logStagef("准备账户", "获取 Directory 成功 (newAccount=%s, newOrder=%s)", dir["newAccount"], dir["newOrder"])
 
-	thumbprint, err := keyThumbprint(accountKey)
-	if err != nil {
-		return err
+	if knownURL != "" {
+		if err := a.useKnownAccount(knownURL, accountKey); err == nil {
+			return nil
+		} else {
+			a.warnStagef("准备账户", "已缓存的账户 URL 不可用 (%v)，改为重新定位账户", err)
+		}
 	}
+	// Some CAs (GTS in particular) validate EAB on every newAccount call,
+	// including calls that merely return an account registered earlier. Asking
+	// with onlyReturnExisting carries no EAB, so an account whose EAB key has
+	// since expired can still be reused instead of failing outright.
+	if err := a.locateExistingAccount(accountKey); err == nil {
+		return nil
+	}
+
 	payload := map[string]any{
 		"termsOfServiceAgreed": true,
 	}
@@ -352,15 +373,72 @@ func (a *acmeClient) ensureAccount(accountKey crypto.Signer) error {
 	if status/100 != 2 {
 		acmeErr := acmeError("newAccount", status, body)
 		a.warnStagef("准备账户", "ACME 账户请求被 CA 拒绝: %v", acmeErr)
-		return acmeErr
+		return explainEABError(acmeErr)
 	}
 	if location == "" {
 		return fmt.Errorf("newAccount: missing Location")
 	}
 	a.kid = location
-	_ = thumbprint
 	a.logStagef("准备账户", "ACME 账户就绪 (kid=%s)", a.kid)
 	return nil
+}
+
+// useKnownAccount revalidates a cached account URL with POST-as-GET. A 2xx
+// means the account still exists for this key, so no newAccount round-trip and
+// no EAB are needed.
+func (a *acmeClient) useKnownAccount(accountURL string, accountKey crypto.Signer) error {
+	body, _, status, err := a.jwsRequest(accountURL, nil, accountURL, accountKey, false)
+	if err != nil {
+		return err
+	}
+	if status/100 != 2 {
+		snippet := string(body)
+		if len(snippet) > 200 {
+			snippet = snippet[:200]
+		}
+		return fmt.Errorf("status %d: %s", status, snippet)
+	}
+	a.kid = accountURL
+	a.logStagef("准备账户", "复用已注册的 ACME 账户 (kid=%s)，本次签发无需 EAB", accountURL)
+	return nil
+}
+
+// locateExistingAccount asks the CA whether this account key is already
+// registered (RFC 8555 §7.3.1 onlyReturnExisting). The request carries no EAB,
+// so it succeeds even after the EAB key that originally created the account
+// has expired.
+func (a *acmeClient) locateExistingAccount(accountKey crypto.Signer) error {
+	body, location, status, err := a.jwsRequest(a.dir["newAccount"],
+		map[string]any{"onlyReturnExisting": true}, "", accountKey, true)
+	if err != nil {
+		return err
+	}
+	if status/100 != 2 {
+		a.logStagef("准备账户", "账户密钥尚未在 CA 注册 (status %d)，将使用 EAB 注册新账户", status)
+		snippet := string(body)
+		if len(snippet) > 160 {
+			snippet = snippet[:160]
+		}
+		return fmt.Errorf("account not found: status %d: %s", status, snippet)
+	}
+	if location == "" {
+		return fmt.Errorf("onlyReturnExisting: missing Location")
+	}
+	a.kid = location
+	a.logStagef("准备账户", "CA 上已存在该账户密钥对应的账户，直接复用 (kid=%s)，无需 EAB", location)
+	return nil
+}
+
+// explainEABError turns the CA's opaque EAB rejection into operator guidance.
+// GTS (and ZeroSSL) answer "Unknown external account binding (EAB) key" for
+// keys that are expired, deleted, or generated in a different environment;
+// GTS keys expire seven days after creation.
+func explainEABError(err error) error {
+	msg := strings.ToLower(err.Error())
+	if !strings.Contains(msg, "external account binding") && !strings.Contains(msg, "eab") {
+		return err
+	}
+	return fmt.Errorf("%w\n提示：EAB 凭据无效。Google Trust Services 的 EAB key 自创建起仅 7 天有效，过期、被删除，或与当前 Directory 环境（生产 / 测试）、Google Cloud 项目不匹配都会报此错误。请重新生成 EAB KID 与 HMAC Key 后更新该机构账户；若该账户此前已成功注册过，则无需更新 EAB —— 面板会复用已注册账户，只有首次注册才校验 EAB", err)
 }
 
 // obtainCertificate runs order -> authorizations -> finalize -> cert.

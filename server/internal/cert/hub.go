@@ -14,6 +14,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -458,6 +459,11 @@ func (h *Hub) PutAccount(acc *ACMEAccount) error {
 	// Never persist an obsolete directory endpoint (see legacyDirectoryURLs):
 	// the UI prefilled one in older builds and clients may still send it.
 	acc.DirectoryURL = NormalizeDirectoryURL(acc.DirectoryURL)
+	// A cached account URL is tied to the CA that issued it; switching the
+	// account to another directory must not make the client reuse the old kid.
+	if prev, ok := h.accounts[acc.ID]; ok && NormalizeDirectoryURL(prev.DirectoryURL) != acc.DirectoryURL {
+		_ = os.Remove(h.acmeAccountURLPath(acc.ID))
+	}
 	// If set as default, clear previous defaults
 	if acc.IsDefault {
 		for _, a := range h.accounts {
@@ -477,6 +483,7 @@ func (h *Hub) DeleteAccount(id string) error {
 	}
 	delete(h.accounts, id)
 	_ = os.Remove(filepath.Join(h.dir, "acme-account-"+id+".key"))
+	_ = os.Remove(h.acmeAccountURLPath(id))
 	return h.saveAccountsLocked()
 }
 
@@ -943,8 +950,14 @@ func (h *Hub) issueACME(acc *ACMEAccount, identifiers []string, ch ChallengePref
 		}
 		return nil, nil, time.Time{}, time.Time{}, "", fmt.Errorf("account key: %w", err)
 	}
-	if err := acmeClient.ensureAccount(accountKey); err != nil {
+	knownAccountURL := h.loadAccountURL(acc.ID, dirURL)
+	if err := acmeClient.ensureAccount(accountKey, knownAccountURL); err != nil {
 		return nil, nil, time.Time{}, time.Time{}, "", fmt.Errorf("acme account (%s): %w", acc.Name, err)
+	}
+	if acmeClient.kid != "" && acmeClient.kid != knownAccountURL {
+		if err := h.saveAccountURL(acc.ID, dirURL, acmeClient.kid); err != nil && clog != nil {
+			clog.Warnf("准备账户", "缓存 ACME 账户 URL 失败（下次签发将重新定位账户）: %v", err)
+		}
 	}
 
 	// Install the serving-host forward vhost for the challenge window: the
@@ -1685,6 +1698,65 @@ func (h *Hub) renewExpiring() {
 			h.log.Warn("certificate renewal failed", "id", c.ID, "err", err)
 		}
 	}
+}
+
+// acmeAccountURLPath is where the registered ACME account URL (the RFC 8555
+// kid) is cached for an account id. The key file next to it holds the account
+// private key; the URL is the piece that lets later issuances skip
+// newAccount — and with it the EAB credential, which GTS expires after 7 days.
+func (h *Hub) acmeAccountURLPath(accountID string) string {
+	name := "acme-account.account.json"
+	if accountID != "" {
+		name = "acme-account-" + accountID + ".account.json"
+	}
+	return filepath.Join(h.dir, name)
+}
+
+// acmeAccountURL is the on-disk shape of the cache: the URL is only valid for
+// the CA directory it was registered at, so the directory is stored alongside
+// it and re-checked on every load (an account pointed at another CA must not
+// reuse the old kid).
+type acmeAccountURL struct {
+	DirectoryURL string `json:"directory_url"`
+	AccountURL   string `json:"account_url"`
+}
+
+// loadAccountURL returns the cached account URL, or "" when there is none or
+// it belongs to another directory.
+func (h *Hub) loadAccountURL(accountID, directoryURL string) string {
+	b, err := os.ReadFile(h.acmeAccountURLPath(accountID))
+	if err != nil {
+		return ""
+	}
+	var cached acmeAccountURL
+	if err := json.Unmarshal(b, &cached); err != nil {
+		return ""
+	}
+	if !strings.HasPrefix(cached.AccountURL, "https://") && !strings.HasPrefix(cached.AccountURL, "http://") {
+		return ""
+	}
+	if NormalizeDirectoryURL(cached.DirectoryURL) != NormalizeDirectoryURL(directoryURL) {
+		return ""
+	}
+	return cached.AccountURL
+}
+
+// saveAccountURL caches the account URL after a successful locate/register so
+// the next issuance can reuse it without EAB.
+func (h *Hub) saveAccountURL(accountID, directoryURL, accountURL string) error {
+	if accountURL == "" {
+		return nil
+	}
+	b, err := marshalJSON(acmeAccountURL{DirectoryURL: NormalizeDirectoryURL(directoryURL), AccountURL: accountURL})
+	if err != nil {
+		return err
+	}
+	path := h.acmeAccountURLPath(accountID)
+	tmp := path + fmt.Sprintf(".tmp.%d", time.Now().UnixNano())
+	if err := os.WriteFile(tmp, b, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // loadOrCreateAccountKey maintains a private key per ACME account.

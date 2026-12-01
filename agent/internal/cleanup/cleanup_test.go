@@ -53,21 +53,28 @@ func TestParseJournalUsage(t *testing.T) {
 	}
 }
 
-func TestIsDebianLike(t *testing.T) {
+func TestDetectFamily(t *testing.T) {
 	cases := []struct {
 		body string
-		want bool
+		want string
 	}{
-		{"ID=debian\nVERSION_ID=\"12\"\n", true},
-		{"ID=ubuntu\nID_LIKE=debian\n", true},
-		{"ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n", true},
-		{"ID=arch\n", false},
-		{"ID=centos\nID_LIKE=\"rhel fedora\"\n", false},
-		{"", false},
+		{"ID=debian\nVERSION_ID=\"12\"\n", familyDebian},
+		{"ID=ubuntu\nID_LIKE=debian\n", familyDebian},
+		{"ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n", familyDebian},
+		{"ID=centos\nID_LIKE=\"rhel fedora\"\nVERSION_ID=\"7\"\n", familyRHEL},
+		{"ID=rhel\nVERSION_ID=\"9.4\"\n", familyRHEL},
+		{"ID=rocky\nID_LIKE=\"rhel centos fedora\"\n", familyRHEL},
+		{"ID=almalinux\nID_LIKE=\"rhel centos fedora\"\n", familyRHEL},
+		{"ID=fedora\nVERSION_ID=41\n", familyRHEL},
+		{"ID=alinux\nID_LIKE=\"centos\"\n", familyRHEL},
+		{"ID=amzn\nID_LIKE=\"fedora\"\n", familyRHEL},
+		{"ID=euleros\nID_LIKE=\"rhel fedora\"\n", familyRHEL},
+		{"ID=arch\n", ""},
+		{"", ""},
 	}
 	for _, tc := range cases {
-		if got := isDebianLike(tc.body); got != tc.want {
-			t.Errorf("isDebianLike(%q) = %v, 想要 %v", tc.body, got, tc.want)
+		if got := detectFamily(tc.body); got != tc.want {
+			t.Errorf("detectFamily(%q) = %q, 想要 %q", tc.body, got, tc.want)
 		}
 	}
 	if got := osID("ID=ubuntu\nID_LIKE=debian\n"); got != "ubuntu" {
@@ -76,27 +83,45 @@ func TestIsDebianLike(t *testing.T) {
 }
 
 func TestExecuteArgv(t *testing.T) {
+	ctx := context.Background()
+	fr := &fakeRunner{}
 	cases := []struct {
-		name string
-		want string
+		family string
+		name   string
+		want   string
 	}{
-		{"apt_cache", "apt-get clean"},
-		{"journal", "journalctl --vacuum-size=500M --vacuum-time=7d"},
-		{"logs_old", "find /var/log -type f -name *.gz -mtime +30 -delete"},
+		{familyDebian, "apt_cache", "apt-get clean"},
+		{familyRHEL, "apt_cache", "dnf clean all"},
+		{familyDebian, "journal", "journalctl --vacuum-size=500M --vacuum-time=7d"},
+		{familyDebian, "logs_old", "find /var/log -type f -name *.gz -mtime +30 -delete"},
 	}
 	for _, tc := range cases {
-		argv, ok := executeArgv(tc.name)
-		if !ok {
-			t.Errorf("executeArgv(%q) 应被接受", tc.name)
+		argv, err := executeArgv(ctx, fr.run, tc.family, tc.name)
+		if err != nil {
+			t.Errorf("executeArgv(%q, %q) 应被接受：%v", tc.family, tc.name, err)
 			continue
 		}
 		if strings.Join(argv, " ") != tc.want {
-			t.Errorf("executeArgv(%q) = %q, 想要 %q", tc.name, strings.Join(argv, " "), tc.want)
+			t.Errorf("executeArgv(%q, %q) = %q, 想要 %q", tc.family, tc.name, strings.Join(argv, " "), tc.want)
 		}
 	}
+	// 无 dnf 的老 RHEL（CentOS 7）回退 yum。
+	yumOnly := &fakeRunner{fail: map[string]error{"test -x /usr/bin/dnf": errors.New("exit status 1")}}
+	argv, err := executeArgv(ctx, yumOnly.run, familyRHEL, "apt_cache")
+	if err != nil || strings.Join(argv, " ") != "yum clean all" {
+		t.Errorf("仅 yum 时应回退 yum clean all，实际 %q, %v", strings.Join(argv, " "), err)
+	}
+	// 两个包管理器都没有：明确失败，不猜命令。
+	none := &fakeRunner{fail: map[string]error{
+		"test -x /usr/bin/dnf": errors.New("exit status 1"),
+		"test -x /usr/bin/yum": errors.New("exit status 1"),
+	}}
+	if _, err := executeArgv(ctx, none.run, familyRHEL, "apt_cache"); err == nil {
+		t.Error("dnf/yum 都不存在时应失败")
+	}
 	// tmp_stale 的 argv 含 systemd 私有目录排除，单独断言关键片段。
-	argv, ok := executeArgv("tmp_stale")
-	if !ok {
+	argv, err = executeArgv(ctx, fr.run, familyRHEL, "tmp_stale")
+	if err != nil {
 		t.Fatal("executeArgv(tmp_stale) 应被接受")
 	}
 	joined := strings.Join(argv, " ")
@@ -110,7 +135,7 @@ func TestExecuteArgv(t *testing.T) {
 			t.Errorf("executeArgv(tmp_stale) = %q, 缺少 %q", joined, want)
 		}
 	}
-	if _, ok := executeArgv("autoremove"); ok {
+	if _, err := executeArgv(ctx, fr.run, familyDebian, "autoremove"); err == nil {
 		t.Error("executeArgv(autoremove) 不应在 v1 类别里")
 	}
 }
@@ -146,18 +171,18 @@ func TestMeasureReclaimable(t *testing.T) {
 		},
 	}}
 	ctx := context.Background()
-	if got, err := measureReclaimable(ctx, fr.run, "apt_cache"); err != nil || got != 12345 {
+	if got, err := measureReclaimable(ctx, fr.run, familyDebian, "apt_cache"); err != nil || got != 12345 {
 		t.Errorf("apt_cache = %d, %v, 想要 12345", got, err)
 	}
 	// journal 预览是下界：1.2G - 500M。
-	if got, err := measureReclaimable(ctx, fr.run, "journal"); err != nil || got != 1288490188-500*1024*1024 {
+	if got, err := measureReclaimable(ctx, fr.run, familyDebian, "journal"); err != nil || got != 1288490188-500*1024*1024 {
 		t.Errorf("journal = %d, %v, 想要 %d", got, err, 1288490188-500*1024*1024)
 	}
 	// 100M 低于 500M 上限，可回收为 0。
-	if got, err := measureReclaimable(ctx, fr.run, "journal"); err != nil || got != 0 {
+	if got, err := measureReclaimable(ctx, fr.run, familyDebian, "journal"); err != nil || got != 0 {
 		t.Errorf("journal 小用量 = %d, %v, 想要 0", got, err)
 	}
-	if _, err := measureReclaimable(ctx, fr.run, "nope"); err == nil {
+	if _, err := measureReclaimable(ctx, fr.run, familyDebian, "nope"); err == nil {
 		t.Error("未知类别应失败")
 	}
 }
@@ -167,12 +192,58 @@ func TestMeasureTmpAndLogs(t *testing.T) {
 	ctx := context.Background()
 	// find 的 -printf 输出按行求和；空输出为 0。
 	fr.seq[strings.Join(tmpFindArgs("-printf", "%s\n"), " ")] = [][]byte{[]byte("100\n200\n")}
-	if got, err := measureCurrent(ctx, fr.run, "tmp_stale"); err != nil || got != 300 {
+	if got, err := measureCurrent(ctx, fr.run, familyDebian, "tmp_stale"); err != nil || got != 300 {
 		t.Errorf("tmp_stale = %d, %v, 想要 300", got, err)
 	}
 	fr.seq[strings.Join(logsFindArgs("-printf", "%s\n"), " ")] = [][]byte{[]byte("")}
-	if got, err := measureCurrent(ctx, fr.run, "logs_old"); err != nil || got != 0 {
+	if got, err := measureCurrent(ctx, fr.run, familyDebian, "logs_old"); err != nil || got != 0 {
 		t.Errorf("logs_old 空 = %d, %v, 想要 0", got, err)
+	}
+}
+
+func TestMeasurePkgCacheByFamily(t *testing.T) {
+	ctx := context.Background()
+	// Debian：apt archives 目录大小。
+	deb := &fakeRunner{seq: map[string][][]byte{
+		"du -sb /var/cache/apt/archives": {[]byte("1024\t/var/cache/apt/archives\n")},
+	}}
+	if got, err := measureCurrent(ctx, deb.run, familyDebian, "apt_cache"); err != nil || got != 1024 {
+		t.Errorf("debian pkg cache = %d, %v, 想要 1024", got, err)
+	}
+	// RHEL：dnf4 的 /var/cache/dnf 与 dnf5 的 /var/cache/libdnf5 都量，求和。
+	rhel := &fakeRunner{seq: map[string][][]byte{
+		"du -sb /var/cache/dnf":     {[]byte("2048\t/var/cache/dnf\n")},
+		"du -sb /var/cache/libdnf5": {[]byte("1024\t/var/cache/libdnf5\n")},
+	}}
+	if got, err := measureCurrent(ctx, rhel.run, familyRHEL, "apt_cache"); err != nil || got != 3072 {
+		t.Errorf("rhel pkg cache = %d, %v, 想要 3072", got, err)
+	}
+	// 只有 yum 的老 RHEL：量 /var/cache/yum。
+	yumOnly := &fakeRunner{
+		seq:  map[string][][]byte{"du -sb /var/cache/yum": {[]byte("4096\t/var/cache/yum\n")}},
+		fail: map[string]error{"test -x /usr/bin/dnf": errors.New("exit status 1")},
+	}
+	if got, err := measureCurrent(ctx, yumOnly.run, familyRHEL, "apt_cache"); err != nil || got != 4096 {
+		t.Errorf("yum pkg cache = %d, %v, 想要 4096", got, err)
+	}
+	// 缓存目录不存在（新装机器从未下过包）：算 0，不报错。
+	empty := &fakeRunner{
+		seq: map[string][][]byte{},
+		fail: map[string]error{
+			"test -d /var/cache/dnf":     errors.New("exit status 1"),
+			"test -d /var/cache/libdnf5": errors.New("exit status 1"),
+		},
+	}
+	if got, err := measureCurrent(ctx, empty.run, familyRHEL, "apt_cache"); err != nil || got != 0 {
+		t.Errorf("缺失缓存目录 = %d, %v, 想要 0", got, err)
+	}
+	// dnf/yum 都不存在：measure 直接失败（该行预览显示错误）。
+	none := &fakeRunner{fail: map[string]error{
+		"test -x /usr/bin/dnf": errors.New("exit status 1"),
+		"test -x /usr/bin/yum": errors.New("exit status 1"),
+	}}
+	if _, err := measureCurrent(ctx, none.run, familyRHEL, "apt_cache"); err == nil {
+		t.Error("dnf/yum 都不存在时应失败")
 	}
 }
 
@@ -295,6 +366,58 @@ func TestManagerHandleRejects(t *testing.T) {
 	}
 }
 
+func TestManagerHandleRHEL(t *testing.T) {
+	fr := &fakeRunner{
+		seq: map[string][][]byte{
+			"du -sb /var/cache/dnf": {[]byte("5000\t/var/cache/dnf\n"), []byte("100\t/var/cache/dnf\n")},
+		},
+		fail: map[string]error{"test -d /var/cache/libdnf5": errors.New("exit status 1")},
+	}
+	m, s := newTestManager(fr, "ID=centos\nID_LIKE=\"rhel fedora\"\nVERSION_ID=\"7\"\n")
+	m.Handle(&agentpb.CleanupRequest{CleanupId: "c1", Categories: []string{"apt_cache"}})
+	ev := lastCleanupEvent(t, s)
+	if !ev.GetOk() {
+		t.Fatalf("RHEL 清理应成功，实际 error=%q", ev.GetError())
+	}
+	var payload struct {
+		Steps []stepResult `json:"steps"`
+	}
+	if err := json.Unmarshal(ev.GetPayloadJson(), &payload); err != nil {
+		t.Fatalf("payload 解析失败：%v", err)
+	}
+	if len(payload.Steps) != 1 || !payload.Steps[0].OK || payload.Steps[0].Reclaimed != 4900 {
+		t.Errorf("RHEL 步骤结果不符合预期：%+v", payload.Steps)
+	}
+	if !strings.Contains(strings.Join(fr.calls, "\n"), "dnf clean all") {
+		t.Errorf("应执行 dnf clean all，实际调用：\n%s", strings.Join(fr.calls, "\n"))
+	}
+}
+
+func TestManagerHandleRHELWithoutPkgManager(t *testing.T) {
+	fr := &fakeRunner{fail: map[string]error{
+		"test -x /usr/bin/dnf": errors.New("exit status 1"),
+		"test -x /usr/bin/yum": errors.New("exit status 1"),
+	}}
+	m, s := newTestManager(fr, "ID=rocky\n")
+	m.Handle(&agentpb.CleanupRequest{CleanupId: "c1", Categories: []string{"apt_cache"}})
+	ev := lastCleanupEvent(t, s)
+	if !ev.GetOk() {
+		t.Fatalf("单步失败不应让整个请求失败，实际 error=%q", ev.GetError())
+	}
+	var payload struct {
+		Steps []stepResult `json:"steps"`
+	}
+	if err := json.Unmarshal(ev.GetPayloadJson(), &payload); err != nil {
+		t.Fatalf("payload 解析失败：%v", err)
+	}
+	if len(payload.Steps) != 1 || payload.Steps[0].OK {
+		t.Fatalf("缺少包管理器时该步应失败：%+v", payload.Steps)
+	}
+	if !strings.Contains(payload.Steps[0].Error, "dnf") {
+		t.Errorf("错误文案应说明 dnf/yum 缺失，实际 %q", payload.Steps[0].Error)
+	}
+}
+
 func TestManagerHandleStepFailureDoesNotStopOthers(t *testing.T) {
 	fr := &fakeRunner{
 		seq: map[string][][]byte{
@@ -359,5 +482,30 @@ func TestPreview(t *testing.T) {
 	}
 	if res.Supported || res.OS != "arch" {
 		t.Errorf("Arch Preview 应为 supported=false，实际 %+v", res)
+	}
+	// RHEL 系：supported=true，缓存行按 dnf/yum 口径展示。
+	rhel := &fakeRunner{
+		seq: map[string][][]byte{
+			"du -sb /var/cache/dnf":   {[]byte("2048\t/var/cache/dnf\n")},
+			"journalctl --disk-usage": {[]byte("Archived and active journals take up 100M in the file system.\n")},
+		},
+		fail: map[string]error{"test -d /var/cache/libdnf5": errors.New("exit status 1")},
+	}
+	rhel.seq[tmpKey] = [][]byte{[]byte("400\n")}
+	rhel.seq[logsKey] = [][]byte{[]byte("")}
+	payload, err = Preview(ctx, rhel.run, func() (string, error) {
+		return "ID=rocky\nID_LIKE=\"rhel centos fedora\"\n", nil
+	})
+	if err != nil {
+		t.Fatalf("Preview RHEL 不应报错：%v", err)
+	}
+	if err := json.Unmarshal(payload, &res); err != nil {
+		t.Fatalf("Preview 解析失败：%v", err)
+	}
+	if !res.Supported || res.OS != "rocky" {
+		t.Errorf("Rocky Preview 应 supported=true，实际 %+v", res)
+	}
+	if res.Categories[0].Name != "apt_cache" || res.Categories[0].Title != "DNF/YUM 缓存" || res.Categories[0].Reclaimable != 2048 {
+		t.Errorf("RHEL 缓存行不符合预期：%+v", res.Categories[0])
 	}
 }

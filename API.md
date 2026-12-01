@@ -50,7 +50,7 @@
 | PUT | `/hosts/:id/docker/mirrors` | 更新 `registry-mirrors` 并 reload daemon |
 | POST | `/hosts/:id/docker/:op` | Body `{container, image, args_json?}`。写操作记审计，`rm` / `rmi` / `prune` 为 high risk；`pull` / `run` 下发超时 5 分钟 |
 | POST | `/hosts/:id/docker/install-script` | 一键安装 Docker（服务端内置官方脚本，前端 330 秒超时） |
-| POST | `/hosts/:id/system-cleanup` | 系统清理执行。hostWrite 角色，高危审计，5 分钟超时 |
+| POST | `/hosts/:id/system-cleanup` | 系统清理执行。hostWrite 角色，高危审计，5 分钟超时。`categories` 为 `apt_cache/journal/tmp_stale/logs_old`（`apt_cache` 按发行版执行 apt 或 dnf/yum 缓存清理），支持 Debian/Ubuntu 与 RHEL 系，其余系统由 Agent 返回不支持 |
 
 ## 系统状态
 

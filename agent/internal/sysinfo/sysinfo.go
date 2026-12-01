@@ -58,7 +58,7 @@ func (m *Manager) Handle(q *agentpb.SysInfoQuery) {
 	case "osinfo":
 		payload, err = m.osInfo()
 	case "cleanup":
-		// 系统清理预览：每类可回收量。非 Debian 系返回 supported:false
+		// 系统清理预览：每类可回收量。不支持的发行版返回 supported:false
 		// 而不是报错，前端据此显示「当前系统不支持」。
 		payload, err = cleanup.PreviewDefault(context.Background())
 	case "kill":

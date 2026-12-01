@@ -159,8 +159,8 @@ func (h *Handlers) createAccount(c *gin.Context) {
 		ProviderID:   req.ProviderID,
 		DirectoryURL: strings.TrimSpace(req.DirectoryURL),
 		Email:        strings.TrimSpace(req.Email),
-		EABKeyID:     strings.TrimSpace(req.EABKeyID),
-		EABHMACKey:   strings.TrimSpace(req.EABHMACKey),
+		EABKeyID:     NormalizeEABKeyID(req.EABKeyID),
+		EABHMACKey:   NormalizeEABHMACKey(req.EABHMACKey),
 		IsDefault:    req.IsDefault,
 	}
 	// 校验用规范化后的地址，与 PutAccount 落盘的官方地址保持一致：
@@ -193,10 +193,10 @@ func (h *Handlers) updateAccount(c *gin.Context) {
 	old.ProviderID = req.ProviderID
 	old.DirectoryURL = strings.TrimSpace(req.DirectoryURL)
 	old.Email = strings.TrimSpace(req.Email)
-	old.EABKeyID = strings.TrimSpace(req.EABKeyID)
+	old.EABKeyID = NormalizeEABKeyID(req.EABKeyID)
 	// Only overwrite HMAC key if a new one is supplied
 	if req.EABHMACKey != "" && !strings.Contains(req.EABHMACKey, "••") {
-		old.EABHMACKey = strings.TrimSpace(req.EABHMACKey)
+		old.EABHMACKey = NormalizeEABHMACKey(req.EABHMACKey)
 	}
 	old.IsDefault = req.IsDefault
 	if err := ValidateAccountContact(NormalizeDirectoryURL(old.DirectoryURL), old.Email); err != nil {

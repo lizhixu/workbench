@@ -4,8 +4,9 @@
 // before/after measurement for the reclaimed amount).
 //
 // Categories are fixed and validated on both ends; no user-supplied path
-// ever reaches a command line. Only Debian-family hosts are supported
-// (apt + journalctl); other systems report unsupported instead of running.
+// ever reaches a command line. Debian-family hosts clean the apt archive
+// (apt-get clean), RHEL-family hosts clean the dnf/yum cache; other systems
+// report unsupported instead of running anything.
 package cleanup
 
 import (
@@ -51,10 +52,29 @@ type Category struct {
 	Desc  string `json:"desc"`
 }
 
-// Categories lists the v1 categories in display order.
-func Categories() []Category {
+// 支持的发行版族。
+const (
+	familyDebian = "debian"
+	familyRHEL   = "rhel"
+)
+
+// catPkgCache 是历史 ID：语义为「各发行版的包管理器缓存」（Debian 系 apt，
+// RHEL 系 dnf/yum）。改名会破坏老面板/老 Agent 的协议兼容，故保持原 ID。
+const catPkgCache = "apt_cache"
+
+func categoryNames() []string {
+	return []string{catPkgCache, "journal", "tmp_stale", "logs_old"}
+}
+
+// Categories lists the categories in display order. Titles/descriptions are
+// family-specific so the preview never says "APT" on a CentOS host.
+func Categories(family string) []Category {
+	pkgTitle, pkgDesc := "APT 缓存", "apt-get clean，清理 /var/cache/apt/archives 下的安装包缓存"
+	if family == familyRHEL {
+		pkgTitle, pkgDesc = "DNF/YUM 缓存", "dnf clean all（无 dnf 时 yum clean all），清理 /var/cache/dnf、/var/cache/libdnf5 或 /var/cache/yum 下的安装包缓存"
+	}
 	return []Category{
-		{Name: "apt_cache", Title: "APT 缓存", Desc: "apt-get clean，清理 /var/cache/apt/archives 下的安装包缓存"},
+		{Name: catPkgCache, Title: pkgTitle, Desc: pkgDesc},
 		{Name: "journal", Title: "journal 日志", Desc: "journalctl vacuum，保留最近 7 天且总量不超过 500MB"},
 		{Name: "tmp_stale", Title: "临时文件", Desc: "/tmp 与 /var/tmp 中 10 天未访问的普通文件"},
 		{Name: "logs_old", Title: "旧日志", Desc: "/var/log 中 30 天以上的压缩日志（.gz）"},
@@ -62,8 +82,8 @@ func Categories() []Category {
 }
 
 func validCategory(name string) bool {
-	for _, c := range Categories() {
-		if c.Name == name {
+	for _, c := range categoryNames() {
+		if c == name {
 			return true
 		}
 	}
@@ -75,43 +95,55 @@ const (
 	journalKeepSize = 500 * 1024 * 1024
 )
 
-// isDebianLike reports whether an /etc/os-release body belongs to the
-// Debian family (Debian itself, Ubuntu, or anything declaring ID_LIKE=debian).
-func isDebianLike(body string) bool {
+// osReleaseKV parses the KEY=VALUE lines of /etc/os-release (values may be
+// quoted; comments and blank lines are ignored).
+func osReleaseKV(body string) map[string]string {
+	kv := make(map[string]string)
 	for _, line := range strings.Split(body, "\n") {
-		kv := strings.SplitN(line, "=", 2)
-		if len(kv) != 2 {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		v := strings.Trim(strings.TrimSpace(kv[1]), `"'`)
-		switch strings.TrimSpace(kv[0]) {
-		case "ID":
-			if v == "debian" || v == "ubuntu" {
-				return true
-			}
-		case "ID_LIKE":
-			for _, f := range strings.Fields(v) {
-				if f == "debian" {
-					return true
-				}
-			}
+		parts := strings.SplitN(line, "=", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		kv[strings.TrimSpace(parts[0])] = strings.Trim(strings.TrimSpace(parts[1]), `"'`)
+	}
+	return kv
+}
+
+// detectFamily classifies an /etc/os-release body into a supported family:
+// familyDebian (apt), familyRHEL (dnf/yum), or "" for anything else.
+// ID wins over ID_LIKE so a re-badged derivative keeps its real manager.
+func detectFamily(body string) string {
+	kv := osReleaseKV(body)
+	id := strings.ToLower(kv["ID"])
+	if id == "debian" || id == "ubuntu" {
+		return familyDebian
+	}
+	like := strings.Fields(strings.ToLower(kv["ID_LIKE"]))
+	for _, f := range like {
+		if f == "debian" {
+			return familyDebian
 		}
 	}
-	return false
+	switch id {
+	case "rhel", "centos", "fedora", "rocky", "almalinux", "ol", "amzn",
+		"alinux", "anolis", "cloudlinux", "scientific", "openeuler", "euleros", "tencentos":
+		return familyRHEL
+	}
+	for _, f := range like {
+		if f == "rhel" || f == "centos" || f == "fedora" {
+			return familyRHEL
+		}
+	}
+	return ""
 }
 
 // osID extracts the ID= value for display ("debian", "ubuntu", ...).
 func osID(body string) string {
-	for _, line := range strings.Split(body, "\n") {
-		kv := strings.SplitN(line, "=", 2)
-		if len(kv) != 2 {
-			continue
-		}
-		if strings.TrimSpace(kv[0]) == "ID" {
-			return strings.Trim(strings.TrimSpace(kv[1]), `"'`)
-		}
-	}
-	return ""
+	return osReleaseKV(body)["ID"]
 }
 
 var sizeRe = regexp.MustCompile(`^([0-9]+(?:\.[0-9]+)?)\s*([KMGT]i?B?)?$`)
@@ -198,23 +230,90 @@ func sumFindSizes(ctx context.Context, run Runner, argv []string) (int64, error)
 	return total, nil
 }
 
+// pkgCachePlan is the package-manager cache clean for one host: the
+// directories measured by the preview and the fixed argv that clears them.
+type pkgCachePlan struct {
+	dirs []string
+	argv []string
+}
+
+// resolvePkgCache picks the package manager cache for a family. RHEL-family
+// hosts prefer dnf and fall back to yum (CentOS/RHEL 7 era); existence is
+// probed with `test` so nothing is shell-interpreted.
+func resolvePkgCache(ctx context.Context, run Runner, family string) (pkgCachePlan, error) {
+	switch family {
+	case familyDebian:
+		return pkgCachePlan{
+			dirs: []string{"/var/cache/apt/archives"},
+			argv: []string{"apt-get", "clean"},
+		}, nil
+	case familyRHEL:
+		candidates := []struct {
+			bin  string
+			plan pkgCachePlan
+		}{
+			// dnf4 用 /var/cache/dnf，dnf5（RHEL 10 / Fedora 41+）用
+			// /var/cache/libdnf5；两个都量，避免 dnf5 主机预览恒为 0。
+			{"/usr/bin/dnf", pkgCachePlan{
+				dirs: []string{"/var/cache/dnf", "/var/cache/libdnf5"},
+				argv: []string{"dnf", "clean", "all"},
+			}},
+			{"/usr/bin/yum", pkgCachePlan{dirs: []string{"/var/cache/yum"}, argv: []string{"yum", "clean", "all"}}},
+		}
+		for _, c := range candidates {
+			if _, err := run(ctx, "test", "-x", c.bin); err == nil {
+				return c.plan, nil
+			}
+		}
+		return pkgCachePlan{}, fmt.Errorf("未找到 dnf 或 yum")
+	}
+	return pkgCachePlan{}, fmt.Errorf("不支持的发行版")
+}
+
+// duBytes returns `du -sb <path>` in bytes.
+func duBytes(ctx context.Context, run Runner, path string) (int64, error) {
+	out, err := run(ctx, "du", "-sb", path)
+	if err != nil {
+		return 0, fmt.Errorf("du %s 失败: %w", path, err)
+	}
+	f := strings.Fields(string(out))
+	if len(f) == 0 {
+		return 0, fmt.Errorf("du 输出为空")
+	}
+	n, err := strconv.ParseInt(f[0], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("du 输出无法解析：%q", f[0])
+	}
+	return n, nil
+}
+
 // measureCurrent returns the current on-disk size backing one category.
-func measureCurrent(ctx context.Context, run Runner, name string) (int64, error) {
+func measureCurrent(ctx context.Context, run Runner, family, name string) (int64, error) {
 	switch name {
-	case "apt_cache":
-		out, err := run(ctx, "du", "-sb", "/var/cache/apt/archives")
+	case catPkgCache:
+		plan, err := resolvePkgCache(ctx, run, family)
 		if err != nil {
-			return 0, fmt.Errorf("du apt 缓存失败: %w", err)
+			return 0, err
 		}
-		f := strings.Fields(string(out))
-		if len(f) == 0 {
-			return 0, fmt.Errorf("du 输出为空")
+		var total int64
+		var found bool
+		for _, dir := range plan.dirs {
+			// Cache directories are optional (a fresh host may never have
+			// downloaded a package): a missing directory measures as 0.
+			if _, statErr := run(ctx, "test", "-d", dir); statErr != nil {
+				continue
+			}
+			n, err := duBytes(ctx, run, dir)
+			if err != nil {
+				return 0, err
+			}
+			total += n
+			found = true
 		}
-		n, err := strconv.ParseInt(f[0], 10, 64)
-		if err != nil {
-			return 0, fmt.Errorf("du 输出无法解析：%q", f[0])
+		if !found {
+			return 0, nil
 		}
-		return n, nil
+		return total, nil
 	case "journal":
 		out, err := run(ctx, "journalctl", "--disk-usage")
 		if err != nil {
@@ -233,8 +332,8 @@ func measureCurrent(ctx context.Context, run Runner, name string) (int64, error)
 // category. Only journal differs from current size: vacuum applies both
 // the 7-day and the 500MB cap, so the preview is a lower bound — the real
 // run can free more, never less, than this number.
-func measureReclaimable(ctx context.Context, run Runner, name string) (int64, error) {
-	cur, err := measureCurrent(ctx, run, name)
+func measureReclaimable(ctx context.Context, run Runner, family, name string) (int64, error) {
+	cur, err := measureCurrent(ctx, run, family, name)
 	if err != nil {
 		return 0, err
 	}
@@ -248,19 +347,24 @@ func measureReclaimable(ctx context.Context, run Runner, name string) (int64, er
 }
 
 // executeArgv returns the fixed argv for one category: [binary, args...].
-// Nothing here takes user input; categories are validated before use.
-func executeArgv(name string) ([]string, bool) {
+// Nothing here takes user input; categories are validated before use, and
+// family only selects the package manager (apt vs dnf/yum).
+func executeArgv(ctx context.Context, run Runner, family, name string) ([]string, error) {
 	switch name {
-	case "apt_cache":
-		return []string{"apt-get", "clean"}, true
+	case catPkgCache:
+		plan, err := resolvePkgCache(ctx, run, family)
+		if err != nil {
+			return nil, err
+		}
+		return plan.argv, nil
 	case "journal":
-		return []string{"journalctl", "--vacuum-size=500M", "--vacuum-time=7d"}, true
+		return []string{"journalctl", "--vacuum-size=500M", "--vacuum-time=7d"}, nil
 	case "tmp_stale":
-		return tmpFindArgs("-delete"), true
+		return tmpFindArgs("-delete"), nil
 	case "logs_old":
-		return logsFindArgs("-delete"), true
+		return logsFindArgs("-delete"), nil
 	}
-	return nil, false
+	return nil, fmt.Errorf("未知清理类别: %s", name)
 }
 
 // stepResult is one executed category in the CleanupEvent payload.
@@ -350,29 +454,30 @@ func (m *Manager) execute(ctx context.Context, categories []string) ([]stepResul
 	if err != nil {
 		return nil, false, fmt.Errorf("读取系统版本失败: %w", err)
 	}
-	if !isDebianLike(body) {
-		return nil, false, fmt.Errorf("当前系统（%s）不支持系统清理，仅支持 Debian/Ubuntu", osID(body))
+	family := detectFamily(body)
+	if family == "" {
+		return nil, false, fmt.Errorf("当前系统（%s）不支持系统清理，仅支持 Debian/Ubuntu 与 RHEL 系（CentOS/RHEL/Fedora/Rocky/AlmaLinux 等）", osID(body))
 	}
 	steps := make([]stepResult, 0, len(categories))
 	for _, name := range categories {
-		steps = append(steps, m.runStep(ctx, name))
+		steps = append(steps, m.runStep(ctx, family, name))
 	}
 	return steps, true, nil
 }
 
-func (m *Manager) runStep(ctx context.Context, name string) stepResult {
-	before, err := measureCurrent(ctx, m.run, name)
+func (m *Manager) runStep(ctx context.Context, family, name string) stepResult {
+	before, err := measureCurrent(ctx, m.run, family, name)
 	if err != nil {
 		return stepResult{Name: name, OK: false, Error: err.Error()}
 	}
-	argv, ok := executeArgv(name)
-	if !ok {
-		return stepResult{Name: name, OK: false, Error: "未知清理类别: " + name}
+	argv, err := executeArgv(ctx, m.run, family, name)
+	if err != nil {
+		return stepResult{Name: name, OK: false, Error: err.Error()}
 	}
 	if _, err := m.run(ctx, argv[0], argv[1:]...); err != nil {
 		return stepResult{Name: name, OK: false, Error: err.Error()}
 	}
-	after, err := measureCurrent(ctx, m.run, name)
+	after, err := measureCurrent(ctx, m.run, family, name)
 	if err != nil {
 		// 清理已执行，但复核失败：回收量未知，不谎报数字。
 		return stepResult{Name: name, OK: false, Error: "清理已执行，复核用量失败: " + err.Error()}
@@ -405,16 +510,17 @@ type previewResult struct {
 func Preview(ctx context.Context, run Runner, readOS func() (string, error)) ([]byte, error) {
 	body, err := readOS()
 	osName := ""
-	supported := false
+	family := ""
 	if err == nil {
 		osName = osID(body)
-		supported = isDebianLike(body)
+		family = detectFamily(body)
 	}
+	supported := family != ""
 	res := previewResult{OS: osName, Supported: supported}
-	for _, c := range Categories() {
+	for _, c := range Categories(family) {
 		pc := previewCategory{Name: c.Name, Title: c.Title, Desc: c.Desc}
 		if supported {
-			n, err := measureReclaimable(ctx, run, c.Name)
+			n, err := measureReclaimable(ctx, run, family, c.Name)
 			if err != nil {
 				pc.Error = err.Error()
 			} else {

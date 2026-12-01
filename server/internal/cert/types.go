@@ -196,3 +196,44 @@ func (a *ACMEAccount) Redacted() *ACMEAccount {
 	}
 	return &cp
 }
+
+// NormalizeEABKeyID accepts a console-friendly paste of the gcloud publicca
+// output ("keyId: projects/.../externalAccountKeys/123"): the label, the
+// separator, and all whitespace are stripped. ACME EAB kids never contain
+// spaces, and a trailing "\r" from a Windows terminal copy otherwise reaches
+// the CA as part of the key id and is rejected as unknown.
+func NormalizeEABKeyID(s string) string {
+	s = strings.TrimSpace(s)
+	s = stripLabelPrefix(s, "keyid", "kid", "eab_key_id", "eab key id")
+	return strings.Join(strings.Fields(s), "")
+}
+
+// NormalizeEABHMACKey accepts the same kind of paste for the HMAC key: it
+// drops a "b64MacKey:" label and all whitespace/newlines. Terminals wrap
+// base64 at 76 columns, and base64 alphabets contain no whitespace, so a
+// wrapped paste must be joined rather than rejected as an invalid key. The
+// mask marker is passed through untouched (update semantics rely on it).
+func NormalizeEABHMACKey(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.Contains(s, "••") {
+		return s
+	}
+	s = stripLabelPrefix(s, "b64mackey", "hmac_key", "hmackey", "eab_hmac_key")
+	return strings.Join(strings.Fields(s), "")
+}
+
+// stripLabelPrefix removes one leading "label:", "label=" or bare label from
+// s (case-insensitive), returning s unchanged when no label matches.
+func stripLabelPrefix(s string, labels ...string) string {
+	lower := strings.ToLower(s)
+	for _, label := range labels {
+		if !strings.HasPrefix(lower, label) {
+			continue
+		}
+		rest := strings.TrimSpace(s[len(label):])
+		rest = strings.TrimSpace(strings.TrimPrefix(rest, ":"))
+		rest = strings.TrimSpace(strings.TrimPrefix(rest, "="))
+		return strings.TrimSpace(rest)
+	}
+	return s
+}

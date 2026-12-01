@@ -83,7 +83,7 @@ func TestJWSRequestNewAccountShape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.ensureAccount(key); err != nil {
+	if err := c.ensureAccount(key, ""); err != nil {
 		t.Fatalf("ensureAccount: %v", err)
 	}
 	if c.kid != srv.URL+"/acct/1" {
@@ -153,6 +153,14 @@ func TestEnsureAccountContactOptional(t *testing.T) {
 			if err := json.Unmarshal(raw, &p); err != nil {
 				t.Errorf("unmarshal payload: %v", err)
 			}
+			// ensureAccount probes onlyReturnExisting before registering;
+			// answer "no such account" so the registration payload below is
+			// the one the test inspects.
+			if p["onlyReturnExisting"] == true {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"type":"urn:ietf:params:acme:error:accountDoesNotExist"}`))
+				return
+			}
 			*payloadOut = p
 			w.Header().Set("Location", srv.URL+"/acct/1")
 			w.WriteHeader(http.StatusCreated)
@@ -173,7 +181,7 @@ func TestEnsureAccountContactOptional(t *testing.T) {
 	srv1 := newServer(t, &p1)
 	defer srv1.Close()
 	c1 := &acmeClient{directoryURL: srv1.URL + "/directory", http: srv1.Client()}
-	if err := c1.ensureAccount(newKey(t)); err != nil {
+	if err := c1.ensureAccount(newKey(t), ""); err != nil {
 		t.Fatalf("ensureAccount(empty email): %v", err)
 	}
 	if _, ok := p1["contact"]; ok {
@@ -185,7 +193,7 @@ func TestEnsureAccountContactOptional(t *testing.T) {
 	srv2 := newServer(t, &p2)
 	defer srv2.Close()
 	c2 := &acmeClient{directoryURL: srv2.URL + "/directory", http: srv2.Client(), email: "ops@example.org"}
-	if err := c2.ensureAccount(newKey(t)); err != nil {
+	if err := c2.ensureAccount(newKey(t), ""); err != nil {
 		t.Fatalf("ensureAccount(with email): %v", err)
 	}
 	contacts, _ := p2["contact"].([]any)
@@ -210,7 +218,7 @@ func TestEnsureAccountRequiresContactFailsFast(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = c.ensureAccount(key)
+	err = c.ensureAccount(key, "")
 	if err == nil || !strings.Contains(err.Error(), "联系邮箱") {
 		t.Fatalf("ensureAccount(GTS, no email) = %v, want a contact-required error", err)
 	}

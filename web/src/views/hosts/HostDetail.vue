@@ -268,7 +268,7 @@ onMounted(load)
                 <!-- Docker 管理（观测与运维入口，应用部署统一走全局应用中心） -->
                 <DockerView v-else-if="activeSubTab === 'docker'" />
 
-                <!-- 系统清理（APT 缓存、journal、临时文件、旧日志） -->
+                <!-- 系统清理（包管理器缓存、journal、临时文件、旧日志） -->
                 <SystemCleanupView v-else-if="activeSubTab === 'cleanup'" :host-id="host.id" />
 
                 <!-- 漏洞管理 (P3) -->

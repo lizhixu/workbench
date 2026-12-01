@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -322,6 +323,17 @@ func TestHandleChmodAppliesMode(t *testing.T) {
 		m.Handle(&agentpb.FileOp{OpId: "c1", Op: "chmod", Path: path, Mode: 0600})
 	})
 	acks := sender.acks()
+	if runtime.GOOS == "windows" {
+		// Windows has no Unix permission bits (os.Chmod only flips the
+		// readonly flag), so the agent refuses instead of half-applying.
+		if len(acks) != 1 || acks[0].GetOk() {
+			t.Fatalf("chmod on Windows should be refused, got %+v", acks)
+		}
+		if !strings.Contains(acks[0].GetError(), "不支持") {
+			t.Errorf("error = %q, want it to mention unsupported", acks[0].GetError())
+		}
+		return
+	}
 	if len(acks) != 1 || !acks[0].GetOk() {
 		t.Fatalf("chmod should ack ok, got %+v", acks)
 	}

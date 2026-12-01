@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -68,6 +69,9 @@ func TestOpenFailureSurfacesError(t *testing.T) {
 }
 
 func TestOpenMultiWordShell(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("ConPTY 在无交互控制台的测试环境里无法创建进程（open pty: Failed to create console process）；Windows 终端由真实主机验证，Linux CI 覆盖本用例")
+	}
 	m := NewManager(nil)
 	sender := &fakeSender{}
 	m.SetSender(sender)
@@ -105,6 +109,9 @@ func TestOpenMultiWordShell(t *testing.T) {
 }
 
 func TestOpenSingleWordShell(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("ConPTY 在无交互控制台的测试环境里无法创建进程（open pty: Failed to create console process）；Windows 终端由真实主机验证，Linux CI 覆盖本用例")
+	}
 	m := NewManager(nil)
 	m.SetSender(&fakeSender{})
 

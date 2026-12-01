@@ -177,7 +177,8 @@ onMounted(loadPreview)
         </div>
 
         <p class="muted">
-          清理主机系统级垃圾：APT 缓存、journal 日志、临时文件与旧日志。Docker
+          清理主机系统级垃圾：包管理器缓存（Debian 系 APT，RHEL 系 DNF/YUM）、journal
+          日志、临时文件与旧日志。Docker
           相关清理请走 Docker 页的「深度清理」。清理前先预览每类可回收量，勾选后确认执行。
         </p>
         <p v-if="!canCleanup" class="muted">当前角色仅可查看，执行清理需要管理员或运维角色。</p>
@@ -196,7 +197,7 @@ onMounted(loadPreview)
           title="当前系统不支持系统清理"
           class="cleanup-alert"
         >
-          该主机系统为 {{ preview.os || '未知' }}，系统清理 v1 仅支持 Debian/Ubuntu。
+          该主机系统为 {{ preview.os || '未知' }}，系统清理仅支持 Debian/Ubuntu 与 RHEL 系（CentOS/RHEL/Fedora/Rocky/AlmaLinux 等）。
         </NAlert>
 
         <template v-else-if="preview">

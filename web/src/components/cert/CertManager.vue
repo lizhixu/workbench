@@ -1532,7 +1532,7 @@ onUnmounted(() => {
         <NTabPane name="accounts" tab="ACME 机构账户">
           <div class="tab-pane-content">
             <NAlert type="info" :show-icon="true" class="tip-hint" style="margin-bottom: 10px; flex-shrink: 0">
-              系统支持多 CA 机构并存。配置 Google Trust Services、ZeroSSL、SSL.com 等机构时需填入官方颁发的 EAB (External Account Binding) 凭据。
+              系统支持多 CA 机构并存。配置 Google Trust Services、ZeroSSL、SSL.com 等机构时需填入官方颁发的 EAB (External Account Binding) 凭据；GTS 的 EAB Key 仅 7 天有效，仅首次注册校验，已注册账户的续期与再次签发无需 EAB。
             </NAlert>
             <NCard :bordered="false" class="table-flex-fill">
               <NDataTable
@@ -1627,6 +1627,9 @@ onUnmounted(() => {
 
         <NFormItem label="EAB Key ID (KID)（ZeroSSL/Google/SSL.com 需填写）">
           <NInput v-model:value="accountForm.eab_key_id" placeholder="由 CA 机构控制台生成的 Key ID" />
+          <template #feedback>
+            <span class="tip-hint">可直接粘贴控制台整行，keyId: 前缀与空白会自动清理。</span>
+          </template>
         </NFormItem>
 
         <NFormItem>
@@ -1665,6 +1668,11 @@ onUnmounted(() => {
               </NTooltip>
             </template>
           </NInput>
+          <template #feedback>
+            <span class="tip-hint">
+              GTS 的 EAB Key 创建后仅 7 天有效，过期会报 Unknown EAB key；续期不需要 EAB，重新签发失败时请先生成新 Key。支持粘贴整段（b64MacKey: 前缀与换行会自动清理）。
+            </span>
+          </template>
         </NFormItem>
 
         <NFormItem label="设为默认签发机构">

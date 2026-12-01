@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -289,6 +290,9 @@ func TestDockerArgsPsAll(t *testing.T) {
 // （应用中心纳管的已停止容器——含 -prev 回滚容器——绝不能删），每步回收量
 // 从各步输出的 Total reclaimed space 行解析。
 func TestRunSystemPrune(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake docker CLI is a POSIX sh script; Windows 无法直接执行无扩展名的脚本，Linux CI 覆盖本用例")
+	}
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "calls.log")
 	script := "#!/bin/sh\n" +
@@ -371,6 +375,9 @@ func TestRunSystemPrune(t *testing.T) {
 // 某一步失败时 system_prune 整体失败、后续步骤不再执行（fail-fast），
 // 而不是报成功。
 func TestRunSystemPruneFailsFast(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake docker CLI is a POSIX sh script; Windows 无法直接执行无扩展名的脚本，Linux CI 覆盖本用例")
+	}
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "calls.log")
 	script := "#!/bin/sh\n" +
@@ -443,6 +450,9 @@ func (s *captureSender) Send(msg *agentpb.AgentMessage) bool {
 // certimate）日志会全丢、面板恒显示空。ps 等结构化 op 保持只抓 stdout，
 // stderr 混入会污染 NDJSON 解析。
 func TestRunLogsMergesStderr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake docker CLI is a POSIX sh script; Windows 无法直接执行无扩展名的脚本，Linux CI 覆盖本用例")
+	}
 	dir := t.TempDir()
 	script := "#!/bin/sh\n" +
 		"if [ \"$1\" = \"logs\" ]; then\n" +

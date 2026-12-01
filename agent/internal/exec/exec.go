@@ -162,21 +162,36 @@ type chunkWriter struct {
 	pending   []byte
 	lastFlush time.Time
 	lastOut   *atomic.Int64 // shared with the stall watchdog; millis since epoch
+	dec       *outDecoder   // normalizes Windows code-page output to UTF-8
 }
 
 func newChunkWriter(sender Sender, execID, stream string, lastOut *atomic.Int64) *chunkWriter {
-	return &chunkWriter{sender: sender, execID: execID, stream: stream, lastOut: lastOut, lastFlush: time.Now()}
+	w := &chunkWriter{sender: sender, execID: execID, stream: stream, lastOut: lastOut, lastFlush: time.Now()}
+	// Windows shells emit the console code page (GBK on zh-CN) while the panel
+	// renders UTF-8; Linux tools already speak UTF-8, so decoding stays
+	// Windows-only (see decode.go).
+	if runtime.GOOS == "windows" {
+		w.dec = newOutDecoder()
+	}
+	return w
 }
 
 func (w *chunkWriter) Write(p []byte) (int, error) {
+	n := len(p)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	n, _ := w.buf.Write(p)
+	decoded := p
+	if w.dec != nil {
+		decoded = w.dec.decode(p)
+	}
+	_, _ = w.buf.Write(decoded)
 	w.lastOut.Store(time.Now().UnixMilli())
-	w.pending = append(w.pending, p...)
+	w.pending = append(w.pending, decoded...)
 	if len(w.pending) >= 4096 || time.Since(w.lastFlush) >= 200*time.Millisecond {
 		w.flushLocked()
 	}
+	// Report the original length: the pipe write consumed all of p even when
+	// decoding changed its byte count.
 	return n, nil
 }
 
@@ -200,6 +215,14 @@ func (w *chunkWriter) flushLocked() {
 func (w *chunkWriter) flush() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.dec != nil {
+		// Emit bytes the decoder held back because a multi-byte character was
+		// cut off at end of stream.
+		if tail := w.dec.decodeTail(); len(tail) > 0 {
+			_, _ = w.buf.Write(tail)
+			w.pending = append(w.pending, tail...)
+		}
+	}
 	w.flushLocked()
 }
 

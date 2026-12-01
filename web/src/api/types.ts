@@ -140,6 +140,7 @@ export interface BatchExecResult {
   exit_code: number
   stdout: string
   stderr: string
+  duration_ms: number
   error: string
 }
 

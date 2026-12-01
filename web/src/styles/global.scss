@@ -267,6 +267,32 @@ html.dark {
   border-top: 1px solid var(--border-color);
 }
 
+/* ===================== 浮层工具提示的视口约束 =====================
+   Naive 的 ellipsis.tooltip / NTooltip 默认不给宽度上限：内容多长弹层就多宽，
+   单行 stdout、审计详情、路径、URL 这类长文本能把浮层一路推出视口。弹层按触发
+   元素定位，宽度一旦超过可用空间，Naive 会从「居中」退化成「右边界贴住触发元素」
+   ——固定写 480px 时，1280 宽以内的窄窗口、小屏都会在左/右边界被裁掉。
+   这里全站兜底：
+   - 宽度 min(420px, 100vw - 32px)：420 是实测 1280/1024/900/768/520 宽视口都能
+     完整落在屏内的上限；超长单行靠 .n-popover 自带的 word-break: break-word 在弹层
+     内换行，而不是把弹层撑宽。
+   - 高度 min(320px, 100vh - 48px)：scrollable 弹层的 .n-scrollbar 继承 max-height
+     走内部滚动（Naive 的 `.n-popover > .n-scrollbar { max-height: inherit }`）；
+     非 scrollable 弹层给内容区限高 + overflow-y，长输出不会顶到屏幕外。
+   各列仍应按 DESIGN.md §9.4 显式给长文本列配限宽 tooltip，这里是最后一道保险。
+   视口极窄（< 450px）或触发元素贴着屏幕边缘时，居中空间不足仍可能贴边——移动端
+   表格横向滚动、不依赖 hover 提示，属可接受边界。 */
+.n-popover.n-tooltip {
+  max-width: min(420px, calc(100vw - 32px)) !important;
+  max-height: min(320px, calc(100vh - 48px));
+  overflow-wrap: anywhere;
+}
+
+.n-popover.n-tooltip:not(.n-popover--scrollable) .n-popover__content {
+  max-height: min(288px, calc(100vh - 64px));
+  overflow-y: auto;
+}
+
 /* ===================== 移动端适配 ===================== */
 @media (max-width: 768px) {
   :root {

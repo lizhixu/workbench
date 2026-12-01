@@ -1,5 +1,5 @@
 import { http, unwrap } from './http'
-import type { EnrollResponse, HealthResponse, Host, HostBillingConfig, ListResponse, ProbeReading, SessionRecord } from './types'
+import type { BatchExecResult, EnrollResponse, HealthResponse, Host, HostBillingConfig, ListResponse, ProbeReading, SessionRecord } from './types'
 import type { FirewallStatus } from '../components/host/sysinfo-types'
 
 export function listHosts() {
@@ -189,7 +189,7 @@ export function execCommand(hostId: string, command: string, shell = '', timeout
 }
 
 export function batchExec(hostIds: string[], command: string, shell = '', timeoutSec = 60, confirmRisk = false) {
-  return unwrap<{ results: any[] }>(http.post('/hosts/batch-exec', {
+  return unwrap<{ results: BatchExecResult[] }>(http.post('/hosts/batch-exec', {
     host_ids: hostIds,
     command,
     shell,

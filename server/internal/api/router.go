@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -1394,11 +1395,12 @@ func (h *handlers) batchExec(c *gin.Context) {
 	}
 
 	type result struct {
-		HostID   string `json:"host_id"`
-		ExitCode int32  `json:"exit_code"`
-		Stdout   string `json:"stdout"`
-		Stderr   string `json:"stderr"`
-		Error    string `json:"error"`
+		HostID     string `json:"host_id"`
+		ExitCode   int32  `json:"exit_code"`
+		Stdout     string `json:"stdout"`
+		Stderr     string `json:"stderr"`
+		DurationMs int64  `json:"duration_ms"`
+		Error      string `json:"error"`
 	}
 	results := make([]result, 0, len(body.HostIDs))
 	done := make(chan result, len(body.HostIDs))
@@ -1424,11 +1426,12 @@ func (h *handlers) batchExec(c *gin.Context) {
 			}
 			hub.SetRespHandler(execID, nil)
 			done <- result{
-				HostID:   hidCopy,
-				ExitCode: r.GetExitCode(),
-				Stdout:   string(r.GetStdout()),
-				Stderr:   string(r.GetStderr()),
-				Error:    r.GetError(),
+				HostID:     hidCopy,
+				ExitCode:   r.GetExitCode(),
+				Stdout:     string(r.GetStdout()),
+				Stderr:     string(r.GetStderr()),
+				DurationMs: r.GetDurationMs(),
+				Error:      r.GetError(),
 			}
 		})
 		hub.Send(&agentpb.ServerMessage{
@@ -1447,14 +1450,44 @@ func (h *handlers) batchExec(c *gin.Context) {
 		})
 	}
 
-	for i := 0; i < len(body.HostIDs); i++ {
+	// One shared deadline for the whole batch. Waiting timeout_sec again per
+	// silent host would stretch a 10-host push into tens of minutes, and the
+	// caller's own HTTP budget is already sized for a single round.
+	deadline := time.After(120 * time.Second)
+	pending := make(map[string]bool, len(body.HostIDs))
+	for _, hid := range body.HostIDs {
+		pending[hid] = true
+	}
+collect:
+	for len(results) < len(body.HostIDs) {
 		select {
 		case r := <-done:
+			// A host answers once; ignore duplicates instead of inflating rows.
+			if !pending[r.HostID] {
+				continue
+			}
+			delete(pending, r.HostID)
 			results = append(results, r)
-		case <-time.After(120 * time.Second):
-			results = append(results, result{Error: "timeout"})
+		case <-deadline:
+			break collect
 		}
 	}
+	// Report the hosts that never answered under their own id (previously an
+	// anonymous empty-id row, which rendered as a blank line in the table).
+	for _, hid := range body.HostIDs {
+		if pending[hid] {
+			results = append(results, result{HostID: hid, Error: "timeout"})
+			delete(pending, hid)
+		}
+	}
+	// Keep the caller's pick order so the result table reads like the host list.
+	order := make(map[string]int, len(body.HostIDs))
+	for i, hid := range body.HostIDs {
+		order[hid] = i
+	}
+	sort.SliceStable(results, func(i, j int) bool {
+		return order[results[i].HostID] < order[results[j].HostID]
+	})
 	failed := 0
 	for _, r := range results {
 		if r.Error != "" || r.ExitCode != 0 {

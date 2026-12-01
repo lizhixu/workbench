@@ -350,7 +350,7 @@ web/
 #### 功能点
 - **主机多选**：左侧/弹出框组件 `HostPicker` 支持按分组树勾选多台目标主机。
 - **编辑器与常用命令库**：支持 Bash/sh/CMD/PowerShell 类型切换；支持从「常用命令库」下拉加载已保存的脚本；支持上传/输入多行脚本。
-- **结果聚合展示**：点击开始推送，右侧按主机卡片实时渲染 stdout、stderr、exit_code 及耗时 (ms)。
+- **结果聚合展示**：执行完成后按主机一行渲染主机名、stdout、stderr、exit_code 及耗时 (ms)，卡头给出成功/失败台数与「复制全部」；输出列走固定宽度 + 限宽断行 tooltip（§9.4），超长单行不会被弹层裁掉，多行脚本输出在弹层内保留换行并限高滚动。主机选择表与结果表都按 §9.4 用 `flex-height` 撑满剩余视口（命令编辑卡按内容定高，两张表上下均分余量，表头固定、仅数据区滚动），窄屏（≤768px）改回页面自然滚动、两张卡各给 360px 固定高度。
 - **AI 辅助生成**：集成自然语言转命令，自动填充至推送命令编辑器草稿。
 
 ---
@@ -562,7 +562,7 @@ web/
 - **应用挂载卷「打开文件夹」深链**：应用详情「数据卷备份」页签的挂载卷表格每行末尾一个「打开文件夹」按钮，跳独立文件管理页 `/files/<hostId>?path=<宿主路径>`；文件管理面板以 `initialPath` 优先于设置默认路径打开该目录，路径指向单文件时自动进父目录、不存在时回落默认路径；具名卷未发现挂载点时按钮置灰并以 tooltip 说明原因；跳转时经 `workspace.openTab` 注册页签（path 不带 query，query 只作进入指令）。
 - **文件管理内置编辑器（CodeMirror 6）**：文本编辑用 `web/src/components/common/CodeEditor.vue`（CodeMirror 6），行号、按文件名自动选语言高亮（json/yaml/js/ts/css/html/xml/sql/md/py/go/php/rs/java/cpp 与 shell/toml/nginx/ini/dockerfile 等 legacy 模式，语言包按需动态加载、无匹配时纯文本）、Ctrl+F 查找替换、Tab 缩进、Ctrl+S 保存（只读时不触发）、空文件显示「空文件」占位；弹窗宽 1100px、编辑器高度固定 `min(68vh, 640px)`、弹窗内滚动；底部状态栏显示「行/列 · 语言 · 文件大小 · 未保存标记」（语言由编辑器按解析结果回传）；深色主题用 one-dark、浅色用默认亮色，跟随面板主题；编辑器聚焦时边框取品牌色 `#6366f1`；编辑器外框 6px 圆角，`.cm-editor` 必须带 `overflow: hidden` 把行号栏/选中行等内部矩形背景裁到圆角内，否则方角会盖住圆角（深色下 one-dark 行号栏底色最明显）。能否打开不看扩展名：点开前先读前 8KB 嗅探内容（UTF-8 BOM 认文本；UTF-16 BOM、含 NUL 字节或非 UTF-8 内容判二进制并拒绝打开），超过 2MB 的直接提示下载。
 - **移动端（≤768px）表格适配**：不断表、不改卡片视图，仍用 `NDataTable` + 分页——次要列在窄屏隐藏（只留主键、计数/状态与操作列，如分组页隐藏上级分组/描述/创建时间、用户页隐藏创建时间），`:scroll-x` 按可见列总宽同步收窄；分页经 `tablePagination`（`{ ...pagination, simple: true }`）切紧凑形态（仅上一页/页码输入/下一页），避免每页条数选择器撑出视口；页面工具栏 `flex-wrap: wrap` 换行、计数文字隐藏（窄屏只留标题与操作按钮）；长用户名/分组名单行省略（`title` 承载全文，不中途断字），抽屉内主机名同样以 `title` 给全文。窄屏判定统一走 `web/src/composables/useIsMobile.ts`（`matchMedia('(max-width: 768px)')` 实时监听），断点与 `global.scss` / `AppShell.vue` 的移动端规则同值，改断点须三处同步。
-- **长内容列的省略 tooltip 必须限宽断行**：`ellipsis: { tooltip: true }` 的内置弹层默认单行铺开、无宽度上限，承载命令、长路径等超长单元格内容时会宽到被视口裁掉（遮挡不可读）。凡列内容可能超出可视宽度的（如命令拦截审计的「命令」列），必须给 `tooltip` 传约束（选项原样透传给 `NTooltip`）：`style: { maxWidth: '480px' }` 限宽 + `contentStyle: { wordBreak: 'break-all' }` 任意断行（长无空格 token 依赖此断行）+ `scrollable: true` 与 `contentStyle: { maxHeight: '320px' }` 限高滚动（超长内容在弹层内滚动，箭头由 Naive 滚动条承载不受影响），杜绝弹层在任一方向超出视口。
+- **长内容列的省略 tooltip 必须限宽断行**：`ellipsis: { tooltip: true }` 的内置弹层默认单行铺开、无宽度上限，承载命令、长路径等超长单元格内容时会宽到被视口裁掉（遮挡不可读）。凡列内容可能超出可视宽度的（如命令拦截审计的「命令」列、推送命令的 stdout/stderr/错误列），必须给 `tooltip` 传约束（选项原样透传给 `NTooltip`）：`style: { maxWidth: '420px' }` 限宽 + `contentStyle: { wordBreak: 'break-all' }` 任意断行（长无空格 token 依赖此断行）+ `scrollable: true` 与 `contentStyle: { maxHeight: '320px' }` 限高滚动（超长内容在弹层内滚动，箭头由 Naive 滚动条承载不受影响）。**全局兜底**：`styles/global.scss` 对 `.n-popover.n-tooltip` 统一设 `max-width: min(420px, calc(100vw - 32px))`、`max-height: min(320px, calc(100vh - 48px))`，非 scrollable 弹层再给内容区限高与纵向滚动，全站任何 tooltip 都不会在任一方向超出视口。**宽度必须留出可居中空间**：Naive 的弹层按触发元素定位，宽度超出视口可用宽度时会退化成右对齐（右边界贴触发元素），反而被推出左边界——420px 是实测各视口（1280/1024/900/768/520 宽）都能完整落在屏内的取值，新增长内容列不得自行放大上限。
 - **例外规范**：卡片内部的辅助性小表格（常用命令库、备份列表、执行主机勾选框、告警规则清单等），因数据量天然有限且非页面主体，允许使用固定 `:max-height` 限高且不分页，但**必须在代码注释中显式声明本例外**。
 
 ### 9.5 多页签与表格布局规范：Tab 与表格卡片分层架构

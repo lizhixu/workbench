@@ -177,6 +177,80 @@ async function copyResult(r: BatchExecResult) {
   }
 }
 
+// 结果表按所选主机逐行呈现：主机名而不是裸 ID，输出与耗时都来自同一次执行回执。
+const hostNameById = computed(() => {
+  const m = new Map<string, string>()
+  for (const h of hosts.value) m.set(h.id, h.hostname || h.id)
+  return m
+})
+
+const resultSummary = computed(() => {
+  let ok = 0
+  let failed = 0
+  for (const r of results.value) {
+    if (r.error || r.exit_code !== 0) failed++
+    else ok++
+  }
+  return { ok, failed }
+})
+
+function hostLabel(id: string) {
+  return hostNameById.value.get(id) || id
+}
+
+function fmtDuration(ms?: number) {
+  if (ms === undefined || ms === null || Number.isNaN(ms)) return '—'
+  return `${Number(ms)} ms`
+}
+
+// 命令输出常是无空格的超长单行（base64、长路径）：内置 ellipsis tooltip 默认
+// 单行铺开且无宽度上限，弹层会宽到被视口裁掉（DESIGN.md §9.4）。限宽 + 任意
+// 断行 + 限高内滚（tooltip 选项原样透传给 NTooltip），并保留换行让多行脚本
+// 输出在弹层里仍按行显示。宽度 420 与 global.scss 的浮层兜底同口径——超过
+// 视口可用宽度时 Naive 会退化成右对齐定位，反而把弹层推出左边界。
+const OUTPUT_ELLIPSIS = {
+  tooltip: {
+    scrollable: true,
+    style: { maxWidth: '420px' },
+    contentStyle: {
+      maxHeight: '320px',
+      whiteSpace: 'pre-wrap' as const,
+      wordBreak: 'break-all' as const,
+    },
+  },
+}
+
+function outputCell(text: string) {
+  if (!text) return h('span', { class: 'cell-empty' }, '—')
+  return h('span', { class: 'cell-mono' }, text)
+}
+
+function exitCell(r: BatchExecResult) {
+  // 没有退出码（agent 离线/超时）时不能借 0 冒充成功，显示占位而不是绿标签。
+  if (r.error && !r.exit_code) {
+    return h(NTag, { size: 'small', type: 'warning', bordered: false }, { default: () => '—' })
+  }
+  return h(
+    NTag,
+    { size: 'small', type: r.exit_code === 0 ? 'success' : 'error', bordered: false },
+    { default: () => String(r.exit_code ?? '—') },
+  )
+}
+
+async function copyAllResults() {
+  if (!results.value.length) return
+  const blocks = results.value.map((r) => {
+    const body = r.stdout || r.stderr || r.error || '(无输出)'
+    return `===== ${hostLabel(r.host_id)} (${r.host_id}) · 退出码 ${r.exit_code} · ${fmtDuration(r.duration_ms)} =====\n${body}`
+  })
+  const ok = await copyToClipboard(blocks.join('\n\n'))
+  if (ok) {
+    message.success(`已复制 ${results.value.length} 台主机的执行输出`)
+  } else {
+    message.error('复制失败，请手动选中文本复制')
+  }
+}
+
 const hostColumns = [
   {
     type: 'selection' as const,
@@ -223,42 +297,64 @@ function rowProps(row: Host) {
   }
 }
 
+// 结果表：主机名 + 退出码 + 耗时 + stdout/stderr/error + 复制输出（DESIGN.md §6.8）。
+// 各列固定宽度合计 1140，配 :scroll-x 横向滚动，窄屏也不挤成一列。
 const resultColumns = [
-  { title: '主机ID', key: 'host_id', width: 120, ellipsis: { tooltip: true } },
   {
-    title: '退出码',
-    key: 'exit_code',
-    width: 90,
-    render: (r: BatchExecResult) => h(
-      NTag,
-      {
-        size: 'small',
-        type: r.exit_code === 0 ? 'success' : 'error',
-        bordered: false
-      },
-      { default: () => String(r.exit_code ?? '-') }
-    )
+    title: '主机',
+    key: 'host_id',
+    width: 190,
+    ellipsis: OUTPUT_ELLIPSIS,
+    render: (r: BatchExecResult) => h('span', { class: 'cell-host' }, hostLabel(r.host_id)),
   },
-  { title: 'stdout', key: 'stdout', ellipsis: { tooltip: true } },
-  { title: 'stderr', key: 'stderr', ellipsis: { tooltip: true } },
-  { title: '错误', key: 'error', ellipsis: { tooltip: true } },
+  { title: '退出码', key: 'exit_code', width: 80, render: exitCell },
+  {
+    title: '耗时',
+    key: 'duration_ms',
+    width: 90,
+    render: (r: BatchExecResult) => h('span', { class: 'cell-duration' }, fmtDuration(r.duration_ms)),
+  },
+  {
+    title: 'stdout',
+    key: 'stdout',
+    width: 240,
+    ellipsis: OUTPUT_ELLIPSIS,
+    render: (r: BatchExecResult) => outputCell(r.stdout),
+  },
+  {
+    title: 'stderr',
+    key: 'stderr',
+    width: 240,
+    ellipsis: OUTPUT_ELLIPSIS,
+    render: (r: BatchExecResult) => outputCell(r.stderr),
+  },
+  {
+    title: '错误',
+    key: 'error',
+    width: 180,
+    ellipsis: OUTPUT_ELLIPSIS,
+    render: (r: BatchExecResult) => outputCell(r.error),
+  },
   {
     title: '操作',
     key: 'actions',
-    width: 100,
-    render: (r: BatchExecResult) => h(
-      NButton,
-      {
-        size: 'tiny',
-        secondary: true,
-        type: 'primary',
-        onClick: () => copyResult(r),
-      },
-      {
-        icon: () => h(NIcon, { component: CopyOutline }),
-        default: () => '复制输出',
-      }
-    ),
+    width: 120,
+    // 操作列按钮组不换行（DESIGN.md §9.4）：只给列宽不留 NSpace wrap:false，
+    // 「复制输出」仍会被挤成两行画出单元格。
+    render: (r: BatchExecResult) =>
+      h(NSpace, { wrap: false, size: 4, justify: 'center' }, {
+        default: () => [
+          h(NButton, {
+            size: 'tiny',
+            secondary: true,
+            type: 'primary',
+            onClick: () => copyResult(r),
+          }, {
+            icon: () => h(NIcon, { component: CopyOutline }),
+            default: () => '复制输出',
+          }),
+        ],
+      }),
   },
 ]
 
@@ -303,12 +399,12 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="batch-exec-view">
+  <div class="batch-exec-view page-flex-column">
     <div class="batch-exec-toolbar">
       <h2 class="page-title">推送命令</h2>
     </div>
-    <NSpace vertical :size="16">
-      <NCard :bordered="false">
+    <div class="batch-exec-body">
+      <NCard :bordered="false" class="command-card">
         <NSpace vertical :size="12">
           <NSpace align="center">
             <span>Shell:</span>
@@ -337,44 +433,58 @@ onMounted(async () => {
         </NSpace>
       </NCard>
 
-      <NCard :bordered="false">
+      <NCard :bordered="false" class="table-flex-fill hosts-card" size="small">
         <template #header>
           <span class="card-title">选择目标主机</span>
         </template>
         <template #header-extra>
-          <span class="host-count">共 {{ hosts.length }} 台（在线 {{ onlineHostCount }} 台 · 离线 {{ offlineHostCount }} 台）</span>
+          <!-- 提示并入汇总行，省掉表格上方一整行文字，把高度留给数据区 -->
+          <span class="host-count">共 {{ hosts.length }} 台（在线 {{ onlineHostCount }} 台 · 离线 {{ offlineHostCount }} 台，离线不可选）</span>
         </template>
-        <NSpin v-if="loading" />
-        <template v-else>
-          <div class="host-tip">离线主机已列出但不可选，仅在线主机参与执行。</div>
-          <!-- 主机勾选框：辅助性小表格，限高不分页（AGENTS.md 8.2 例外） -->
-          <NDataTable
-            :columns="hostColumns"
-            :data="hosts"
-            :row-key="(r: Host) => r.id"
-            v-model:checked-row-keys="selectedHostIds"
-            :row-props="rowProps"
-            :bordered="false"
-            size="small"
-            :max-height="240"
-          />
-        </template>
+        <div class="card-inner">
+          <NSpin v-if="loading" />
+          <template v-else>
+            <!-- 主机勾选框：辅助性小表格，靠 flex-height 填满剩余高度、不分页（DESIGN.md §9.4 例外） -->
+            <NDataTable
+              flex-height
+              :columns="hostColumns"
+              :data="hosts"
+              :row-key="(r: Host) => r.id"
+              v-model:checked-row-keys="selectedHostIds"
+              :row-props="rowProps"
+              :bordered="false"
+              size="small"
+              :scroll-x="610"
+            />
+          </template>
+        </div>
       </NCard>
 
-      <NCard v-if="results.length > 0" :bordered="false">
+      <NCard v-if="results.length > 0" :bordered="false" class="table-flex-fill result-card" size="small">
         <template #header>
           <span class="card-title">执行结果</span>
         </template>
-        <!-- 结果条数 = 所选主机数，天然有限（AGENTS.md 8.2 例外） -->
+        <template #header-extra>
+          <NSpace align="center" :size="12">
+            <span class="result-summary">
+              共 {{ results.length }} 台 · 成功 <strong class="ok">{{ resultSummary.ok }}</strong>
+              · 失败 <strong class="failed">{{ resultSummary.failed }}</strong>
+            </span>
+            <NButton size="tiny" secondary @click="copyAllResults">复制全部</NButton>
+          </NSpace>
+        </template>
+        <!-- 结果条数 = 所选主机数，天然有限；表头固定、数据区随视口自适应滚动（DESIGN.md §9.4 例外） -->
         <NDataTable
+          flex-height
           :columns="resultColumns"
           :data="results"
+          :row-key="(r: BatchExecResult) => r.host_id"
           :bordered="false"
           size="small"
-          :max-height="420"
+          :scroll-x="1140"
         />
       </NCard>
-    </NSpace>
+    </div>
 
     <!-- Saved-command library picker -->
     <NModal v-model:show="showLibrary" preset="card" title="常用命令库" style="width: 720px">
@@ -408,12 +518,45 @@ onMounted(async () => {
 <style scoped lang="scss">
 .batch-exec-view {
   height: 100%;
-  overflow-y: auto;
+  min-height: 0;
   box-sizing: border-box;
-  -webkit-overflow-scrolling: touch;
+  overflow: hidden;
 }
 .batch-exec-toolbar {
   margin-bottom: 16px;
+  flex-shrink: 0;
+}
+/* 命令编辑卡按内容定高，主机选择与执行结果两张表各吃一半剩余视口高度，
+   表头固定、只有数据区滚动（DESIGN.md §9.4） */
+.batch-exec-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: hidden;
+}
+.command-card { flex: 0 0 auto; }
+.hosts-card,
+.result-card { flex: 1 1 0; }
+/* 主机卡里还有一行提示文字：.table-flex-fill 会把卡片 content 的 padding 清零，
+   这里用内层容器补回内边距，同时保证表格仍能 flex 撑满 */
+.card-inner {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 16px 0;
+  overflow: hidden;
+}
+/* 窄屏放不下上下分栏：页面改回自然滚动，两卡各给固定高度，表内仍可滚动 */
+@media (max-width: 768px) {
+  .batch-exec-view { overflow-y: auto; }
+  .batch-exec-body { overflow: visible; }
+  .hosts-card,
+  .result-card { flex: 0 0 360px; height: 360px; }
+  /* 卡头右侧汇总会挤压标题（「选择目标主机」被压成一列单字），窄屏只留标题 */
+  .host-count { display: none; }
 }
 .page-title {
   margin: 0;
@@ -426,7 +569,19 @@ onMounted(async () => {
 .run-hint { font-size: 12px; color: var(--text-secondary); }
 .card-title { font-size: 16px; font-weight: 700; color: var(--text-primary); }
 .host-count { font-size: 13px; color: var(--text-secondary); }
-.host-tip { font-size: 12px; line-height: 1.6; color: var(--text-secondary); margin-bottom: 8px; }
+.result-summary { font-size: 12px; color: var(--text-secondary); }
+.result-summary .ok { color: #059669; }
+.result-summary .failed { color: #dc2626; }
+
+/* 单元格内容由 columns render 生成，scoped 样式须 :deep() 穿透（DESIGN.md §9.4） */
+:deep(.cell-host) { font-weight: 600; font-size: 13px; color: var(--text-primary); }
+:deep(.cell-mono) { font-family: monospace; font-size: 12px; }
+:deep(.cell-empty) { font-size: 12px; color: #9ca3af; }
+:deep(.cell-duration) {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
 
 .library-list {
   display: flex;

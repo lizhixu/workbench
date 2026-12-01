@@ -448,6 +448,18 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 					return proxyHandler.InstallHTTP01Forward(host, base, domains)
 				}, true
 			})
+			// Auto mode's http-01 preference is only workable when the CA's
+			// fetch can reach the panel. App-bound domains point at the serving
+			// host; with no panel domain bound there is no callback address for
+			// either side, so the challenge would sit pending for the whole
+			// 10-minute poll window. Tell the hub to start with dns-01 instead.
+			certHub.SetHTTP01LocalUnusable(func(domains []string) bool {
+				if _, found := proxyHandler.ServingHostForDomains(domains); !found {
+					return false
+				}
+				base, ok := settingsStore.BaseURL("", "")
+				return !ok || strings.TrimSpace(base) == ""
+			})
 		}
 		certHandlers.Register(
 			authed.Group(""),

@@ -286,7 +286,7 @@ func TestLookupAuthoritativeTXTDetails(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	found, _, _, detail := lookupAuthoritativeTXT(ctx, []string{"ns1:53"}, "_acme-challenge.example.com", "want-val")
+	found, _, _, _, detail := lookupAuthoritativeTXT(ctx, []string{"ns1:53"}, "_acme-challenge.example.com", "want-val")
 	if found {
 		t.Fatal("expected miss for a different TXT value")
 	}
@@ -303,7 +303,7 @@ func TestLookupAuthoritativeTXTDeadNS(t *testing.T) {
 		return nil, errors.New("i/o timeout")
 	})
 
-	found, _, _, detail := lookupAuthoritativeTXT(context.Background(), []string{"ns1:53"}, "_acme-challenge.example.com", "want-val")
+	found, _, _, _, detail := lookupAuthoritativeTXT(context.Background(), []string{"ns1:53"}, "_acme-challenge.example.com", "want-val")
 	if found {
 		t.Fatal("expected miss against a dead NS")
 	}
@@ -430,7 +430,7 @@ func TestLookupAuthoritativeTXTQuorum(t *testing.T) {
 	stubNSTransport(t, func(_ context.Context, addr, _ string) ([]string, error) {
 		return twoOfThree[addr], nil
 	})
-	found, hits, total, _ := lookupAuthoritativeTXT(ctx, []string{"ns1:53", "ns2:53", "ns3:53"}, fqdn, want)
+	found, hits, _, total, _ := lookupAuthoritativeTXT(ctx, []string{"ns1:53", "ns2:53", "ns3:53"}, fqdn, want)
 	if !found || hits != 2 || total != 3 {
 		t.Fatalf("2 of 3 synced: found=%v hits=%d total=%d, want true/2/3", found, hits, total)
 	}
@@ -443,7 +443,7 @@ func TestLookupAuthoritativeTXTQuorum(t *testing.T) {
 	stubNSTransport(t, func(_ context.Context, addr, _ string) ([]string, error) {
 		return oneOfThree[addr], nil
 	})
-	found, hits, total, detail := lookupAuthoritativeTXT(ctx, []string{"ns1:53", "ns2:53", "ns3:53"}, fqdn, want)
+	found, hits, _, total, detail := lookupAuthoritativeTXT(ctx, []string{"ns1:53", "ns2:53", "ns3:53"}, fqdn, want)
 	if found {
 		t.Fatal("1 of 3 synced must not pass the quorum")
 	}
@@ -458,9 +458,127 @@ func TestLookupAuthoritativeTXTQuorum(t *testing.T) {
 	stubNSTransport(t, func(context.Context, string, string) ([]string, error) {
 		return []string{want}, nil
 	})
-	found, hits, total, _ = lookupAuthoritativeTXT(ctx, []string{"ns1:53"}, fqdn, want)
+	found, hits, _, total, _ = lookupAuthoritativeTXT(ctx, []string{"ns1:53"}, fqdn, want)
 	if !found || hits != 1 || total != 1 {
 		t.Fatalf("single NS: found=%v hits=%d total=%d, want true/1/1", found, hits, total)
+	}
+}
+
+// TestLookupAuthoritativeTXTReachableQuorum pins the fix for the dual-stack
+// trap: a zone advertising 12 NS addresses where only the 6 IPv4 ones are
+// reachable from this host. All reachable nameservers serve the value, so the
+// check must pass — the unreachable IPv6 half must be excluded from the
+// quorum denominator instead of demanding 7 of 12. Every address of an
+// unreachable family is skipped after the first ENETUNREACH so the attempt
+// budget is not spent on six impossible dials.
+func TestLookupAuthoritativeTXTReachableQuorum(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	fqdn := "_acme-challenge.example.com"
+	want := "want-val"
+
+	var addrs []string
+	for i := 1; i <= 6; i++ {
+		addrs = append(addrs, fmt.Sprintf("192.0.2.%d:53", i))
+	}
+	for i := 1; i <= 6; i++ {
+		addrs = append(addrs, fmt.Sprintf("[2001:db8::%d]:53", i))
+	}
+
+	v6Queries := 0
+	stubNSTransport(t, func(_ context.Context, addr, _ string) ([]string, error) {
+		if strings.HasPrefix(addr, "[") {
+			v6Queries++
+			return nil, errors.New("dial udp [2001:db8::1]:53: connect: network is unreachable")
+		}
+		return []string{want}, nil
+	})
+
+	found, hits, answered, total, detail := lookupAuthoritativeTXT(ctx, addrs, fqdn, want)
+	if !found {
+		t.Fatalf("6 reachable NS all serving the value must pass, detail=%q", detail)
+	}
+	if hits != 6 || answered != 6 || total != 12 {
+		t.Fatalf("found with hits=%d answered=%d total=%d, want 6/6/12", hits, answered, total)
+	}
+	if v6Queries != 1 {
+		t.Errorf("unreachable IPv6 family queried %d times, want 1 (rest skipped)", v6Queries)
+	}
+
+	// The record missing on the reachable half still fails, and the message
+	// explains the reachable denominator.
+	stubNSTransport(t, func(_ context.Context, addr, _ string) ([]string, error) {
+		if strings.HasPrefix(addr, "[") {
+			return nil, errors.New("connect: network is unreachable")
+		}
+		return []string{"other-val"}, nil
+	})
+	found, _, answered, total, detail = lookupAuthoritativeTXT(ctx, addrs, fqdn, want)
+	if found {
+		t.Fatal("reachable NS without the value must not pass")
+	}
+	if answered != 6 || total != 12 {
+		t.Fatalf("answered=%d total=%d, want 6/12", answered, total)
+	}
+	if !strings.Contains(detail, "未计入分母") && !strings.Contains(detail, "不可达") {
+		t.Errorf("detail = %q, want the unreachable addresses explained", detail)
+	}
+}
+
+// TestLookupAuthoritativeTXTIpv6OnlyHost is the mirror image of the
+// dual-stack trap: an IPv6-only host (no v4 route at all) querying a zone
+// whose authoritative set is half A records and half AAAA records. Every
+// reachable AAAA answers with the value, every A record fails with
+// ENETUNREACH, so the check must pass — the v4 half is skipped after the
+// first failure and never counted against the quorum.
+func TestLookupAuthoritativeTXTIpv6OnlyHost(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	fqdn := "_acme-challenge.example.com"
+	want := "want-val"
+
+	var addrs []string
+	for i := 1; i <= 6; i++ {
+		addrs = append(addrs, fmt.Sprintf("192.0.2.%d:53", i))
+	}
+	for i := 1; i <= 6; i++ {
+		addrs = append(addrs, fmt.Sprintf("[2001:db8::%d]:53", i))
+	}
+
+	v4Queries := 0
+	stubNSTransport(t, func(_ context.Context, addr, _ string) ([]string, error) {
+		if !strings.HasPrefix(addr, "[") {
+			v4Queries++
+			return nil, errors.New("dial udp 192.0.2.1:53: connect: network is unreachable")
+		}
+		return []string{want}, nil
+	})
+
+	found, hits, answered, total, detail := lookupAuthoritativeTXT(ctx, addrs, fqdn, want)
+	if !found {
+		t.Fatalf("6 reachable AAAA nameservers all serving the value must pass, detail=%q", detail)
+	}
+	if hits != 6 || answered != 6 || total != 12 {
+		t.Fatalf("found with hits=%d answered=%d total=%d, want 6/6/12", hits, answered, total)
+	}
+	if v4Queries != 1 {
+		t.Errorf("unreachable IPv4 family queried %d times, want 1 (rest skipped)", v4Queries)
+	}
+
+	// No route to either family: nothing answers, so the check must not
+	// pretend the record is propagated and must say so in the detail.
+	stubNSTransport(t, func(_ context.Context, _, _ string) ([]string, error) {
+		return nil, errors.New("connect: network is unreachable")
+	})
+	found, _, answered, _, detail = lookupAuthoritativeTXT(ctx, addrs, fqdn, want)
+	if found {
+		t.Fatal("no reachable nameserver must not pass")
+	}
+	if answered != 0 {
+		t.Fatalf("answered=%d, want 0", answered)
+	}
+	if !strings.Contains(detail, "权威 NS 查询失败") && !strings.Contains(detail, "网络") && !strings.Contains(detail, "unreachable") {
+		t.Errorf("detail = %q, want the unreachable nameservers explained", detail)
 	}
 }
 
@@ -477,7 +595,7 @@ func TestLookupAuthoritativeTXTResolverFallback(t *testing.T) {
 	stubSystemTXTLookup(t, func(context.Context, string) ([]string, error) {
 		return []string{want}, nil
 	})
-	found, _, _, detail := lookupAuthoritativeTXT(ctx, nil, fqdn, want)
+	found, _, _, _, detail := lookupAuthoritativeTXT(ctx, nil, fqdn, want)
 	if !found || !strings.Contains(detail, "系统解析器已见记录") {
 		t.Fatalf("no NS + resolver hit: found=%v detail=%q, want pass via resolver", found, detail)
 	}
@@ -485,7 +603,7 @@ func TestLookupAuthoritativeTXTResolverFallback(t *testing.T) {
 	stubSystemTXTLookup(t, func(context.Context, string) ([]string, error) {
 		return nil, errors.New("resolver down")
 	})
-	found, _, _, detail = lookupAuthoritativeTXT(ctx, nil, fqdn, want)
+	found, _, _, _, detail = lookupAuthoritativeTXT(ctx, nil, fqdn, want)
 	if found || !strings.Contains(detail, "未定位到权威 NS，系统解析器失败") {
 		t.Fatalf("no NS + resolver down: found=%v detail=%q, want miss with both errors", found, detail)
 	}
@@ -497,14 +615,14 @@ func TestLookupAuthoritativeTXTResolverFallback(t *testing.T) {
 	stubSystemTXTLookup(t, func(context.Context, string) ([]string, error) {
 		return []string{want}, nil
 	})
-	found, _, _, detail = lookupAuthoritativeTXT(ctx, []string{"ns1:53"}, fqdn, want)
+	found, _, _, _, detail = lookupAuthoritativeTXT(ctx, []string{"ns1:53"}, fqdn, want)
 	if !found || !strings.Contains(detail, "权威 NS 未返回 TXT 记录") {
 		t.Fatalf("empty answer + resolver hit: found=%v detail=%q, want pass via resolver", found, detail)
 	}
 	stubSystemTXTLookup(t, func(context.Context, string) ([]string, error) {
 		return nil, errors.New("resolver down")
 	})
-	found, _, _, detail = lookupAuthoritativeTXT(ctx, []string{"ns1:53"}, fqdn, want)
+	found, _, _, _, detail = lookupAuthoritativeTXT(ctx, []string{"ns1:53"}, fqdn, want)
 	if found || !strings.Contains(detail, "DNS 已应答但尚未返回该 TXT 记录") {
 		t.Fatalf("empty answer + resolver down: found=%v detail=%q, want plain in-flight miss", found, detail)
 	}

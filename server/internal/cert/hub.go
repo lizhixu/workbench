@@ -138,6 +138,21 @@ type Hub struct {
 	// through a temporary forward vhost on that host. Injected by the wiring
 	// layer; nil keeps http-01 panel-local (legacy behavior).
 	http01ForwardFactory HTTP01ForwardFactory
+	// http01LocalUnusable reports whether the given identifiers are served by
+	// an app host while the panel itself has no bound public domain — the
+	// topology where a panel-local http-01 challenge can never be fetched by
+	// the CA. Injected by the wiring layer, which knows both the app bindings
+	// and the panel address; nil means "no opinion" (keep auto's http-01
+	// preference).
+	http01LocalUnusable func(domains []string) bool
+}
+
+// SetHTTP01LocalUnusable injects the predicate that tells auto mode when a
+// panel-local http-01 challenge is unreachable for the given identifiers.
+func (h *Hub) SetHTTP01LocalUnusable(fn func(domains []string) bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.http01LocalUnusable = fn
 }
 
 // SetHTTP01ForwardFactory injects the serving-host forward resolver used by
@@ -913,6 +928,19 @@ func (h *Hub) issueACME(acc *ACMEAccount, identifiers []string, ch ChallengePref
 			clog.Warnf("挑战选择", "挑战求解器筛选失败: %v", err)
 		}
 		return nil, nil, time.Time{}, time.Time{}, "", err
+	}
+	// Auto prefers http-01, but that is only workable when the CA's fetch
+	// reaches this panel: either the domains resolve to the panel itself, or a
+	// serving-host forward vhost proxies the challenge back (fwd != nil).
+	// For app-bound domains with no panel domain bound, the order would sit
+	// pending until the 10-minute authorization poll times out and then fall
+	// back to dns-01 anyway — so pick dns-01 up front when it is available.
+	if ch == ChallengeAuto && fwd == nil && solvers.http != nil && solvers.dns != nil &&
+		h.http01LocalUnusable != nil && h.http01LocalUnusable(identifiers) {
+		solvers.http = nil
+		if clog != nil {
+			clog.Logf("挑战选择", "域名由应用主机承载且面板未绑定对外域名，HTTP-01 无法回传验证，自动改用 DNS-01")
+		}
 	}
 	if hasWildcard && solvers.dns == nil {
 		msg := fmt.Sprintf("泛域名 %q 必须使用 DNS-01 验证，但当前没有可用的 DNS-01 求解器：请在证书中心配置并启用 dns-mng，或改用「DNS-01（手动解析）」手工添加 TXT 记录", wildcard)

@@ -357,14 +357,25 @@ var queryAuthoritativeTXTServer = queryAuthoritativeServer
 
 // lookupAuthoritativeTXT queries the pre-resolved authoritative nameserver
 // addresses for fqdn and checks whether want is present in the returned TXT
-// records. It passes only when a strict majority of the nameservers already
-// serve the value (quorum = len(nsAddrs)/2+1; e.g. 9 of 16) — a single
-// synced node is not enough, because the CA may query any node, and a
-// first-hit pass let an issuance notify the CA while most of the
-// provider's cluster had not converged yet (ZeroSSL, 2026-11-05).
+// records. It passes when a strict majority of the nameservers that actually
+// answered serve the value (quorum = answered/2+1) — a single synced node is
+// not enough, because the CA may query any node, and a first-hit pass let an
+// issuance notify the CA while most of the provider's cluster had not
+// converged yet (ZeroSSL, 2026-11-05).
 //
-// It returns the number of nameservers that served the value and the total
-// discovered, so the caller can log the quorum and diagnose a partial sync.
+// Unreachable addresses are deliberately excluded from the denominator: a
+// dual-stack NS set routinely advertises addresses of a family this host has
+// no route to at all — IPv6 glue on a v4-only host, or the A records on a
+// v6-only host — and counting them as "did not serve the record" made the
+// quorum mathematically unreachable (6 reachable of 12 discovered, quorum
+// 7). Once one address of a family answers ENETUNREACH the rest of that
+// family is skipped, so the per-attempt budget is not spent on impossible
+// dials either. The rule is family-agnostic: either direction gets the same
+// treatment.
+//
+// It returns the number of nameservers that served the value, the number that
+// answered, and the total discovered, so the caller can log the real quorum
+// and diagnose a partial sync.
 // When no addresses were discovered, or no authoritative query answered at
 // all, it falls back to the system resolver — the path the no-NS case
 // relies on. The fallback is also consulted when every answering
@@ -374,23 +385,41 @@ var queryAuthoritativeTXTServer = queryAuthoritativeServer
 // overrides them. detail explains the miss (or a resolver-side pass) so
 // the polling log and the final timeout error can distinguish "DNS
 // answered, record not propagated yet" from "NS unreachable".
-func lookupAuthoritativeTXT(ctx context.Context, nsAddrs []string, fqdn, want string) (found bool, hits, total int, detail string) {
+func lookupAuthoritativeTXT(ctx context.Context, nsAddrs []string, fqdn, want string) (found bool, hits, answered, total int, detail string) {
 	total = len(nsAddrs)
-	quorum := total/2 + 1
-	var answered, anyTXT bool
+	var anyTXT bool
 	var failures int
 	var lastErr error
+	skipV4, skipV6 := false, false
 	for _, addr := range nsAddrs {
 		if err := ctx.Err(); err != nil {
 			break
+		}
+		switch nsAddrFamily(addr) {
+		case 4:
+			if skipV4 {
+				continue
+			}
+		case 6:
+			if skipV6 {
+				continue
+			}
 		}
 		txts, qErr := queryAuthoritativeTXTServer(ctx, addr, fqdn)
 		if qErr != nil {
 			failures++
 			lastErr = qErr
+			if unreachableQueryErr(qErr) {
+				switch nsAddrFamily(addr) {
+				case 4:
+					skipV4 = true
+				case 6:
+					skipV6 = true
+				}
+			}
 			continue
 		}
-		answered = true
+		answered++
 		if len(txts) > 0 {
 			anyTXT = true
 		}
@@ -400,49 +429,87 @@ func lookupAuthoritativeTXT(ctx context.Context, nsAddrs []string, fqdn, want st
 				break
 			}
 		}
+	}
+
+	// Quorum over the nameservers that answered, never over the discovered set.
+	if answered > 0 {
+		quorum := answered/2 + 1
 		if hits >= quorum {
-			return true, hits, total, ""
+			d := fmt.Sprintf("可应答权威 NS %d/%d 已见记录", hits, answered)
+			if failures > 0 {
+				d += fmt.Sprintf("（另有 %d 个地址不可达或查询失败，未计入分母）", failures)
+			}
+			return true, hits, answered, total, d
 		}
 	}
 
 	// The system resolver is the source of truth only when the
 	// authoritative path yielded nothing usable: no nameserver answered,
 	// or every answer carried no TXT records at all (CNAME delegation).
-	if !answered || !anyTXT {
+	if answered == 0 || !anyTXT {
 		if sysTxts, err := systemTXTLookup(ctx, fqdn); err == nil {
 			for _, t := range sysTxts {
 				if t == want {
 					if len(nsAddrs) == 0 {
-						return true, 0, total, "系统解析器已见记录"
+						return true, 0, 0, total, "系统解析器已见记录"
 					}
-					return true, 0, total, "系统解析器已见记录（权威 NS 未返回 TXT 记录）"
+					return true, 0, answered, total, "系统解析器已见记录（权威 NS 未返回 TXT 记录）"
 				}
 			}
-		} else if !answered {
+		} else if answered == 0 {
 			// Both paths failed and nothing answered: surface both errors.
 			if lastErr != nil {
-				return false, hits, total, fmt.Sprintf("权威 NS 查询失败: %v；系统解析器失败: %v", lastErr, err)
+				return false, hits, 0, total, fmt.Sprintf("权威 NS 查询失败: %v；系统解析器失败: %v", lastErr, err)
 			}
-			return false, hits, total, fmt.Sprintf("未定位到权威 NS，系统解析器失败: %v", err)
+			return false, hits, 0, total, fmt.Sprintf("未定位到权威 NS，系统解析器失败: %v", err)
 		}
 	}
 
 	failSuffix := ""
 	if failures > 0 {
-		failSuffix = fmt.Sprintf("；另有 %d 个 NS 查询失败（最后一次: %v）", failures, lastErr)
+		failSuffix = fmt.Sprintf("；另有 %d 个地址不可达或查询失败（最后一次: %v）", failures, lastErr)
 	}
 	if hits > 0 {
-		return false, hits, total, fmt.Sprintf("仅 %d/%d 个权威 NS 见到该 TXT 记录（需至少 %d 个）%s", hits, total, quorum, failSuffix)
+		quorum := answered/2 + 1
+		return false, hits, answered, total, fmt.Sprintf("仅 %d/%d 个可应答权威 NS 见到该 TXT 记录（需至少 %d 个）%s", hits, answered, quorum, failSuffix)
 	}
-	if answered {
+	if answered > 0 {
 		// Reachable and answering — the record simply has not shown up yet,
 		// which is the normal state while propagation is in flight.
-		return false, hits, total, "DNS 已应答但尚未返回该 TXT 记录" + failSuffix
+		return false, hits, answered, total, "DNS 已应答但尚未返回该 TXT 记录" + failSuffix
 	}
 	if lastErr != nil {
-		return false, hits, total, fmt.Sprintf("权威 NS 查询失败: %v；系统解析器未见记录%s", lastErr, failSuffix)
+		return false, hits, 0, total, fmt.Sprintf("权威 NS 查询失败: %v；系统解析器未见记录%s", lastErr, failSuffix)
 	}
-	return false, hits, total, "未定位到权威 NS，系统解析器未见记录"
+	return false, hits, 0, total, "未定位到权威 NS，系统解析器未见记录"
+}
+
+// nsAddrFamily returns 4 or 6 for an IP-literal "host:port" nameserver
+// address, and 0 when the host is a name or otherwise unparsable.
+func nsAddrFamily(addr string) int {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	ip := net.ParseIP(strings.TrimSpace(host))
+	if ip == nil {
+		return 0
+	}
+	if ip.To4() != nil {
+		return 4
+	}
+	return 6
+}
+
+// unreachableQueryErr reports whether the UDP query failed because the host
+// has no route to that address family at all, as opposed to a nameserver
+// that is merely slow or filtered.
+func unreachableQueryErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "network is unreachable") || strings.Contains(msg, "no route to host")
 }
 
 // lookupAuthoritativeTXTValues returns every TXT string currently published
@@ -553,12 +620,12 @@ func verifyDNSTXTPropagation(ctx context.Context, logf func(format string, args 
 
 	attempt := 0
 	detail := "尚未探测"
-	bestHits, bestTotal := 0, 0
+	bestHits, bestAnswered, bestTotal := 0, 0, 0
 	timeoutErr := func() error {
 		msg := fmt.Sprintf("DNS 传播校验超时（已等待 %s）: %s 的 TXT 记录 %q 未能在权威 NS 生效（共探测 %d 次，最后一次: %s）",
 			time.Since(start).Round(time.Second), fqdn, want, attempt, detail)
-		if bestTotal > 0 {
-			msg += fmt.Sprintf("；最多 %d/%d 个权威 NS 见到记录", bestHits, bestTotal)
+		if bestAnswered > 0 {
+			msg += fmt.Sprintf("；最多 %d/%d 个可应答权威 NS 见到记录（共发现 %d 个地址）", bestHits, bestAnswered, bestTotal)
 		}
 		return errors.New(msg)
 	}
@@ -580,15 +647,15 @@ func verifyDNSTXTPropagation(ctx context.Context, logf func(format string, args 
 		// nameservers whenever the head ones are slow or filtered.
 		// Rotation spreads the budget across all of them over attempts.
 		addrs := rotateNSAddrs(nsAddrs, attempt)
-		found, hits, total, d := lookupAuthoritativeTXT(attemptCtx, addrs, fqdn, want)
+		found, hits, answered, total, d := lookupAuthoritativeTXT(attemptCtx, addrs, fqdn, want)
 		cancel()
 		if hits > bestHits {
-			bestHits, bestTotal = hits, total
+			bestHits, bestAnswered, bestTotal = hits, answered, total
 		}
 		if found {
-			quorumHits, quorumTotal = hits, total
+			quorumHits, quorumTotal = hits, answered
 			if hits > 0 {
-				logf("第 %d 次探测命中（%d/%d 个权威 NS 已见记录），TXT 记录已生效", attempt, hits, total)
+				logf("第 %d 次探测命中（%d/%d 个可应答权威 NS 已见记录），TXT 记录已生效", attempt, hits, answered)
 			} else {
 				// Passed via the system resolver (no NS discovered, or the
 				// zone NS returned no TXT at all): the external view is

@@ -577,6 +577,14 @@ var dns01PollSchedule = func(elapsed time.Duration) time.Duration {
 	return 30 * time.Second
 }
 
+// betterAttempt reports whether this attempt carries more information than the
+// best one seen so far: more hits, or the same hits confirmed by more answering
+// nameservers. The timeout error quotes that attempt, so a tie on hits must
+// prefer the wider denominator instead of freezing on whatever came first.
+func betterAttempt(hits, answered, bestHits, bestAnswered int) bool {
+	return hits > bestHits || (hits == bestHits && answered > bestAnswered)
+}
+
 // verifyDNSTXTPropagation polls authoritative nameservers until the expected
 // TXT value is visible on a strict majority of them, then cross-checks it
 // through the system resolver (the external, recursive view the CA sees)
@@ -649,7 +657,7 @@ func verifyDNSTXTPropagation(ctx context.Context, logf func(format string, args 
 		addrs := rotateNSAddrs(nsAddrs, attempt)
 		found, hits, answered, total, d := lookupAuthoritativeTXT(attemptCtx, addrs, fqdn, want)
 		cancel()
-		if hits > bestHits || (hits == bestHits && answered > bestAnswered) {
+		if betterAttempt(hits, answered, bestHits, bestAnswered) {
 			bestHits, bestAnswered, bestTotal = hits, answered, total
 		}
 		if found {

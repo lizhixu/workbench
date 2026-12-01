@@ -177,8 +177,10 @@ export function execCommand(hostId: string, command: string, shell = '', timeout
   // The default axios timeout (15s) is far shorter than a long-running command
   // (a Docker install pulls packages for minutes). Align the HTTP timeout with
   // the requested server-side exec timeout, plus headroom for round-trip, so
-  // the browser doesn't abort a command the agent is still running.
-  const httpTimeout = Math.max(timeoutSec + 30, 60) * 1000
+  // the browser doesn't abort a command the agent is still running. The floor
+  // covers the server's own default window (120s + 30s) for an omitted
+  // timeout_sec: 60s would abort the page before the server answers.
+  const httpTimeout = Math.max(timeoutSec + 30, 150) * 1000
   const headers = confirmRisk ? { 'X-Confirm-Risk': 'true' } : undefined
   return unwrap<any>(http.post(`/hosts/${hostId}/exec`, {
     command,
@@ -189,11 +191,12 @@ export function execCommand(hostId: string, command: string, shell = '', timeout
 }
 
 export function batchExec(hostIds: string[], command: string, shell = '', timeoutSec = 60, confirmRisk = false) {
-  // The server holds this request for the whole batch and only answers after
-  // the slowest host (timeout_sec + headroom). The global 15s axios timeout
-  // would abort the request in the browser while the command keeps running, so
-  // size it exactly like the single-host exec call.
-  const httpTimeout = Math.max(timeoutSec + 30, 60) * 1000
+// The server holds this request for the whole batch and only answers after
+  // the slowest host (timeout_sec + 30s, or its own 120s default when
+  // timeout_sec is omitted). The global 15s axios timeout would abort the
+  // request in the browser while the command keeps running, so size it exactly
+  // like the single-host exec call, floor included.
+  const httpTimeout = Math.max(timeoutSec + 30, 150) * 1000
   const headers = confirmRisk ? { 'X-Confirm-Risk': 'true' } : undefined
   return unwrap<{ results: BatchExecResult[] }>(http.post('/hosts/batch-exec', {
     host_ids: hostIds,

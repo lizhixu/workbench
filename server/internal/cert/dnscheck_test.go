@@ -709,3 +709,28 @@ func TestVerifyDNSTXTPropagationPublicCheck(t *testing.T) {
 		t.Errorf("logs = %v, want no public cross-check when stage 1 already passed via the resolver", *lines)
 	}
 }
+
+// TestBetterAttempt pins the tie-break behind the propagation-timeout
+// diagnostics: the error quotes the attempt that carried the most information,
+// so a tie on hits must be broken by the wider answering set instead of
+// freezing on whichever attempt came first.
+func TestBetterAttempt(t *testing.T) {
+	cases := []struct {
+		name                                string
+		hits, answered, bestHits, bestAnswer int
+		want                                bool
+	}{
+		{"命中更多则更优", 2, 3, 1, 9, true},
+		{"命中相同但可应答更多", 1, 5, 1, 3, true},
+		{"命中相同但可应答更少", 1, 3, 1, 5, false},
+		{"与最佳尝试完全相同", 1, 4, 1, 4, false},
+		{"命中少于最佳尝试", 0, 9, 1, 2, false},
+	}
+	for _, tc := range cases {
+		got := betterAttempt(tc.hits, tc.answered, tc.bestHits, tc.bestAnswer)
+		if got != tc.want {
+			t.Errorf("%s: betterAttempt(%d,%d,%d,%d) = %v, want %v",
+				tc.name, tc.hits, tc.answered, tc.bestHits, tc.bestAnswer, got, tc.want)
+		}
+	}
+}

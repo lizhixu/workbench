@@ -1479,12 +1479,12 @@ func (h *handlers) batchExec(c *gin.Context) {
 
 	// One shared deadline for the whole batch. Waiting timeout_sec again per
 	// silent host would stretch a 10-host push into tens of minutes, so the
-	// whole batch shares the caller's timeout plus round-trip headroom (the
-	// browser sizes its own request timeout slightly larger, so it never gives
-	// up before the server can report per-host rows).
+	// whole batch shares the caller's timeout plus the same round-trip headroom
+	// the single-host endpoint uses. Anything shorter would report timeout for a
+	// host the single endpoint would still have waited for.
 	waitFor := 120 * time.Second
 	if body.Timeout > 0 {
-		waitFor = time.Duration(body.Timeout+20) * time.Second
+		waitFor = time.Duration(body.Timeout+30) * time.Second
 	}
 	if waitFor > 900*time.Second {
 		waitFor = 900 * time.Second

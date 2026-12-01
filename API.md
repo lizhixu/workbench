@@ -124,7 +124,7 @@
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | POST | `/hosts/:id/exec` | 单台执行命令 |
-| POST | `/hosts/batch-exec` | 批量执行命令。Body `{host_ids, command, shell, timeout_sec}`；`host_ids` 自动去重（空列表 400），整批共享截止时间 `timeout_sec + 20s`（缺省 120s、上限 900s），未回执主机返回 `error=timeout` 行 |
+| POST | `/hosts/batch-exec` | 批量执行命令。Body `{host_ids, command, shell, timeout_sec}`；`host_ids` 自动去重（空列表 400），整批共享截止时间 `timeout_sec + 30s`（缺省 120s、上限 900s），未回执主机返回 `error=timeout` 行 |
 | GET/PUT | `/policy/command` | 命令执行策略 |
 | GET | `/policy/command/audit` | 命令策略审计 |
 

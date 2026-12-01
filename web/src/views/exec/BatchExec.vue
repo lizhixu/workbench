@@ -164,17 +164,20 @@ async function copyCommand() {
 }
 
 // 复制时按 stdout / stderr / error 分段：三者可能同时存在，旧的 `stdout ||
-// stderr` 会把失败命令最关键的 stderr 吞掉。
+// stderr` 会把失败命令最关键的 stderr 吞掉。每段先去掉尾部换行再拼，否则
+// stdout 自带的结尾换行会在 `[stderr]` 前多出一个空行。
 function copyBody(r: BatchExecResult) {
   const parts: string[] = []
-  if (r.stdout) parts.push(r.stdout)
-  if (r.stderr) parts.push(`[stderr]\n${r.stderr}`)
+  if (r.stdout) parts.push(r.stdout.trimEnd())
+  if (r.stderr) parts.push(`[stderr]\n${r.stderr.trimEnd()}`)
   if (r.error) parts.push(`[error] ${r.error}`)
   return parts.join('\n')
 }
 
 async function copyResult(r: BatchExecResult) {
-  const content = copyBody(r)
+  // 没输出的命令（mkdir、rm、service 重启）也要能复制出结果：回退到退出码，
+  // 否则单条复制只剩一句「无输出」，而「复制全部」那边是有兜底的。
+  const content = copyBody(r) || (r.exit_code !== undefined ? `退出码: ${exitDisplay(r)}` : '')
   if (!content) {
     message.warning('该执行结果无输出内容')
     return
@@ -219,8 +222,9 @@ function fmtDuration(ms?: number, hasError = false) {
   return `${text} s`
 }
 
-// 没有退出码（离线/超时）时不能显示 0，否则看起来像执行成功
-function exitText(r: BatchExecResult) {
+// 退出码的唯一展示口径：没有退出码（离线/超时）时不能显示 0，否则看起来像
+// 执行成功。表格单元格和复制文本共用它，避免两处各写一套判断。
+function exitDisplay(r: BatchExecResult) {
   return r.error && !r.exit_code ? '—' : String(r.exit_code ?? '—')
 }
 
@@ -248,13 +252,14 @@ function outputCell(text: string) {
 
 function exitCell(r: BatchExecResult) {
   // 没有退出码（agent 离线/超时）时不能借 0 冒充成功，显示占位而不是绿标签。
-  if (r.error && !r.exit_code) {
+  const text = exitDisplay(r)
+  if (text === '—') {
     return h(NTag, { size: 'small', type: 'warning', bordered: false }, { default: () => '—' })
   }
   return h(
     NTag,
     { size: 'small', type: r.exit_code === 0 ? 'success' : 'error', bordered: false },
-    { default: () => String(r.exit_code ?? '—') },
+    { default: () => text },
   )
 }
 
@@ -262,7 +267,7 @@ async function copyAllResults() {
   if (!results.value.length) return
   const blocks = results.value.map((r) => {
     const body = copyBody(r) || '(无输出)'
-    return `===== ${hostLabel(r.host_id)} (${r.host_id}) · 退出码 ${exitText(r)} · ${fmtDuration(r.duration_ms, !!r.error)} =====\n${body}`
+    return `===== ${hostLabel(r.host_id)} (${r.host_id}) · 退出码 ${exitDisplay(r)} · ${fmtDuration(r.duration_ms, !!r.error)} =====\n${body}`
   })
   const ok = await copyToClipboard(blocks.join('\n\n'))
   if (ok) {

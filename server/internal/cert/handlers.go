@@ -78,7 +78,7 @@ func (h *Handlers) SetHTTP01Forward(install func(hostID, panelBase string, domai
 // without one the domain→binding lookup factory serves already-bound domains
 // (e.g. re-issuing from the cert center). nil when no serving host is known —
 // http-01 then stays panel-local and its legacy reachability rules apply.
-func (h *Handlers) forwardSpecForRequest(c *gin.Context, hostID string, domains []string, ch ChallengePreference) *http01ForwardSpec {
+func (h *Handlers) forwardSpecForRequest(c *gin.Context, hostID string, domains []string, ch ChallengePreference) *HTTP01ForwardSpec {
 	if ch != ChallengeAuto && ch != ChallengeHTTP01 {
 		return nil
 	}
@@ -90,7 +90,7 @@ func (h *Handlers) forwardSpecForRequest(c *gin.Context, hostID string, domains 
 		if base == "" {
 			return nil
 		}
-		return &http01ForwardSpec{Install: func() (func(), error) {
+		return &HTTP01ForwardSpec{Install: func() (func(), error) {
 			return h.http01ForwardInstall(hostID, base, domains)
 		}}
 	}

@@ -222,7 +222,7 @@
 | GET | `/apps/:id/triggers` | 应用最近推送 / CI 触发动态（最新 30 条，含 `triggered` / `skipped` / `rejected` 状态及具体跳过/拒绝原因；只读，免审计） |
 | POST | `/apps/:id/deployments/:depID/diagnose` | AI 排障 |
 | GET | `/apps/:id/status` | 应用状态 |
-| PUT | `/apps/:id/proxy` | 绑定域名（全量替换） |
+| PUT | `/apps/:id/proxy` | 绑定域名（全量替换；缺证书的域名先按 HTTP 生效，管理员可后台签发并自动升级 HTTPS，见下） |
 | DELETE | `/apps/:id/proxy` | 解绑（同时清理应用主机与网关主机配置） |
 | GET/POST | `/apps/webhook/:token` | 应用级通用 Webhook 触发器（token-in-path 或 `Authorization: Bearer <token>` 鉴权，安全入口豁免）：`git` 来源校验分支与 `watch_paths` 后触发构建（`trigger=webhook`）；`image` / `raw_compose` 来源支持 CI 触发镜像升级（免 `branch` 校验，可传 `{tag?, image?, actor?}` 仅允许同镜像仓库切换 tag，`trigger=ci` 或 `webhook`），全部结果写入应用触发动态 |
 | POST | `/apps/inspect-image` | 镜像元数据免拉取只读探测 `{image, registry_vault_id?}` → Registry V2 / OCI 真实端口 / 环境变量 / 卷 / 启动命令；支持选填私有仓库 Vault 凭据（Basic / Bearer 令牌交换），探测失败返回 HTTP 200 `{data: null, error}` 防止代理网关拦截 502 |
@@ -231,12 +231,18 @@
 
 ### 应用中心：域名绑定（`PUT /apps/:id/proxy`）
 
-Body `{domains: [{domain, cert_id?, force_https?}], mode: local|gateway, gateway_host_id?, upstream?, websocket?}`（兼容旧单值 `domain` / `cert_id`）。
+Body `{domains: [{domain, cert_id?, https?, force_https?}], mode: local|gateway, gateway_host_id?, upstream?, websocket?, auto_issue?, account_id?, challenge?}`（兼容旧单值 `domain` / `cert_id`）。
 
-- `cert_id` 省略 / 空 = 服务端按域名自动匹配当前可用证书并在保存时物化具体 ID（`auto=true`）。
-- `force_https` 省略 / 关 = 80 直接明文访问；开 = 80 跳转 https。
-- 任一域名无可用证书时整批 400 + `{error, missing_domains}`，此时未写任何主机。
-- 显式 `cert_id` 仍严格校验存在性 / SAN 覆盖 / 材料。
+- **绑定不要求证书**：缺证书不再是错误，域名先按纯 HTTP（仅 80）生效，响应 200。
+- `cert_id` 省略 / 空 = 服务端按域名自动匹配当前可用证书并在保存时物化具体 ID（`auto=true`）；没有可用证书则留空（该域名只渲染 80）。
+- `https` 省略 / 开 = 启用 HTTPS（有证书渲染 443，无证书先 80）；`false` = 仅 HTTP，**不匹配也不签发**证书，`force_https` 一并忽略。
+- `force_https` 省略 / 关 = 80 直接明文访问；开 = 80 跳转 https（仅在该域名渲染 443 块时生效）。
+- `auto_issue: true` 且调用者角色为 admin 时，对启用 HTTPS 但无可用证书的域名，服务端**在响应返回后后台签发**一张多 SAN 证书，成功后自动把该批绑定重放为 443。签发过程在证书中心保留**一条**记录（ID 由域名集合派生，同一批域名重试覆盖同一条：签发中 → 失败 / 已签发，失败原因见该行 `last_error` 与日志），不会每次失败新增一行。签发参数 `account_id`（缺省默认 ACME 账户）、`challenge`（`auto` / `http-01` / `dns-01`，`dns-01-manual` 拒绝）。非管理员或未开启则保持 HTTP。
+- 响应 200 `{domains, mode, upstream, missing_domains, pending?, message?, warnings?}`；`missing_domains` 为"启用了 HTTPS 但当前没有可用证书"的域名清单，`pending` 为 `{domains, mode, gateway_host_id?, upstream?, account_id?, challenge?, task_id?, status: issuing|failed, error?, created_at, updated_at?, serving_host_id?}`，即已受理的后台签发意图（也持久化在应用 `proxy_pending` 里，供详情页展示与重试）。
+- 显式 `cert_id` 仍严格校验存在性 / SAN 覆盖 / 材料（400 / 409）；显式过期证书仍允许保存。
+- 同域名同模式重复保存复用同一个 pending，不重复下单；仅改动了该批域名之外的内容（例如无关的 websocket / upstream 保存）也保留原 intent，签发成功仍会自动升级；域名集 / 模式 / 网关 / upstream / `https` 有变则新请求取代旧 intent。
+- `auto_issue` 的 `challenge`（未知值 / `dns-01-manual`）与显式不存在的 `account_id` 在落地前校验 → 400（不会出现"绑定成功了但签发没起来"的模糊结果）；未配置任何 ACME 账户不阻断绑定，按 HTTP 生效并在 `warnings` 说明。
+- 解绑（`DELETE`）清空 `proxy_pending`，但已在跑的 ACME 订单无法中途取消，仍可能在该域名集合对应的证书记录上落最终结果。
 - 绑定前自动保障系统托管反代容器（`ensureProxyNginx`，见 `AGENTS.md` §3.7）：Windows 主机 400；Docker 不可用 / 80–443 被占 / 镜像拉取失败 → 409 分类提示；其余保障失败 500 + 日志摘要。
 
 ### 应用中心：挂载卷备份

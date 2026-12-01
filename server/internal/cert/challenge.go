@@ -40,14 +40,14 @@ type solverSet struct {
 // the privileged port.
 var http01ListenAddr = ""
 
-// http01ForwardSpec carries the serving-host forward installation for one
+// HTTP01ForwardSpec carries the serving-host forward installation for one
 // issuance: Install provisions a temporary ACME forward vhost on the host
 // that terminates the validated domains' traffic (app host in local mode,
 // gateway host in gateway mode) and returns a cleanup that removes it. The
 // http-01 solver then answers through that vhost instead of the panel's own
 // :80 — this is what makes http-01 usable for app-bound domains. nil means
 // panel-local validation (legacy behavior).
-type http01ForwardSpec struct {
+type HTTP01ForwardSpec struct {
 	Install func() (cleanup func(), err error)
 }
 
@@ -323,7 +323,7 @@ type http01ForwardChallenge struct{}
 func (http01ForwardChallenge) Type() string { return "http-01" }
 
 // Present registers the token in the shared registry; the serving host's
-// forward vhost (installed by the http01ForwardSpec hook around the
+// forward vhost (installed by the HTTP01ForwardSpec hook around the
 // issuance) routes the CA's fetch to the panel.
 func (http01ForwardChallenge) Present(domain, token, keyAuthz string) (func(), error) {
 	setSharedHTTP01Token(token, keyAuthz)

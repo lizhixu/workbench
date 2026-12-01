@@ -330,8 +330,20 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 			ph := apps.NewProxyHandler(reg, appStore, certHub)
 			ph.SetNetworkStore(networkStore)
 			ph.SetLogger(log)
+			// Background async binds issue certificates without an HTTP
+			// request; http-01's serving-host forward needs the panel's
+			// externally reachable address, resolved the same way the
+			// certificate hub's renewal path does (bound panel domain only).
+			ph.SetPanelBaseURLProvider(func() string {
+				base, _ := settingsStore.BaseURL("", "")
+				return base
+			})
 			ph.Register(appWrite)
 			proxyHandler = ph
+			// Reconciler for pending async binds (202 responses): applies the
+			// recorded binding once its certificates are issued. nil stop =
+			// process lifetime.
+			go ph.RunPendingLoop(nil)
 			// The deployment engine needs the proxy handler to re-point a bound
 			// domain when an application migrates to another host (and to roll it
 			// back on failure).

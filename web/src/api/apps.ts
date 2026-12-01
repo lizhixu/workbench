@@ -15,8 +15,28 @@ export interface DomainBinding {
   // true = 证书由服务端按域名自动匹配（保存时物化具体 ID）；前端展示为
   // 「自动匹配」并在下次保存时重新解析，不把旧证书钉死成显式选择。
   auto?: boolean
+  // false = 仅 HTTP 访问（不匹配、不签发证书）；缺省/true = 启用 HTTPS。
+  // cert_id 为空表示当前没有证书（HTTPS 待后台签发，或明确关闭了 HTTPS），
+  // 该域名只渲染 80 端口。
+  https?: boolean
   // true = 该域名 80 端口 301 跳转 https；缺省/false = 80 直接提供明文访问。
   force_https?: boolean
+}
+
+/** 待生效的后台绑定：域名已按 HTTP 生效，证书签发成功后自动升级 HTTPS。 */
+export interface ProxyPending {
+  domains: DomainBinding[]
+  mode: string
+  gateway_host_id?: string
+  upstream?: string
+  account_id?: string
+  challenge?: string
+  task_id?: string
+  status: 'issuing' | 'failed'
+  error?: string
+  created_at: string
+  updated_at?: string
+  serving_host_id?: string
 }
 
 export interface AppEntity {
@@ -62,6 +82,8 @@ export interface AppEntity {
   proxy_gateway_host_id?: string
   proxy_upstream?: string
   proxy_websocket?: boolean
+  /** 后台签发中的待生效绑定（域名已按 HTTP 生效，成功后自动升级 HTTPS） */
+  proxy_pending?: ProxyPending | null
   current_commit?: string
   last_deploy_at?: string
   created_at: string

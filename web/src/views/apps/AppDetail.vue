@@ -259,6 +259,9 @@ interface ProxyDomainRow {
   id: number
   domain: string
   cert_id: string
+  // HTTPS 开关：关闭 = 仅 HTTP 访问，不匹配/不签发证书；开启但无可用证书时
+  // 保存后先以 HTTP 生效，证书由后端后台签发，成功后自动升级到 443。
+  https: boolean
   force_https: boolean
   cover: CertCover | null
   loading: boolean
@@ -268,11 +271,12 @@ interface ProxyDomainRow {
 }
 
 let nextProxyRowId = 1
-function newProxyRow(domain = '', certId = '', forceHttps = false): ProxyDomainRow {
+function newProxyRow(domain = '', certId = '', forceHttps = false, https = true): ProxyDomainRow {
   return {
     id: nextProxyRowId++,
     domain,
     cert_id: certId,
+    https,
     force_https: forceHttps,
     cover: null,
     loading: false,
@@ -293,8 +297,6 @@ const proxyForm = ref({
 })
 const savingProxy = ref(false)
 const proxyActionLabel = ref('')
-// 服务端报告「没有可用证书」的域名：展示为可重试的提示区（管理员可就地签发）
-const proxyMissingDomains = ref<string[]>([])
 
 // 证书自动签发编排（与创建页共用）：ACME 账户、验证方式、任务日志弹窗
 const {
@@ -308,7 +310,7 @@ const {
   logShow: certLogShow,
   logTaskId: certLogTaskId,
   logDomains: certLogDomains,
-  issueDomains,
+  openTaskLog,
 } = useCertIssuance()
 
 function syncProxyForm() {
@@ -317,7 +319,13 @@ function syncProxyForm() {
     if (app.value.proxy_domains && app.value.proxy_domains.length > 0) {
       // auto=true 的绑定在下次保存时由服务端重新匹配（不把已物化的旧 ID
       // 当成用户显式选择，否则证书过期后会绑回一张旧证）。
-      rows = app.value.proxy_domains.map((d) => newProxyRow(d.domain, d.auto ? '' : d.cert_id, d.force_https ?? false))
+      rows = app.value.proxy_domains.map((d) => newProxyRow(
+        d.domain,
+        d.auto ? '' : d.cert_id,
+        d.force_https ?? false,
+        // 存量记录没有该字段 = 默认启用 HTTPS（历史绑定都带证书）。
+        d.https !== false,
+      ))
     } else if (app.value.domain) {
       rows = [newProxyRow(app.value.domain)]
     }
@@ -335,7 +343,6 @@ function syncProxyForm() {
     // WebSocket 开关同样来自服务端存量：存量记录没有该字段时默认 true，
     // 与此前同步恒渲染 Upgrade 头的行为一致，避免老应用被静默关掉。
     proxyForm.value.websocket = app.value.proxy_websocket ?? true
-    proxyMissingDomains.value = []
   }
 }
 
@@ -351,6 +358,11 @@ function probeProxyDomain(row: ProxyDomainRow) {
   row.cover = null
   row.error = ''
   if (!d) {
+    row.loading = false
+    return
+  }
+  // 仅 HTTP 的域名不需要证书，探测只会产生“暂无证书”噪音。
+  if (!row.https) {
     row.loading = false
     return
   }
@@ -372,6 +384,15 @@ function probeProxyDomain(row: ProxyDomainRow) {
 }
 
 function onProxyDomainInput(row: ProxyDomainRow) {
+  probeProxyDomain(row)
+}
+
+// 切换 HTTPS：关掉时丢弃覆盖探测结果（该域名不再需要证书）；打开时重新探测。
+function onProxyHttpsChange(row: ProxyDomainRow) {
+  row.seq++
+  row.cover = null
+  row.loading = false
+  if (!row.https) return
   probeProxyDomain(row)
 }
 
@@ -440,10 +461,13 @@ const proxyActiveDomains = computed(() =>
 const proxyAutoDomains = computed(() =>
   // cover 为 null = 尚未探测过（进页不再自动探测）：按“未知”排除，
   // 否则已绑定域名每次进页都会被误算进“暂无可用证书”区。
-  proxyActiveDomains.value.filter((r) => !r.cert_id && r.cover !== null && !proxyDomainHasUsableCert(r)),
+  proxyActiveDomains.value.filter((r) => r.https && !r.cert_id && r.cover !== null && !proxyDomainHasUsableCert(r)),
 )
 
 function proxyDomainHint(row: ProxyDomainRow): { tone: 'ok' | 'warn'; text: string } {
+  if (!row.https) {
+    return { tone: 'ok', text: '仅 HTTP 访问（不匹配、不签发证书）' }
+  }
   if (row.cert_id) {
     const c = certs.value.find((x) => x.id === row.cert_id)
     // 显式指定仍允许保存过期/未生效证书（接管遗留材料），但提示不能再是 ok：
@@ -472,10 +496,10 @@ function proxyDomainHint(row: ProxyDomainRow): { tone: 'ok' | 'warn'; text: stri
     }
     return {
       tone: 'warn',
-      text: `已有覆盖证书但当前不可用（${row.cover.reason || '不可用'}），保存时将尝试自动签发`,
+      text: `已有覆盖证书但当前不可用（${row.cover.reason || '不可用'}），保存时先以 HTTP 生效，并在后台重新签发`,
     }
   }
-  return { tone: 'warn', text: '暂无覆盖证书，保存时将尝试自动签发' }
+  return { tone: 'warn', text: '暂无覆盖证书：保存时先以 HTTP 生效，证书在后台签发，成功后自动启用 HTTPS' }
 }
 
 const boundDomains = computed<string[]>(() => {
@@ -625,14 +649,16 @@ async function doSaveForward() {
 }
 
 // 绑定载荷：cert_id 省略 = 由服务端按域名自动匹配当前可用证书并在保存时
-// 物化具体 ID，前端不猜测证书覆盖关系（与创建页同一套契约）。
+// 物化具体 ID，前端不猜测证书覆盖关系（与创建页同一套契约）。https=false 的
+// 域名不参与证书匹配/签发，只按 80 明文提供访问。
 function proxyBindList(): ProxyBindDomain[] {
   return proxyForm.value.domains
     .filter((r) => r.domain.trim())
     .map((r) => ({
       domain: r.domain.trim().toLowerCase(),
-      cert_id: r.cert_id || undefined,
-      force_https: r.force_https || undefined,
+      cert_id: r.https ? (r.cert_id || undefined) : undefined,
+      https: r.https,
+      force_https: r.https ? (r.force_https || undefined) : undefined,
     }))
 }
 
@@ -643,49 +669,20 @@ function sendProxyBind(list: ProxyBindDomain[]) {
     gateway_host_id: proxyForm.value.gateway_host_id || undefined,
     upstream: proxyForm.value.upstream.trim() || undefined,
     websocket: proxyForm.value.websocket,
+    // 管理员：缺证书的域名交给后端后台签发（请求立即返回，不再前端等待）。
+    auto_issue: canIssue.value ? true : undefined,
+    account_id: canIssue.value ? (issueAccountId.value || undefined) : undefined,
+    challenge: canIssue.value ? (issueChallenge.value || undefined) : undefined,
   })
 }
 
-// 本次反代配置下域名流量落地的服务主机：local = 应用主机，gateway = 网关主机。
-// http-01 签发靠它转发挑战（应用域名的解析指向这里，不指向控制端）。
-function proxyServingHostId(): string | undefined {
-  if (proxyForm.value.mode === 'gateway') return proxyForm.value.gateway_host_id || undefined
-  return app.value?.host_id || undefined
-}
+// 后台待生效绑定：域名已按 HTTP 生效，证书签发成功后自动升级 HTTPS。
+const proxyPending = computed(() => app.value?.proxy_pending ?? null)
+const proxyPendingDomainNames = computed(() => (app.value?.proxy_pending?.domains ?? []).map((d) => d.domain))
 
-// 缺证书域名就地签发后重试整批绑定：只由管理员触发，失败保留提示区可重试。
-async function issueMissingAndBind(missing: string[]) {
-  if (missing.length === 0) return
-  savingProxy.value = true
-  proxyActionLabel.value = '签发证书中…'
-  try {
-    const issued = await issueDomains(missing, proxyServingHostId())
-    if (issued.state === 'in_progress') {
-      // 后台仍在签发：只提示进度，不诱导「重试」重复下单（AGENTS.md §3.7）
-      message.info(`${issued.error}。请勿重复发起签发`)
-      return
-    }
-    if (!issued.ok) {
-      message.error(`证书签发失败：${issued.error || '未知原因'}；可稍后重试或在证书中心手动签发`)
-      return
-    }
-    proxyActionLabel.value = '绑定反代中…'
-    try {
-      const res = await sendProxyBind(proxyBindList())
-      proxyMissingDomains.value = []
-      message.success(`已为 ${missing.join('、')} 签发证书并完成反代绑定`)
-      if (res.warnings && res.warnings.length > 0) {
-        message.warning(`反代已生效，但有残留未清理：${res.warnings.join('；')}`)
-      }
-      await loadApp()
-    } catch (e: any) {
-      proxyMissingDomains.value = Array.isArray(e?.missingDomains) ? e.missingDomains : missing
-      message.error(`证书已签发但重新绑定失败：${e?.message || e}`)
-    }
-  } finally {
-    proxyActionLabel.value = ''
-    savingProxy.value = false
-  }
+function retryPendingIssue() {
+  // 重新提交当前表单即重新受理（服务端会覆盖旧意图并重新签发缺失证书）。
+  void doBindProxy()
 }
 
 async function doBindProxy() {
@@ -728,38 +725,29 @@ async function doBindProxy() {
 
   const domains = proxyBindList()
   savingProxy.value = true
-  proxyMissingDomains.value = []
   proxyActionLabel.value = '绑定反代中…'
-  let missing: string[] = []
   try {
     // 绑定响应可能带 warnings（旧目标主机离线、旧配置残留等）：绑定本身
     // 已生效，但残留必须让用户看见，不能只报“已下发”。
     const res = await sendProxyBind(domains)
-    message.success('反代配置已下发')
+    if (res.pending) {
+      // 域名已按 HTTP 生效，证书在后台签发；用户无需停留等待。
+      message.info(res.message || `域名已绑定（HTTP），${res.pending.domains.map((d) => d.domain).join('、')} 的证书在后台签发，成功后自动启用 HTTPS`)
+    } else if (res.missing_domains?.length) {
+      message.warning(`以下域名暂无可用证书，已按 HTTP 生效：${res.missing_domains.join('、')}；签发证书后重新保存即可启用 HTTPS`)
+    } else {
+      message.success('反代配置已下发')
+    }
     if (res.warnings && res.warnings.length > 0) {
       message.warning(`反代已生效，但有残留未清理：${res.warnings.join('；')}`)
     }
     await loadApp()
-    return
   } catch (e: any) {
-    missing = Array.isArray(e?.missingDomains) ? e.missingDomains : []
-    if (missing.length === 0) {
-      message.error(e.message || '下发失败')
-      return
-    }
-    // 服务端在写任何主机之前整体拒绝：列出缺证书域名，管理员可一次性签发。
-    proxyMissingDomains.value = missing
-    if (!canIssue.value) {
-      message.warning(`以下域名没有可用证书：${missing.join('、')}；当前账号无签发权限，请联系管理员到证书中心签发覆盖证书后重试`)
-      return
-    }
+    message.error(e.message || '下发失败')
   } finally {
     proxyActionLabel.value = ''
     savingProxy.value = false
   }
-
-  if (missing.length === 0) return
-  await issueMissingAndBind(missing)
 }
 
 async function doUnbindProxy() {
@@ -774,7 +762,6 @@ async function doUnbindProxy() {
       if (r.timer) clearTimeout(r.timer)
     }
     proxyForm.value.domains = []
-    proxyMissingDomains.value = []
     await loadApp()
   } catch (e: any) {
     message.error(e.message || '解绑失败')
@@ -4098,6 +4085,16 @@ onUnmounted(() => {
                           {{ proxyDomainHint(row).text }}
                         </div>
                         <div style="display: flex; align-items: center; gap: 8px; margin-top: 6px">
+                          <NSwitch
+                            :value="row.https"
+                            size="small"
+                            @update:value="(v: boolean) => { row.https = v; onProxyHttpsChange(row) }"
+                          />
+                          <span style="font-size: 13px">HTTPS</span>
+                          <span v-if="row.https" class="field-hint tip-hint">无可用证书时先按 HTTP 绑定，证书后台签发成功后自动升级</span>
+                          <span v-else class="field-hint tip-hint">仅 HTTP 访问，不匹配也不签发证书</span>
+                        </div>
+                        <div v-if="row.https" style="display: flex; align-items: center; gap: 8px; margin-top: 4px">
                           <NSwitch v-model:value="row.force_https" size="small" />
                           <span style="font-size: 13px">强制 HTTPS</span>
                           <span v-if="!row.force_https" class="field-hint tip-hint">关闭后 http:// 直接访问，不跳转 https</span>
@@ -4134,25 +4131,45 @@ onUnmounted(() => {
                       </NCollapseItem>
                     </NCollapse>
 
-                    <!-- 上次绑定被服务端整体拒绝（未做任何主机写入）：可直接就地签发后重试 -->
-                    <NAlert v-if="proxyMissingDomains.length > 0" type="warning" size="small" :show-icon="true">
-                      <template #header>以下域名没有可用证书</template>
-                      {{ proxyMissingDomains.join('、') }}：服务端未找到覆盖且当前可用的证书，本次未做任何主机变更。
-                      <template v-if="canIssue">可直接就地签发一张多 SAN 证书后自动重试绑定。</template>
-                      <template v-else>当前账号无证书签发权限，请联系管理员到证书中心签发覆盖证书后重试。</template>
+                    <!-- 后台待生效绑定：域名已按 HTTP 生效，证书签发成功后自动升级 HTTPS -->
+                    <NAlert
+                      v-if="proxyPending"
+                      :type="proxyPending.status === 'failed' ? 'warning' : 'info'"
+                      size="small"
+                      :show-icon="true"
+                    >
+                      <template #header>
+                        {{ proxyPending.status === 'failed' ? '证书签发失败，域名仍以 HTTP 提供服务' : '证书后台签发中，域名已按 HTTP 生效' }}
+                      </template>
+                      {{ proxyPendingDomainNames.join('、') }}：
+                      <template v-if="proxyPending.status === 'failed'">
+                        {{ proxyPending.error || '证书签发未完成' }}。站点当前仅 HTTP 可访问，可稍后重新签发，成功后自动启用 HTTPS。
+                      </template>
+                      <template v-else>
+                        证书正在后台签发，成功后自动启用 HTTPS，无需停留等待。
+                      </template>
                       <div style="margin-top: 8px">
                         <NSpace>
                           <NButton
-                            v-if="canIssue"
+                            size="small"
+                            secondary
+                            type="primary"
+                            :disabled="!proxyPending.task_id"
+                            @click="openTaskLog(proxyPending.task_id || '', proxyPendingDomainNames)"
+                          >
+                            查看签发日志
+                          </NButton>
+                          <NButton
+                            v-if="proxyPending.status === 'failed'"
                             size="small"
                             type="primary"
                             secondary
                             :loading="savingProxy"
-                            @click="issueMissingAndBind(proxyMissingDomains)"
+                            @click="retryPendingIssue"
                           >
-                            签发并重试绑定
+                            重新签发
                           </NButton>
-                          <NButton v-else size="small" @click="router.push('/certs')">
+                          <NButton size="small" @click="router.push('/certs')">
                             前往证书中心
                           </NButton>
                         </NSpace>
@@ -4163,11 +4180,11 @@ onUnmounted(() => {
                     <template v-if="proxyAutoDomains.length > 0">
                       <NAlert type="info" size="small" :show-icon="true">
                         <template #header>部分域名暂无可用证书</template>
-                        保存时会先尝试自动绑定；服务端报告缺失证书后，将为这些域名（{{ proxyAutoDomains.map((r) => r.domain.trim()).join('、') }}）自动签发一张多 SAN 证书，成功后再重试绑定。
+                        保存后这些域名（{{ proxyAutoDomains.map((r) => r.domain.trim()).join('、') }}）会先以 HTTP 生效，证书在后台自动签发（一张多 SAN 证书），成功后自动升级为 HTTPS，无需停留等待。
                       </NAlert>
                       <NAlert v-if="!canIssue" type="warning" size="small" :show-icon="true">
                         <template #header>当前账号无证书签发权限</template>
-                        证书签发仅管理员可用。保存时会绑定已有可用证书的域名；缺失域名请联系管理员签发，或在高级中手动指定已有证书。
+                        保存时会先以 HTTP 绑定；缺失域名请联系管理员签发，或在高级中手动指定已有证书。
                       </NAlert>
                       <NAlert v-else-if="issueAccounts.length === 0" type="warning" size="small" :show-icon="true">
                         <template #header>尚未配置 ACME 账户</template>

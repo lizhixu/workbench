@@ -51,10 +51,10 @@ type Application struct {
 	RegistryVaultID string            `json:"registry_vault_id,omitempty"` // vault credential for private container registries
 	CIRepo          string            `json:"ci_repo,omitempty"`           // optional linked GitHub repo for GitHub Actions workflow generation
 	EnvVars         map[string]string `json:"env_vars,omitempty"`          // supports "{{ vault:<id>:<key> }}" references
-	Ports          []PortMapping     `json:"ports,omitempty"`
-	Volumes        []string          `json:"volumes,omitempty"`         // "host:container" docker -v specs
-	HealthcheckURL string            `json:"healthcheck_url,omitempty"` // e.g. "http://127.0.0.1:8080/healthz"
-	ContainerName  string            `json:"container_name,omitempty"`
+	Ports           []PortMapping     `json:"ports,omitempty"`
+	Volumes         []string          `json:"volumes,omitempty"`         // "host:container" docker -v specs
+	HealthcheckURL  string            `json:"healthcheck_url,omitempty"` // e.g. "http://127.0.0.1:8080/healthz"
+	ContainerName   string            `json:"container_name,omitempty"`
 	// Takeover tracking: non-empty only when adopted from an unmanaged host
 	// container or external Compose stack. Honored exclusively before the
 	// first successful deployment (LastDeployAt.IsZero()).
@@ -78,8 +78,11 @@ type Application struct {
 	// write it.
 	Domain string `json:"domain,omitempty"`
 	// ProxyDomains lists every bound hostname with the certificate that
-	// serves it — each domain carries its own explicit CertID (no domain
-	// auto-matching, no auto-issuance on bind).
+	// serves it. An empty CertID is a supported state, not a broken record: the
+	// domain is served over plain HTTP (https=false, or HTTPS still waiting for
+	// the background issuance). Missing certs never fail a bind — the binding
+	// lands over HTTP and proxy_pending upgrades it to :443 once the certificate
+	// arrives.
 	ProxyDomains       []DomainBinding `json:"proxy_domains,omitempty"`
 	ProxyMode          string          `json:"proxy_mode,omitempty"`            // "local" | "gateway"
 	ProxyGatewayHostID string          `json:"proxy_gateway_host_id,omitempty"` // gateway node host id
@@ -106,6 +109,16 @@ type Application struct {
 	// would have silently dropped Upgrade headers from legacy apps.
 	ProxyWebSocket *bool `json:"proxy_websocket,omitempty"`
 
+	// ProxyPending records a binding request whose certificates are not
+	// available yet and are being issued in the background (async bind). The
+	// requested binding is already live over plain HTTP; this field only carries
+	// the intent to upgrade it to :443. The reconciler replays the whole request
+	// in one atomic push once every domain is covered and clears the field. A
+	// failed issuance leaves the intent here with status=failed and its reason,
+	// so the UI can offer a retry without re-typing the form — and without
+	// accumulating certificate rows (the center row is keyed by the domain set).
+	ProxyPending *ProxyPending `json:"proxy_pending,omitempty"`
+
 	// Runtime state.
 	CurrentCommit string    `json:"current_commit,omitempty"`
 	LastDeployAt  time.Time `json:"last_deploy_at,omitempty"`
@@ -125,6 +138,34 @@ type PortMapping struct {
 	BindScope string `json:"bind_scope,omitempty"`
 }
 
+// ProxyPending statuses.
+const (
+	ProxyPendingIssuing = "issuing" // 证书后台签发中（或待重试的签发任务）
+	ProxyPendingFailed  = "failed"  // 最近一次签发/落地失败，等待人工重试
+)
+
+// ProxyPending is a domain-binding intent whose missing certificates are
+// being issued in the background. It stores the complete requested binding
+// set (not just the missing domains) so completion applies the request as one
+// full-replace bind — a partial bind could leave the site in a state the user
+// never asked for. Domains keep their explicit CertID override when the user
+// chose one; empty CertID is resolved automatically at completion time.
+type ProxyPending struct {
+	Domains       []DomainBinding `json:"domains"`
+	Mode          string          `json:"mode"`
+	GatewayHostID string          `json:"gateway_host_id,omitempty"`
+	Upstream      string          `json:"upstream,omitempty"`
+	WebSocket     *bool           `json:"websocket,omitempty"`
+	AccountID     string          `json:"account_id,omitempty"`
+	Challenge     string          `json:"challenge,omitempty"`
+	TaskID        string          `json:"task_id,omitempty"`
+	Status        string          `json:"status"`
+	Error         string          `json:"error,omitempty"`
+	CreatedAt     time.Time       `json:"created_at"`
+	UpdatedAt     time.Time       `json:"updated_at,omitempty"`
+	ServingHostID string          `json:"serving_host_id,omitempty"`
+}
+
 // DomainBinding is one bound hostname plus the certificate that serves it.
 // CertID always holds the concrete certificate in use: when the caller leaves
 // cert_id empty (auto), the server resolves the best usable covering cert and
@@ -134,11 +175,23 @@ type PortMapping struct {
 // "自动匹配" and re-resolves on the next save instead of pinning the old cert.
 type DomainBinding struct {
 	Domain string `json:"domain"`
+	// CertID is the concrete certificate serving this domain. Empty means the
+	// domain is served over plain HTTP only (no certificate needed): either
+	// https=false, or HTTPS was requested but no usable certificate exists yet
+	// (the binding is already live on :80 and gets upgraded when the
+	// background issuance lands).
 	CertID string `json:"cert_id"`
 	Auto   bool   `json:"auto,omitempty"`
+	// HTTPS controls whether the domain is served over TLS. nil keeps the
+	// historical default: use a certificate when one is available, otherwise
+	// plain HTTP. false explicitly disables HTTPS for this domain — no cert is
+	// matched or issued. true asks for HTTPS; a missing certificate is issued
+	// in the background and the domain is served over HTTP until it lands.
+	HTTPS *bool `json:"https,omitempty"`
 	// ForceHTTPS, when true, makes the port-80 vhost 301-redirect to
 	// HTTPS. False (the default) serves the app directly over plain
-	// HTTP on :80 — the redirect is opt-in, never assumed.
+	// HTTP on :80 — the redirect is opt-in, never assumed. Ignored while the
+	// domain has no certificate (there is no HTTPS endpoint to redirect to yet).
 	ForceHTTPS bool `json:"force_https,omitempty"`
 }
 

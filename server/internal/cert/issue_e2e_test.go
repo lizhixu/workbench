@@ -411,7 +411,7 @@ func TestIssueHTTP01ViaForwardVhost(t *testing.T) {
 	}
 
 	installed, cleaned := 0, 0
-	fwd := &http01ForwardSpec{Install: func() (func(), error) {
+	fwd := &HTTP01ForwardSpec{Install: func() (func(), error) {
 		installed++
 		return func() { cleaned++ }, nil
 	}}
@@ -476,7 +476,7 @@ func TestIssueForwardInstallFailureFailsFast(t *testing.T) {
 	}
 
 	cleaned := 0
-	fwd := &http01ForwardSpec{Install: func() (func(), error) {
+	fwd := &HTTP01ForwardSpec{Install: func() (func(), error) {
 		return func() { cleaned++ }, fmt.Errorf("agent offline (test)")
 	}}
 	_, _, _, _, _, err = h.issueACME(acc, []string{"example.com"}, ChallengeHTTP01, nil, fwd)

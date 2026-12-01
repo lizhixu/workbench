@@ -14,7 +14,7 @@ import {
 } from '../../api/apps'
 import {
   bindProxy, getCertCover, listCerts,
-  type CertCover, type Certificate, type ProxyBindDomain,
+  type CertCover, type Certificate,
 } from '../../api/certs'
 import { listHosts } from '../../api/hosts'
 import { getNetworkConfig, listNetworkNodes, probeMeshIP, type NetworkConfig } from '../../api/network'
@@ -215,6 +215,9 @@ export interface CreateDomainItem {
   id: number
   domain: string
   cert_id: string
+  // HTTPS 开关（默认开）：开启但暂无可用证书时，绑定仍会立即以 HTTP 生效，
+  // 证书由后端在后台签发，成功后自动升级到 443；关闭则仅 HTTP 访问且不签发证书。
+  https: boolean
   force_https: boolean
   certCover: CertCover | null
   loading: boolean
@@ -229,6 +232,7 @@ const domainRows = ref<CreateDomainItem[]>([
     id: nextRowId++,
     domain: '',
     cert_id: '',
+    https: true,
     force_https: false,
     certCover: null,
     loading: false,
@@ -240,10 +244,10 @@ const domainRows = ref<CreateDomainItem[]>([
 
 const availableCerts = ref<Certificate[]>([])
 const certOptions = ref<{ label: string; value: string }[]>([])
-// 提交按钮文案阶段化：签发证书中… / 绑定反代中…
+// 提交按钮文案（创建后绑定反代时短暂显示，不等待证书签发）
 const creatingLabel = ref('')
 
-// 证书自动签发编排（与详情页共用）：ACME 账户、验证方式、任务日志弹窗
+// 证书配置（与详情页共用）：ACME 账户、验证方式、任务日志弹窗
 const {
   canIssue,
   accounts: issueAccounts,
@@ -255,7 +259,6 @@ const {
   logShow: certLogShow,
   logTaskId: certLogTaskId,
   logDomains: certLogDomains,
-  issueDomains,
 } = useCertIssuance()
 
 function certDaysRemaining(notAfter: string): number {
@@ -291,6 +294,7 @@ function addDomainRow() {
     id: nextRowId++,
     domain: '',
     cert_id: '',
+    https: true,
     force_https: false,
     certCover: null,
     loading: false,
@@ -326,6 +330,11 @@ function onDomainRowChange(row: CreateDomainItem) {
     row.loading = false
     return
   }
+  // 仅 HTTP 的域名不需要证书，探测没有意义（也不该用“暂无证书”吓唬用户）。
+  if (!row.https) {
+    row.loading = false
+    return
+  }
   row.loading = true
   row.timer = setTimeout(async () => {
     const seq = row.seq
@@ -350,6 +359,15 @@ watch(() => form.domain, (newVal) => {
   }
 })
 
+// 切换 HTTPS：关掉时丢弃覆盖探测结果（该域名不再需要证书）；打开时重新探测。
+function onDomainHttpsChange(row: CreateDomainItem) {
+  row.seq++
+  row.certCover = null
+  row.loading = false
+  if (!row.https) return
+  onDomainRowChange(row)
+}
+
 onUnmounted(() => {
   for (const r of domainRows.value) {
     if (r.timer) clearTimeout(r.timer)
@@ -370,16 +388,17 @@ function domainHasUsableCert(row: CreateDomainItem): boolean {
 // 让“部分域名暂无可用证书”提醒闪烁一次；探测失败落回 cover=null 的行
 // 仍算未覆盖（提交时服务端说了算）。
 const autoIssueDomains = computed(() => {
-  return activeDomains.value.filter((r) => !r.cert_id && !r.loading && !domainHasUsableCert(r))
+  return activeDomains.value.filter((r) => r.https && !r.cert_id && !r.loading && !domainHasUsableCert(r))
 })
 
 const hasUncoveredDomains = computed(() => autoIssueDomains.value.length > 0)
 
 const overallCertStatus = computed<'' | 'covered' | 'issue' | 'selected'>(() => {
-  if (activeDomains.value.length === 0) return ''
-  if (activeDomains.value.some((r) => r.loading)) return ''
-  if (activeDomains.value.every((r) => !!r.cert_id)) return 'selected'
-  if (autoIssueDomains.value.length === 0) return 'covered'
+  const tlsRows = activeDomains.value.filter((r) => r.https)
+  if (tlsRows.length === 0) return ''
+  if (tlsRows.some((r) => r.loading)) return ''
+  if (tlsRows.every((r) => !!r.cert_id)) return 'selected'
+  if (!tlsRows.some((r) => !r.cert_id && !domainHasUsableCert(r))) return 'covered'
   return 'issue'
 })
 
@@ -390,6 +409,9 @@ const certOverrideOptions = computed(() => [
 ])
 
 function domainCertHint(row: CreateDomainItem): { tone: 'ok' | 'warn'; text: string } {
+  if (!row.https) {
+    return { tone: 'ok', text: '仅 HTTP 访问（不匹配、不签发证书）' }
+  }
   if (row.cert_id) {
     const c = availableCerts.value.find((x) => x.id === row.cert_id)
     // 显式指定仍允许保存过期/未生效证书（接管遗留材料），但提示不能再是 ok：
@@ -416,10 +438,10 @@ function domainCertHint(row: CreateDomainItem): { tone: 'ok' | 'warn'; text: str
     }
     return {
       tone: 'warn',
-      text: `已有覆盖证书但当前不可用（${row.certCover.reason || '不可用'}），保存时将尝试自动签发`,
+      text: `已有覆盖证书但当前不可用（${row.certCover.reason || '不可用'}），保存时先以 HTTP 绑定，并在后台重新签发，成功后自动启用 HTTPS`,
     }
   }
-  return { tone: 'warn', text: '暂无覆盖证书，保存时将尝试自动签发' }
+  return { tone: 'warn', text: '暂无覆盖证书：保存时先以 HTTP 绑定，证书在后台签发，成功后自动启用 HTTPS' }
 }
 
 // 选模板后预填端口与卷，参数控件读模板 EnvFields
@@ -1526,85 +1548,41 @@ function validate(): string | null {
   return null
 }
 
-// 创建后的域名绑定编排：先让服务端自动匹配可用证书直接绑定；返回 missing_domains
-// 时对这组域名批量签发一张多 SAN 证书再重试整批绑定。签发/重试失败则退化为绑定
-// 已备妥的域名子集并告警。任何失败都不回滚应用创建、不阻断跳转。
+// 创建后的域名绑定：一次请求完成，绝不在前端等待证书签发。
+// 服务端对无证书的域名直接按 HTTP 绑定，并把缺失证书列入 proxy_pending，
+// 由后端后台签发；成功后自动把该域名升级到 443。HTTPS 关闭的域名不参与匹配
+// 与签发。绑定失败不回滚应用创建，也不阻断跳转。
 async function bindDomainsWithCert(appId: string) {
   const rows = activeDomains.value
   if (rows.length === 0) return
   const domains = rows.map((r) => ({
     domain: r.domain.trim().toLowerCase(),
-    cert_id: r.cert_id || undefined,
-    force_https: r.force_https || undefined,
+    cert_id: r.https ? (r.cert_id || undefined) : undefined,
+    https: r.https,
+    force_https: r.https ? (r.force_https || undefined) : undefined,
   }))
-  const doBind = (list: ProxyBindDomain[]) =>
-    bindProxy(appId, {
-      domains: list,
+  creatingLabel.value = '绑定反代中…'
+  try {
+    const res = await bindProxy(appId, {
+      domains,
       mode: form.proxy_mode,
       gateway_host_id: form.proxy_mode === 'gateway' ? form.gateway_host_id || undefined : undefined,
+      // 管理员可让后端直接后台签发缺失的证书；非管理员则先以 HTTP 生效。
+      auto_issue: canIssue.value ? true : undefined,
+      account_id: canIssue.value ? (issueAccountId.value || undefined) : undefined,
+      challenge: canIssue.value ? (issueChallenge.value || undefined) : undefined,
     })
-
-  creatingLabel.value = '绑定反代中…'
-  let missing: string[] = []
-  try {
-    const res = await doBind(domains)
     if (res?.warnings?.length) message.warning(res.warnings.join('；'))
-    message.success(`已绑定 ${domains.length} 个域名并下发反代`)
-    return
-  } catch (e: any) {
-    missing = Array.isArray(e?.missingDomains) ? e.missingDomains : []
-    if (missing.length === 0) {
-      message.warning(`应用已创建，但域名反代绑定失败：${e?.message || e}；可稍后在应用详情-域名与反代中重试`)
-      return
+    if (res?.pending) {
+      message.info(res.message || '域名已绑定（HTTP），证书正在后台签发，成功后自动启用 HTTPS')
+    } else {
+      message.success(`已绑定 ${domains.length} 个域名并下发反代`)
     }
+  } catch (e: any) {
+    message.warning(`应用已创建，但域名反代绑定失败：${e?.message || e}；可稍后在应用详情-域名与反代中重试`)
   } finally {
     creatingLabel.value = ''
   }
-
-  const failureNotes: string[] = []
-  if (!canIssue.value) {
-    failureNotes.push('当前账号无证书签发权限，请联系管理员签发覆盖证书')
-  } else {
-    creatingLabel.value = '签发证书中…'
-    // http-01 经域名服务主机转发应答（应用刚创建成功，服务主机已知：
-    // local = 应用主机，gateway = 网关主机）；DNS-01 不受影响。
-    const servingHost = form.proxy_mode === 'gateway'
-      ? form.gateway_host_id || undefined
-      : form.host_id || undefined
-    const issued = await issueDomains(missing, servingHost)
-    if (issued.ok) {
-      creatingLabel.value = '绑定反代中…'
-      try {
-        const retry = await doBind(domains)
-        if (retry?.warnings?.length) message.warning(retry.warnings.join('；'))
-        message.success(`已为 ${missing.join('、')} 签发证书，并完成 ${domains.length} 个域名的反代绑定`)
-        return
-      } catch (e: any) {
-        failureNotes.push(`证书已签发但重新绑定失败：${e?.message || e}`)
-      }
-    } else if (issued.state === 'in_progress') {
-      // 观察窗口结束 ≠ 签发失败：后台任务会自己入库，重复点「重试」会再下一单
-      failureNotes.push(`证书仍在签发中（后台继续执行，请勿重复发起签发），可到证书中心查看日志；签发完成后请重新绑定`)
-    } else {
-      failureNotes.push(`证书签发失败：${issued.error || '未知原因'}`)
-    }
-  }
-  creatingLabel.value = ''
-
-  const ready = domains.filter((d) => !missing.includes(d.domain))
-  if (ready.length > 0) {
-    creatingLabel.value = '绑定反代中…'
-    try {
-      await doBind(ready)
-      message.warning(`应用已创建，已绑定 ${ready.length} 个域名；${missing.join('、')} 未绑定：${failureNotes.join('；')}。可稍后在应用详情-域名与反代中重试`)
-    } catch (e: any) {
-      message.warning(`应用已创建，但域名反代绑定失败：${e?.message || e}；可稍后在应用详情-域名与反代中重试`)
-    } finally {
-      creatingLabel.value = ''
-    }
-    return
-  }
-  message.warning(`应用已创建，但域名未完成反代绑定：${failureNotes.join('；')}。可稍后在应用详情-域名与反代中重试`)
 }
 
 async function submit() {
@@ -2442,6 +2420,16 @@ onMounted(loadData)
                     {{ domainCertHint(item).text }}
                   </div>
                   <div style="display: flex; align-items: center; gap: 8px; margin-top: 6px">
+                    <NSwitch
+                      :value="item.https"
+                      size="small"
+                      @update:value="(v: boolean) => { item.https = v; onDomainHttpsChange(item) }"
+                    />
+                    <span style="font-size: 13px">HTTPS</span>
+                    <span v-if="item.https" class="hint">无可用证书时先按 HTTP 绑定，证书后台签发成功后自动升级</span>
+                    <span v-else class="hint">仅 HTTP 访问，不匹配也不签发证书</span>
+                  </div>
+                  <div v-if="item.https" style="display: flex; align-items: center; gap: 8px; margin-top: 4px">
                     <NSwitch v-model:value="item.force_https" size="small" />
                     <span style="font-size: 13px">强制 HTTPS</span>
                     <span v-if="!item.force_https" class="hint">关闭后 http:// 直接访问，不跳转 https</span>
@@ -2513,11 +2501,11 @@ onMounted(loadData)
                   </NCollapseItem>
                 </NCollapse>
 
-                <!-- 自动签发配置区：提交时服务端报告哪些域名无可用证书，再对这些域名批量签发 -->
+                <!-- 自动签发配置区：无证书的域名先以 HTTP 绑定，后端在后台签发并自动升级 -->
                 <template v-if="hasUncoveredDomains">
                   <NAlert type="info" size="small" :show-icon="true">
                     <template #header>部分域名暂无可用证书</template>
-                    提交时会先尝试自动绑定；服务端报告缺失证书后，将为这些域名（{{ autoIssueDomains.map((r) => r.domain.trim()).join('、') }}）自动签发一张多 SAN 证书，成功后再重试绑定。
+                    提交后这些域名（{{ autoIssueDomains.map((r) => r.domain.trim()).join('、') }}）会先以 HTTP 绑定生效，证书在后台自动签发（一张多 SAN 证书），成功后自动升级为 HTTPS，无需停留等待。
                   </NAlert>
                   <NAlert v-if="!canIssue" type="warning" size="small" :show-icon="true">
                     <template #header>当前账号无证书签发权限</template>

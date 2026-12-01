@@ -15,6 +15,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"watchman/proto/agentpb"
+	"watchman/server/internal/auth"
 	"watchman/server/internal/cert"
 	"watchman/server/internal/network"
 	"watchman/server/internal/rpc"
@@ -61,11 +62,44 @@ type ProxyHandler struct {
 	// interleave chunks; every push sequence takes this lock (binds are
 	// rare user actions, re-pushes rarer still — contention is negligible).
 	pushMu sync.Mutex
+	// pendingMu serializes the check-then-start step of an async bind: two
+	// concurrent 「保存」 clicks must not kick off two ACME orders for the
+	// same domain set. It never covers the issuance itself (which runs in
+	// the background) nor the host push of a completed bind.
+	pendingMu sync.Mutex
+	// bindMu serializes whole bind applies (validate → resolve → host push →
+	// persist). pushMu only guards the agent write sessions, so two applies
+	// could otherwise interleave: the reconciler completing an intent and a
+	// user save racing it both render a vhost and then persist; the loser's
+	// older snapshot could win, leaving nginx and apps.json describing
+	// different bindings. Acquired before pendingMu, never after it.
+	bindMu sync.Mutex
+	// pendingWake nudges the pending-bind reconciler so a completed issuance
+	// lands its vhost within a tick instead of waiting for the 30s scan.
+	pendingWake chan struct{}
+	// panelBaseURL resolves the panel's externally reachable base address
+	// (see settings.BaseURL) for the http-01 serving-host forward. Nil keeps
+	// forwarded http-01 disabled, matching the certificate hub's default.
+	panelBaseURL func() string
 }
 
 // NewProxyHandler creates the reverse-proxy binding handlers.
 func NewProxyHandler(reg *rpc.Registry, store *Store, hub *cert.Hub) *ProxyHandler {
-	return &ProxyHandler{reg: reg, store: store, hub: hub, log: slog.Default()}
+	return &ProxyHandler{
+		reg:         reg,
+		store:       store,
+		hub:         hub,
+		log:         slog.Default(),
+		pendingWake: make(chan struct{}, 1),
+	}
+}
+
+// SetPanelBaseURLProvider injects the panel address used as the http-01
+// forward vhost's proxy target. Background issuance has no HTTP request to
+// derive it from, so the wiring layer passes the same settings-based
+// resolver the certificate hub's renewal path uses.
+func (h *ProxyHandler) SetPanelBaseURLProvider(fn func() string) {
+	h.panelBaseURL = fn
 }
 
 // SetLogger overrides the structured logger (defaults to slog.Default()).
@@ -93,6 +127,11 @@ func (h *ProxyHandler) Register(writeRG *gin.RouterGroup) {
 type proxyDomainReq struct {
 	Domain string `json:"domain"`
 	CertID string `json:"cert_id"`
+	// HTTPS opts this domain into TLS. Absent keeps the default (use a
+	// certificate when one is available; plain HTTP otherwise), false means
+	// plain HTTP only (no certificate matched or issued), true asks for HTTPS
+	// (missing certificates are issued in the background).
+	HTTPS *bool `json:"https,omitempty"`
 	// ForceHTTPS opts this domain into the port-80 → HTTPS 301. Absent
 	// or false means :80 serves the app directly over plain HTTP.
 	ForceHTTPS bool `json:"force_https,omitempty"`
@@ -117,6 +156,14 @@ type proxyBindReq struct {
 	// Application.ProxyWebSocket) and renders exactly like the pre-change
 	// behavior — Upgrade headers on. Only an explicit false turns them off.
 	WebSocket *bool `json:"websocket,omitempty"`
+	// AutoIssue (admin only) turns missing certificates into a background
+	// issuance: the request is already applied over plain HTTP and the intent
+	// is kept for the reconciler to upgrade it to HTTPS, so callers never block
+	// on a multi-minute ACME flow. AccountID / Challenge select how that
+	// issuance runs.
+	AutoIssue bool   `json:"auto_issue,omitempty"`
+	AccountID string `json:"account_id,omitempty"`
+	Challenge string `json:"challenge,omitempty"`
 }
 
 // websocketEnabled resolves the effective WebSocket choice: nil (legacy
@@ -140,19 +187,32 @@ type proxyCertError struct {
 
 func (e *proxyCertError) Error() string { return e.msg }
 
-// resolveProxyCerts resolves one certificate per domain. Empty CertID means
-// auto: the best usable covering certificate is picked and its concrete ID is
-// written back into the binding. Explicit IDs keep the old strict checks
-// (existence, SAN coverage, key material) — an expired explicit certificate
-// is still allowed so operators can bind legacy material deliberately; the
-// UI labels it, and the next renewal re-pushes by identity.
+// resolveProxyCerts resolves one certificate per domain. A domain with
+// https=false is served over plain HTTP only: its CertID is cleared so the
+// vhost renders a single :80 server block and no certificate is required.
+// Empty CertID (with https unset/true) means auto: the best usable covering
+// certificate is picked and its concrete ID is written back into the binding.
+// When none exists the domain is reported in missing and returned as an
+// HTTP-only pair — binding must never be blocked on certificate issuance; the
+// caller either upgrades later (async issuance) or tells the user to issue one.
+// Explicit IDs keep the old strict checks (existence, SAN coverage, key
+// material) — an expired explicit certificate is still allowed so operators
+// can bind legacy material deliberately; the UI labels it, and the next
+// renewal re-pushes by identity.
 func resolveProxyCerts(hub *cert.Hub, domains []DomainBinding) (pairs []domainCertPair, missing []string, rerr *proxyCertError) {
 	pairs = make([]domainCertPair, 0, len(domains))
 	for _, d := range domains {
+		if d.HTTPS != nil && !*d.HTTPS {
+			d.CertID = ""
+			d.Auto = false
+			pairs = append(pairs, domainCertPair{binding: d})
+			continue
+		}
 		if d.CertID == "" {
 			crt, ok := hub.FindUsableByDomain(d.Domain)
 			if !ok {
 				missing = append(missing, d.Domain)
+				pairs = append(pairs, domainCertPair{binding: d})
 				continue
 			}
 			d.CertID = crt.ID
@@ -177,11 +237,6 @@ func resolveProxyCerts(hub *cert.Hub, domains []DomainBinding) (pairs []domainCe
 }
 
 func (h *ProxyHandler) bindProxy(c *gin.Context) {
-	app, ok := h.store.GetApp(c.Param("id"))
-	if !ok {
-		c.JSON(http.StatusNotFound, gin.H{"error": "app not found"})
-		return
-	}
 	var req proxyBindReq
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -196,30 +251,168 @@ func (h *ProxyHandler) bindProxy(c *gin.Context) {
 		return
 	}
 
-	// Normalize + validate every domain up front.
+	// Validate the auto-issue parameters before anything is written: an unknown
+	// challenge or a stale account id used to surface only after the binding had
+	// already landed, as a warning on a successful response — the operator saw
+	// "saved" plus "issuance did not start" and had no cue that the request
+	// itself was malformed. A missing ACME account is deliberately NOT rejected
+	// here: the binding still lands over HTTP and the warning explains why.
+	if req.AutoIssue && auth.RoleOf(c) == auth.RoleAdmin {
+		if verr := h.validatePendingIssue(req); verr != nil {
+			c.JSON(verr.status, verr.payload())
+			return
+		}
+	}
+
+	h.bindMu.Lock()
+	defer h.bindMu.Unlock()
+
+	plan, perr := h.planProxyBind(c.Param("id"), req)
+	if perr != nil {
+		c.JSON(perr.status, perr.payload())
+		return
+	}
+
+	pairs, missing, rerr := resolveProxyCerts(h.hub, plan.domains)
+	if rerr != nil {
+		c.JSON(rerr.status, gin.H{"error": rerr.msg})
+		return
+	}
+	// Domains without a certificate are bound over plain HTTP right away —
+	// HTTPS is opt-in per domain (https=false means no certificate at all),
+	// and a requested HTTPS whose certificate is missing must never block the
+	// binding. The pending issuance upgrades them to :443 when it lands.
+	intent := pendingBindings(plan.domains)
+	// Saving an identical binding while its background issuance is still running
+	// must neither cancel nor duplicate that ACME order. applyProxyBind keeps
+	// the matching intent (see keepPending), so startPendingBind can reuse the
+	// running task instead of persisting — and issuing — a second one. The
+	// comparison runs against the pre-apply intent: after apply the plan carries
+	// resolved cert ids, which would never equal the stored intent.
+	var inflight *ProxyPending
+	if len(missing) > 0 {
+		if cur := h.currentPending(plan.app.ID); cur != nil && cur.Status == ProxyPendingIssuing &&
+			samePendingBinding(cur, intent, plan.mode, plan.gatewayHostID, plan.upstreamOverride, plan.websocket) {
+			inflight = cur
+		}
+	}
+	warnings, aerr := h.applyProxyBind(plan, pairs)
+	if aerr != nil {
+		c.JSON(aerr.status, aerr.payload())
+		return
+	}
+	var pending *ProxyPending
+	missingNote := ""
+	if len(missing) > 0 {
+		if req.AutoIssue && auth.RoleOf(c) == auth.RoleAdmin {
+			pp, serr := h.startPendingBind(plan, req, missing, intent)
+			if serr != nil {
+				warnings = append(warnings, "证书自动签发未能启动："+serr.msg)
+			} else {
+				pending = pp
+			}
+		} else {
+			if inflight != nil {
+				pending = inflight
+			} else {
+				missingNote = fmt.Sprintf("以下域名暂无可用证书，已按 HTTP 方式提供访问：%s；签发证书后重新保存即可启用 HTTPS", strings.Join(missing, "、"))
+				warnings = append(warnings, missingNote)
+			}
+		}
+	}
+	resp := gin.H{
+		"ok":       true,
+		"domains":  plan.bindings(),
+		"mode":     plan.mode,
+		"upstream": plan.resolvedUpstream,
+	}
+	if len(missing) > 0 {
+		resp["missing_domains"] = missing
+	}
+	if pending != nil {
+		resp["pending"] = pending
+		resp["message"] = fmt.Sprintf("绑定已生效（HTTP）；以下域名的证书正在后台签发，成功后自动启用 HTTPS：%s", strings.Join(missing, "、"))
+	}
+	if len(warnings) > 0 {
+		resp["warnings"] = warnings
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
+// proxyBindError carries the HTTP status, message and (for the auto-issue
+// fallback) the unresolved domain list of a bind failure.
+type proxyBindError struct {
+	status  int
+	msg     string
+	missing []string
+}
+
+func (e *proxyBindError) payload() gin.H {
+	out := gin.H{"error": e.msg}
+	if len(e.missing) > 0 {
+		out["missing_domains"] = e.missing
+	}
+	return out
+}
+
+// proxyBindPlan is a validated bind request, before any host write. It stores
+// the complete binding set so completion of a pending (async) bind applies the
+// exact request the user submitted as one full-replace operation.
+type proxyBindPlan struct {
+	app              *Application
+	domains          []DomainBinding
+	mode             string
+	gatewayHostID    string
+	upstreamOverride string
+	websocket        *bool
+	targetHost       string
+	resolvedUpstream string
+	// pendingEpoch, when non-zero, marks this apply as the completion of that
+	// pending intent: only that intent is consumed afterwards, so a retry that
+	// replaced the intent mid-flight is not silently dropped. A plain save
+	// leaves it zero and lets keepPending decide (identical intent → preserved).
+	pendingEpoch time.Time
+}
+
+func (p *proxyBindPlan) bindings() []DomainBinding { return p.domains }
+
+// planProxyBind validates a bind request without touching any host: domain
+// shape / duplicates / cross-app ownership, mode, gateway selection and the
+// Windows guard. Certificate resolution and host preparation come later so the
+// async path can record the intent without a multi-minute nginx ensure.
+func (h *ProxyHandler) planProxyBind(appID string, req proxyBindReq) (*proxyBindPlan, *proxyBindError) {
+	app, ok := h.store.GetApp(appID)
+	if !ok {
+		return nil, &proxyBindError{status: http.StatusNotFound, msg: "app not found"}
+	}
+	if h.hub == nil {
+		return nil, &proxyBindError{status: http.StatusInternalServerError, msg: "证书中心未初始化"}
+	}
+
 	domains := make([]DomainBinding, 0, len(req.Domains))
 	seen := make(map[string]bool, len(req.Domains))
 	for i := range req.Domains {
 		domain := strings.TrimSpace(strings.ToLower(req.Domains[i].Domain))
 		if domain == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "域名不能为空"})
-			return
+			return nil, &proxyBindError{status: http.StatusBadRequest, msg: "域名不能为空"}
 		}
 		// The domain is interpolated verbatim into an nginx server block that
 		// is written as root on the gateway host. A strict hostname check keeps
 		// metacharacters (`;{}#$\n` …) from breaking out of the server_name
 		// directive — `nginx -t` only validates syntax, not intent.
 		if !validProxyDomain(domain) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("域名 %s 格式非法：仅允许小写字母、数字、连字符与点分隔", domain)})
-			return
+			return nil, &proxyBindError{status: http.StatusBadRequest, msg: fmt.Sprintf("域名 %s 格式非法：仅允许小写字母、数字、连字符与点分隔", domain)}
 		}
 		if seen[domain] {
-			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("域名 %s 在请求中重复", domain)})
-			return
+			return nil, &proxyBindError{status: http.StatusBadRequest, msg: fmt.Sprintf("域名 %s 在请求中重复", domain)}
 		}
 		seen[domain] = true
-		certID := strings.TrimSpace(req.Domains[i].CertID)
-		domains = append(domains, DomainBinding{Domain: domain, CertID: certID, ForceHTTPS: req.Domains[i].ForceHTTPS})
+		domains = append(domains, DomainBinding{
+			Domain:     domain,
+			CertID:     strings.TrimSpace(req.Domains[i].CertID),
+			HTTPS:      req.Domains[i].HTTPS,
+			ForceHTTPS: req.Domains[i].ForceHTTPS,
+		})
 	}
 
 	// One domain maps to exactly one app: two vhosts with the same
@@ -231,35 +424,10 @@ func (h *ProxyHandler) bindProxy(c *gin.Context) {
 		for _, b := range a.ProxyDomains {
 			for _, d := range domains {
 				if b.Domain != "" && strings.EqualFold(b.Domain, d.Domain) {
-					c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("域名 %s 已被应用 %q 绑定，请先解绑", d.Domain, a.Name)})
-					return
+					return nil, &proxyBindError{status: http.StatusConflict, msg: fmt.Sprintf("域名 %s 已被应用 %q 绑定，请先解绑", d.Domain, a.Name)}
 				}
 			}
 		}
-	}
-
-	// Resolve every binding's certificate before touching any host: explicit
-	// CertID is validated as-is, empty CertID auto-selects the best usable
-	// covering certificate and materializes its concrete ID into the stored
-	// binding (marked auto so the UI re-resolves on the next save instead of
-	// pinning a certificate that later expires). Unresolved domains are
-	// collected across the whole request so the caller gets one list to
-	// batch-issue instead of discovering them one by one.
-	if h.hub == nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "证书中心未初始化"})
-		return
-	}
-	pairs, missing, rerr := resolveProxyCerts(h.hub, domains)
-	if rerr != nil {
-		c.JSON(rerr.status, gin.H{"error": rerr.msg})
-		return
-	}
-	if len(missing) > 0 {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error":           fmt.Sprintf("以下域名没有可用证书：%s。请先签发覆盖这些域名的证书后再绑定", strings.Join(missing, "、")),
-			"missing_domains": missing,
-		})
-		return
 	}
 
 	mode := req.Mode
@@ -267,28 +435,26 @@ func (h *ProxyHandler) bindProxy(c *gin.Context) {
 		mode = "local"
 	}
 	if mode != "local" && mode != "gateway" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "反代模式必须是 local 或 gateway"})
-		return
+		return nil, &proxyBindError{status: http.StatusBadRequest, msg: "反代模式必须是 local 或 gateway"}
 	}
-
-	// Resolve the target host: local mode = app host; gateway mode = the
-	// designated gateway host.
 	targetHost := app.HostID
 	if mode == "gateway" {
 		if req.GatewayHostID == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "网关模式必须指定网关主机"})
-			return
+			return nil, &proxyBindError{status: http.StatusBadRequest, msg: "网关模式必须指定网关主机"}
 		}
 		if req.GatewayHostID == app.HostID {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "网关主机不能与应用主机相同（相同场景请改用 local 模式）"})
-			return
+			return nil, &proxyBindError{status: http.StatusBadRequest, msg: "网关主机不能与应用主机相同（相同场景请改用 local 模式）"}
 		}
 		targetHost = req.GatewayHostID
 	}
-	gatewayHub := h.reg.Hub(targetHost)
-	if gatewayHub == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "目标网关主机 Agent 不在线"})
-		return
+
+	// A manual upstream is interpolated verbatim into a root-written nginx
+	// config, so it must pass the strict host:port whitelist — an upstream
+	// carrying `;`, `}` or a newline would break out of the proxy_pass
+	// directive and poison the shared gateway host.
+	upstream := strings.TrimSpace(req.Upstream)
+	if upstream != "" && !validProxyUpstream(upstream) {
+		return nil, &proxyBindError{status: http.StatusBadRequest, msg: "Upstream 格式非法：仅允许 IP/主机名:端口（如 127.0.0.1:8080），端口 1~65535"}
 	}
 
 	// The reverse proxy is a system-managed nginx companion container whose
@@ -296,8 +462,30 @@ func (h *ProxyHandler) bindProxy(c *gin.Context) {
 	// mounts) assume a Linux host. Reject Windows up front instead of
 	// letting it fail deep inside a docker exec with a cryptic message.
 	if ag := h.reg.GetAgent(targetHost); ag != nil && strings.EqualFold(ag.OS, "windows") {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "反代绑定暂仅支持 Linux 主机（系统托管的反代 Nginx 容器依赖 Linux 宿主）"})
-		return
+		return nil, &proxyBindError{status: http.StatusBadRequest, msg: "反代绑定暂仅支持 Linux 主机（系统托管的反代 Nginx 容器依赖 Linux 宿主）"}
+	}
+
+	return &proxyBindPlan{
+		app:              app,
+		domains:          domains,
+		mode:             mode,
+		gatewayHostID:    req.GatewayHostID,
+		upstreamOverride: upstream,
+		websocket:        req.WebSocket,
+		targetHost:       targetHost,
+	}, nil
+}
+
+// applyProxyBind performs the host-side work of a fully resolved bind:
+// ensure the proxy container, compute the upstream, push certs + vhost,
+// reload, persist the binding and clean up stale targets. Both the
+// synchronous path and the async completion of a pending bind go through
+// here, so they can never diverge.
+func (h *ProxyHandler) applyProxyBind(plan *proxyBindPlan, pairs []domainCertPair) ([]string, *proxyBindError) {
+	app := plan.app
+	gatewayHub := h.reg.Hub(plan.targetHost)
+	if gatewayHub == nil {
+		return nil, &proxyBindError{status: http.StatusServiceUnavailable, msg: "目标网关主机 Agent 不在线"}
 	}
 
 	// Guarantee the proxy container BEFORE pushing anything: a broken host
@@ -308,37 +496,27 @@ func (h *ProxyHandler) bindProxy(c *gin.Context) {
 	ensureErr := h.ensureProxyNginx(gatewayHub)
 	h.pushMu.Unlock()
 	if ensureErr != nil {
+		status := http.StatusInternalServerError
 		if errors.Is(ensureErr, errProxyDockerUnavailable) ||
 			errors.Is(ensureErr, errProxyPortConflict) ||
 			errors.Is(ensureErr, errProxyImagePull) {
-			c.JSON(http.StatusConflict, gin.H{"error": ensureErr.Error()})
-		} else {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": ensureErr.Error()})
+			status = http.StatusConflict
 		}
-		return
+		return nil, &proxyBindError{status: status, msg: ensureErr.Error()}
 	}
 
 	// Compute the upstream unless overridden: local mode always proxies to
 	// the loopback app port; gateway mode prefers the overlay (100.x) path
 	// when both hosts are in the mesh, else 直连 the app host directly.
-	// A manual upstream is interpolated verbatim into a root-written nginx
-	// config, so it must pass the strict host:port whitelist — an upstream
-	// carrying `;`, `}` or a newline would break out of the proxy_pass
-	// directive and poison the shared gateway host.
-	upstream := strings.TrimSpace(req.Upstream)
-	if upstream != "" {
-		if !validProxyUpstream(upstream) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Upstream 格式非法：仅允许 IP/主机名:端口（如 127.0.0.1:8080），端口 1~65535"})
-			return
-		}
-	} else {
+	upstream := plan.upstreamOverride
+	if upstream == "" {
 		var err error
-		upstream, err = h.defaultUpstream(app, mode, req.GatewayHostID)
+		upstream, err = h.defaultUpstream(app, plan.mode, plan.gatewayHostID)
 		if err != nil {
-			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
-			return
+			return nil, &proxyBindError{status: http.StatusConflict, msg: err.Error()}
 		}
 	}
+	plan.resolvedUpstream = upstream
 
 	// 1. Push every cert + key to the nginx host, 2. push the vhost config,
 	// 3. validate + hot-reload nginx. Serialized against the renewal
@@ -350,16 +528,22 @@ func (h *ProxyHandler) bindProxy(c *gin.Context) {
 	for _, p := range pairs {
 		bindings = append(bindings, p.binding)
 	}
+	// Snapshot the request as submitted (CertID empty = auto) before the plan
+	// is rewritten with the resolved ids: keepPending compares the pending
+	// intent against what the user asked for, not against what was resolved.
+	intent := plan.domains
+	// Reflect the resolved state (cert IDs, HTTPS-only domains) in the plan so
+	// the caller's response describes what was actually persisted.
+	plan.domains = bindings
 	h.pushMu.Lock()
-	pushErr := h.pushVhost(gatewayHub, app.ID, pairs, upstream, websocketEnabled(req.WebSocket))
+	pushErr := h.pushVhost(gatewayHub, app.ID, pairs, upstream, websocketEnabled(plan.websocket))
 	h.pushMu.Unlock()
 	if pushErr != nil {
+		status := http.StatusInternalServerError
 		if errors.Is(pushErr, errReloadTimeout) {
-			c.JSON(http.StatusGatewayTimeout, gin.H{"error": pushErr.Error()})
-		} else {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": pushErr.Error()})
+			status = http.StatusGatewayTimeout
 		}
-		return
+		return nil, &proxyBindError{status: status, msg: pushErr.Error()}
 	}
 
 	// 4. Persist the binding on the application. `app` still holds the
@@ -367,22 +551,28 @@ func (h *ProxyHandler) bindProxy(c *gin.Context) {
 	// to clean up the previous binding's hosts.
 	if err := h.store.UpdateApp(app.ID, func(a *Application) error {
 		a.ProxyDomains = bindings
-		a.ProxyMode = mode
+		a.ProxyMode = plan.mode
 		a.ProxyUpstream = upstream
 		// Only an operator-supplied upstream counts as manual: a computed
 		// upstream must stay recomputable on the next migration, so a
 		// rebind without an explicit upstream clears the flag.
-		a.ProxyUpstreamManual = strings.TrimSpace(req.Upstream) != ""
-		a.ProxyWebSocket = req.WebSocket
-		if mode == "gateway" {
-			a.ProxyGatewayHostID = req.GatewayHostID
+		a.ProxyUpstreamManual = plan.upstreamOverride != ""
+		a.ProxyWebSocket = plan.websocket
+		if plan.mode == "gateway" {
+			a.ProxyGatewayHostID = plan.gatewayHostID
 		} else {
 			a.ProxyGatewayHostID = ""
 		}
+		// The pending intent is consumed only when this apply is its completion
+		// (the epoch ties the two together); an identical save keeps it alive so
+		// the upgrade still lands, and anything else (domains/topology changed,
+		// HTTPS switched off) supersedes it and drops it — see keepPending.
+		if a.ProxyPending != nil && !keepPending(a.ProxyPending, plan, intent) {
+			a.ProxyPending = nil
+		}
 		return nil
 	}); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
+		return nil, &proxyBindError{status: http.StatusInternalServerError, msg: err.Error()}
 	}
 
 	// 5. A full-replace bind can orphan the previous binding: rebinds across
@@ -391,17 +581,8 @@ func (h *ProxyHandler) bindProxy(c *gin.Context) {
 	// Clean both up now that the new binding is live; anything that cannot
 	// be cleaned (old host offline) surfaces as a warning instead of
 	// vanishing silently.
-	warnings := h.cleanupStaleProxyTargets(app, targetHost, bindings)
-	resp := gin.H{
-		"ok":       true,
-		"domains":  bindings,
-		"mode":     mode,
-		"upstream": upstream,
-	}
-	if len(warnings) > 0 {
-		resp["warnings"] = warnings
-	}
-	c.JSON(http.StatusOK, resp)
+	warnings := h.cleanupStaleProxyTargets(app, plan.targetHost, bindings)
+	return warnings, nil
 }
 
 // certCoversDomain reports whether any SAN of the certificate covers the
@@ -416,12 +597,27 @@ func certCoversDomain(crt *cert.Certificate, domain string) bool {
 }
 
 func (h *ProxyHandler) unbindProxy(c *gin.Context) {
+	// Serialize against binds/reconcile applies: otherwise a bind landing while
+	// the unbind removes the vhost leaves a live binding in apps.json whose
+	// config was just deleted from the host.
+	h.bindMu.Lock()
+	defer h.bindMu.Unlock()
 	app, ok := h.store.GetApp(c.Param("id"))
 	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "app not found"})
 		return
 	}
 	if len(app.ProxyDomains) == 0 {
+		if app.ProxyPending != nil {
+			// 只有待生效的后台签发意图：解绑就是放弃它，无需触碰任何主机。
+			if err := h.store.UpdateApp(app.ID, func(a *Application) error {
+				a.ProxyPending = nil
+				return nil
+			}); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
+		}
 		c.JSON(http.StatusOK, gin.H{"ok": true, "message": "该应用没有绑定域名"})
 		return
 	}
@@ -467,6 +663,11 @@ func (h *ProxyHandler) unbindProxy(c *gin.Context) {
 		// stale gateway id behind (and the app detail would keep showing a
 		// gateway binding that no longer exists).
 		a.ProxyGatewayHostID = ""
+		// 解绑同时丢弃未生效的后台签发意图：域名已明确不需要了，页面不该再
+		// 挂着一个「签发中」。注意 ACME 订单本身无法从中途取消，正在跑的
+		// 签发仍会结束并在证书中心留下（或更新）那条按域名集合派生的记录，
+		// 只是不会再被任何绑定使用；操作员可在证书中心直接删掉。
+		a.ProxyPending = nil
 		return nil
 	}); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -533,6 +734,11 @@ func (h *ProxyHandler) SyncProxyForHost(app *Application, oldHostID string) erro
 	if len(app.ProxyDomains) == 0 {
 		return nil
 	}
+	// Deployment-time migrations rewrite the same vhost/persisted upstream a
+	// concurrent bind writes; serialize them so the two renders cannot interleave
+	// and leave nginx serving a binding the store no longer holds.
+	h.bindMu.Lock()
+	defer h.bindMu.Unlock()
 	mode := app.ProxyMode
 	if mode == "" {
 		mode = "local"
@@ -753,6 +959,11 @@ func (h *ProxyHandler) pushVhost(agentHub *rpc.Hub, appID string, pairs []domain
 	confWritten := false
 	pushErr := func() error {
 		for _, p := range pairs {
+			if p.crt == nil {
+				// HTTP-only binding: nothing to push, and no cert file must be
+				// touched (it may not exist at all).
+				continue
+			}
 			if err := h.pushCertFiles(agentHub, p.binding.Domain, p.crt); err != nil {
 				return err
 			}
@@ -929,6 +1140,16 @@ func (h *ProxyHandler) cleanupStaleProxyTargets(oldApp *Application, newTargetHo
 			removed = append(removed, b)
 		}
 	}
+	// Domains switched to HTTP-only (https=false, or HTTPS waiting for a
+	// background issuance) no longer reference their certificate files; remove
+	// them so a stale cert cannot linger on the host after the enclosing vhost
+	// stopped serving :443. rm -f is idempotent, so adding a domain whose files
+	// never existed is harmless.
+	for _, b := range newBindings {
+		if b.Domain != "" && b.CertID == "" {
+			removed = append(removed, b)
+		}
+	}
 	if len(removed) > 0 {
 		hub := h.reg.Hub(newTargetHost)
 		if hub == nil {
@@ -1006,10 +1227,14 @@ func domainList(bindings []DomainBinding) []string {
 }
 
 // resolveBindingCerts resolves every domain binding of an app to its
-// certificate. Explicit CertIDs are honored as-is; legacy entries (empty
-// CertID, migrated from the single-domain era) fall back to the deterministic
-// best match, which is then frozen back onto the record — the once-implicit
-// choice becomes an explicit, durable fact the next caller can rely on.
+// certificate. Explicit CertIDs are honored as-is; a binding with https=false
+// is served over plain HTTP and paired with a nil certificate. Entries with an
+// empty CertID (legacy single-domain era, or HTTPS requested before the
+// certificate landed) fall back to the deterministic best match, which is then
+// frozen back onto the record — the once-implicit choice becomes an explicit,
+// durable fact the next caller can rely on. With no covering certificate at all
+// such a binding simply stays HTTP-only instead of failing the whole sync: a
+// domain without HTTPS is a valid state, not a broken record.
 func (h *ProxyHandler) resolveBindingCerts(app *Application) ([]domainCertPair, error) {
 	pairs := make([]domainCertPair, 0, len(app.ProxyDomains))
 	freeze := map[string]string{} // domain → cert id, for legacy entries
@@ -1019,20 +1244,26 @@ func (h *ProxyHandler) resolveBindingCerts(app *Application) ([]domainCertPair, 
 			continue
 		}
 		b.Domain = domain
+		if b.HTTPS != nil && !*b.HTTPS {
+			b.CertID = ""
+			pairs = append(pairs, domainCertPair{binding: b})
+			continue
+		}
 		if b.CertID != "" {
 			crt, ok := h.hub.Get(b.CertID)
 			if !ok || crt == nil {
-				return nil, fmt.Errorf("域名 %s 绑定的证书已不存在，请重新绑定证书", domain)
+				return nil, fmt.Errorf("域名 %s 绑定的证书已不存在，请重新绑定证书或改为仅 HTTP", domain)
 			}
 			pairs = append(pairs, domainCertPair{binding: b, crt: crt})
 			continue
 		}
 		crt, ok := h.hub.FindByDomain(domain)
 		if !ok || crt == nil {
-			return nil, fmt.Errorf("域名 %s 的存量绑定未记录证书，且证书中心没有覆盖它的证书，请先在应用详情绑定证书", domain)
+			pairs = append(pairs, domainCertPair{binding: b})
+			continue
 		}
 		freeze[domain] = crt.ID
-		pairs = append(pairs, domainCertPair{binding: DomainBinding{Domain: domain, CertID: crt.ID, Auto: true, ForceHTTPS: b.ForceHTTPS}, crt: crt})
+		pairs = append(pairs, domainCertPair{binding: DomainBinding{Domain: domain, CertID: crt.ID, Auto: true, ForceHTTPS: b.ForceHTTPS, HTTPS: b.HTTPS}, crt: crt})
 	}
 	if len(freeze) > 0 {
 		if err := h.store.UpdateApp(app.ID, func(a *Application) error {
@@ -1431,19 +1662,23 @@ func validProxyDomain(d string) bool {
 	return true
 }
 
-// renderVhosts produces the nginx config for one application: per domain an
-// 80→443 redirect block plus a 443 server block carrying that domain's own
-// certificate (each domain may come from a different CA/vendor). All blocks
-// proxy to the same upstream; nginx SNI picks the right cert per name.
+// renderVhosts produces the nginx config for one application. A domain with a
+// certificate gets an optional 80→443 redirect block plus a 443 server block
+// carrying that domain's own certificate (each domain may come from a
+// different CA/vendor); a domain without one (https=false, or HTTPS pending a
+// background issuance) gets a single :80 block that proxies the request
+// directly — binding never requires HTTPS. All blocks proxy to the same
+// upstream; nginx SNI picks the right cert per name.
 func renderVhosts(bindings []DomainBinding, upstream string, websocket bool) string {
 	var b strings.Builder
 	for _, bd := range bindings {
 		domain := bd.Domain
+		hasCert := bd.CertID != ""
 		fmt.Fprintf(&b, "# Generated by Watchman for %s\n", domain)
 		fmt.Fprintf(&b, "server {\n")
 		fmt.Fprintf(&b, "    listen 80;\n")
 		fmt.Fprintf(&b, "    server_name %s;\n", domain)
-		if bd.ForceHTTPS {
+		if hasCert && bd.ForceHTTPS {
 			fmt.Fprintf(&b, "    return 301 https://$host$request_uri;\n")
 		} else {
 			// No forced redirect: :80 serves the app directly over plain
@@ -1454,6 +1689,9 @@ func renderVhosts(bindings []DomainBinding, upstream string, websocket bool) str
 			renderProxyLocation(&b, upstream, websocket, "http")
 		}
 		fmt.Fprintf(&b, "}\n\n")
+		if !hasCert {
+			continue
+		}
 		fmt.Fprintf(&b, "server {\n")
 		fmt.Fprintf(&b, "    listen 443 ssl;\n")
 		fmt.Fprintf(&b, "    http2 on;\n")
@@ -1589,19 +1827,40 @@ func dedupe(in []string) []string {
 
 // acmeForwardConfName 固定文件名：签发全程在 hub.acmeMu 下串行执行，
 // 不存在并发写冲突，且清理时能幂等覆盖。
-const acmeForwardConfName = "watchman-acme-forward.conf"
+//
+// The "00-" prefix is load-bearing. Binds now land over HTTP first, so the
+// app's own vhost (watchman-<appID>.conf) already declares the same
+// server_name on :80 while a certificate is being issued. nginx tolerates the
+// duplicate but serves the name from whichever block it read first, so the
+// temporary forward must sort ahead of the app's file to answer the challenge
+// at all.
+const acmeForwardConfName = "00-watchman-acme-forward.conf"
 
 // BuildAcmeForwardVhost renders the temporary server block that answers ACME
 // http-01 challenge fetches for the given domains by forwarding them to the
 // panel base URL. server_name 列表经 validProxyDomain 白名单校验后才允许
 // 进入渲染（调用方负责），杜绝 nginx 配置注入。
 func BuildAcmeForwardVhost(domains []string, panelBase string) string {
+	return buildAcmeForwardVhost(domains, panelBase, "", false)
+}
+
+// buildAcmeForwardVhost is BuildAcmeForwardVhost plus an optional pass-through
+// for non-challenge traffic. Because the temporary vhost owns the name while it
+// exists (see acmeForwardConfName), a block with only the challenge location
+// would answer every other request with 404 — with HTTP-first binds that means
+// the site goes dark for the several minutes an issuance takes. When the serving
+// app's upstream is known, the normal proxy location is mirrored here.
+func buildAcmeForwardVhost(domains []string, panelBase, upstream string, websocket bool) string {
 	var b strings.Builder
 	b.WriteString("# Temporary ACME http-01 forward vhost generated by Watchman; removed after issuance.\n")
 	b.WriteString("server {\n")
 	b.WriteString("    listen 80;\n")
 	b.WriteString("    server_name " + strings.Join(domains, " ") + ";\n")
 	writeAcmeForwardLocation(&b, panelBase)
+	if upstream != "" {
+		b.WriteString("    client_max_body_size 64m;\n")
+		renderProxyLocation(&b, upstream, websocket, "http")
+	}
 	b.WriteString("}\n")
 	return b.String()
 }
@@ -1664,6 +1923,52 @@ func (h *ProxyHandler) ServingHostForDomains(domains []string) (string, bool) {
 	return "", false
 }
 
+// forwardUpstreamFor resolves the upstream (and websocket choice) of the single
+// app that serves these domains from hostID, for the temporary http-01 vhost's
+// pass-through location. It returns empty when the domains are unbound, span
+// more than one app, are served from another host, or the app has no persisted
+// upstream yet — in those cases the temporary vhost answers challenges only.
+func (h *ProxyHandler) forwardUpstreamFor(hostID string, domains []string) (string, bool) {
+	if h.store == nil || hostID == "" || len(domains) == 0 {
+		return "", false
+	}
+	want := make(map[string]bool, len(domains))
+	for _, d := range domains {
+		if d = strings.ToLower(strings.TrimSpace(d)); d != "" {
+			want[d] = true
+		}
+	}
+	owner, upstream := "", ""
+	var websocket *bool
+	seen := make(map[string]bool, len(want))
+	for _, a := range h.store.ListApps() {
+		for _, b := range a.ProxyDomains {
+			domain := strings.ToLower(strings.TrimSpace(b.Domain))
+			if domain == "" || !want[domain] {
+				continue
+			}
+			// Every domain must belong to the same app served from this host;
+			// a partial match would make the temporary block proxy unbound
+			// domains to an unrelated app.
+			hosts := proxyTargetHosts(a)
+			if len(hosts) == 0 || hosts[0] != hostID {
+				return "", false
+			}
+			if owner != "" && owner != a.ID {
+				return "", false
+			}
+			owner = a.ID
+			upstream = strings.TrimSpace(a.ProxyUpstream)
+			websocket = a.ProxyWebSocket
+			seen[domain] = true
+		}
+	}
+	if owner == "" || len(seen) != len(want) || !validProxyUpstream(upstream) {
+		return "", false
+	}
+	return upstream, websocketEnabled(websocket)
+}
+
 // InstallHTTP01Forward provisions the temporary ACME forward vhost on the
 // serving host (hostID) and returns a cleanup that removes it. Called by the
 // cert issuance flow around one ACME order; the panel address (panelBase) is
@@ -1704,7 +2009,10 @@ func (h *ProxyHandler) InstallHTTP01Forward(hostID, panelBase string, domains []
 	}
 
 	confPath := proxyConfigDir + "/" + acmeForwardConfName
-	body := BuildAcmeForwardVhost(clean, panelBase)
+	// Mirror the serving app's upstream so the name's normal traffic keeps
+	// flowing while the temporary block owns it (see buildAcmeForwardVhost).
+	upstream, websocket := h.forwardUpstreamFor(hostID, clean)
+	body := buildAcmeForwardVhost(clean, panelBase, upstream, websocket)
 
 	h.pushMu.Lock()
 	defer h.pushMu.Unlock()

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"watchman/proto/agentpb"
@@ -451,10 +452,12 @@ func TestBindProxyRejectsWindowsHost(t *testing.T) {
 }
 
 // TestBindProxyValidation: bind auto-resolves an omitted cert_id to the best
-// usable covering certificate, and rejects uncovered domains (with the whole
-// missing list), non-existent certs, non-covering certs, certs without key
-// material, and duplicate domains in the request — always before touching any
-// host, so a rejected request must leave the stored binding untouched.
+// usable covering certificate, and rejects non-existent certs, non-covering
+// certs, certs without key material, and duplicate domains in the request —
+// always before touching any host, so a rejected request must leave the stored
+// binding untouched. A domain without a certificate is NOT a rejection anymore:
+// it is bound over plain HTTP (covered by TestResolveProxyCerts and the async
+// bind tests), and reaching the host stage without an agent yields 503.
 func TestBindProxyValidation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	store := newTestStore(t)
@@ -491,18 +494,6 @@ func TestBindProxyValidation(t *testing.T) {
 			body:       `{"domains":[]}`,
 			wantCode:   http.StatusBadRequest,
 			wantSubstr: "至少绑定一个域名",
-		},
-		{
-			name:       "auto with no covering cert lists missing domains",
-			body:       `{"domains":[{"domain":"uncovered.org","cert_id":""}]}`,
-			wantCode:   http.StatusBadRequest,
-			wantSubstr: `"missing_domains":["uncovered.org"]`,
-		},
-		{
-			name:       "auto skips a keyless covering cert",
-			body:       `{"domains":[{"domain":"nokey.com","cert_id":""}]}`,
-			wantCode:   http.StatusBadRequest,
-			wantSubstr: `"missing_domains":["nokey.com"]`,
 		},
 		{
 			name:       "duplicate domain in request",
@@ -665,6 +656,33 @@ func TestRenderVhostsForceHTTPS(t *testing.T) {
 	}
 	if !strings.Contains(plain, "proxy_pass http://127.0.0.1:8080;") {
 		t.Errorf("unforced domain must still proxy on :80:\n%s", plain)
+	}
+}
+
+// TestRenderVhostsHTTPOnly pins the no-HTTPS binding: a domain without a
+// certificate renders a single :80 server block (no 443 listener, no cert
+// paths), and force_https is ignored rather than redirecting to an HTTPS
+// endpoint that does not exist. Mixed sets keep :443 for cert-bearing domains.
+func TestRenderVhostsHTTPOnly(t *testing.T) {
+	off := false
+	conf := renderVhosts([]DomainBinding{
+		{Domain: "plain.example.com", HTTPS: &off, ForceHTTPS: true},
+		{Domain: "tls.example.com", CertID: "c1"},
+	}, "127.0.0.1:8080", false)
+	if strings.Contains(conf[:strings.Index(conf, "tls.example.com")], "listen 443") {
+		t.Errorf("HTTP-only domain must not listen on 443:\n%s", conf)
+	}
+	if strings.Contains(conf[:strings.Index(conf, "tls.example.com")], "return 301") {
+		t.Errorf("force_https without a certificate must not redirect:\n%s", conf)
+	}
+	if strings.Contains(conf[:strings.Index(conf, "tls.example.com")], "ssl_certificate") {
+		t.Errorf("HTTP-only domain must not reference cert files:\n%s", conf)
+	}
+	if !strings.Contains(conf, "listen 443 ssl;") || !strings.Contains(conf, "ssl_certificate /opt/apps/nginx/certs/tls.example.com.crt;") {
+		t.Errorf("cert-bearing domain must still serve :443:\n%s", conf)
+	}
+	if got := strings.Count(conf, "proxy_pass http://127.0.0.1:8080;"); got != 3 {
+		t.Errorf("proxy_pass count = %d, want 3 (HTTP-only domain once + TLS domain on :80/:443):\n%s", got, conf)
 	}
 }
 
@@ -964,14 +982,29 @@ func TestResolveProxyCerts(t *testing.T) {
 	if len(missing) != 2 || missing[0] != "nokey.test" || missing[1] != "nothing.org" {
 		t.Errorf("missing = %v, want [nokey.test nothing.org]", missing)
 	}
-	if len(pairs) != 2 {
-		t.Fatalf("pairs = %d, want 2", len(pairs))
+	// Missing certificates no longer drop the domain: it is paired with a nil
+	// certificate (served over plain HTTP) and reported in missing, so the bind
+	// can go live immediately and upgrade later.
+	if len(pairs) != 4 {
+		t.Fatalf("pairs = %d, want 4 (HTTP-only pairs included)", len(pairs))
 	}
-	if pairs[0].binding.CertID != "crt_a" || !pairs[0].binding.Auto {
+	if pairs[0].binding.CertID != "crt_a" || !pairs[0].binding.Auto || pairs[0].crt == nil {
 		t.Errorf("exact SAN should materialize crt_a as auto, got %+v", pairs[0].binding)
 	}
-	if pairs[1].binding.CertID != "crt_wild" || pairs[1].crt.ID != "crt_wild" || !pairs[1].binding.Auto {
-		t.Errorf("wildcard should materialize crt_wild as auto, got binding=%+v crt=%q", pairs[1].binding, pairs[1].crt.ID)
+	if pairs[1].binding.CertID != "crt_wild" || pairs[1].crt == nil || !pairs[1].binding.Auto {
+		t.Errorf("wildcard should materialize crt_wild as auto, got binding=%+v", pairs[1].binding)
+	}
+	if pairs[2].crt != nil || pairs[2].binding.CertID != "" || pairs[3].crt != nil {
+		t.Errorf("uncovered domains must stay HTTP-only (nil cert, empty id), got %+v / %+v", pairs[2], pairs[3])
+	}
+
+	// An explicit https=false skips certificate resolution entirely: no cert is
+	// matched (even if a covering one exists), the binding is HTTP-only and the
+	// domain is not reported as missing (nothing to issue).
+	off := false
+	pairs, missing, rerr = resolveProxyCerts(hub, []DomainBinding{{Domain: "a.example.com", HTTPS: &off, CertID: "crt_a"}})
+	if rerr != nil || len(missing) != 0 || len(pairs) != 1 || pairs[0].crt != nil || pairs[0].binding.CertID != "" {
+		t.Fatalf("https=false should yield a plain pair: pairs=%v missing=%v err=%v", pairs, missing, rerr)
 	}
 
 	// Explicit override is honored even when auto would pick a different cert,
@@ -1017,6 +1050,48 @@ func TestResolveProxyCerts(t *testing.T) {
 				t.Errorf("got status=%d msg=%q, want status=%d containing %q", rerr.status, rerr.msg, tc.wantStatus, tc.wantSubstr)
 			}
 		})
+	}
+}
+
+// TestResolveBindingCertsHTTPOnly: a stored binding without a certificate is a
+// valid plain-HTTP binding, not a broken record. It must resolve to a nil-cert
+// pair instead of failing the whole vhost sync (host migration / renewal
+// re-push would otherwise be blocked by one HTTP-only domain), and https=false
+// must win over a covering certificate the hub happens to hold.
+func TestResolveBindingCertsHTTPOnly(t *testing.T) {
+	store := newTestStore(t)
+	hub, err := cert.NewHub(t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewHub: %v", err)
+	}
+	_ = hub.StoreCertForTest("crt_a", []string{"a.example.com"}, "cert", "key")
+	off := false
+	app := &Application{
+		ID:     "app1",
+		Name:   "app-one",
+		HostID: "h1",
+		ProxyDomains: []DomainBinding{
+			{Domain: "nothing.org"},
+			{Domain: "a.example.com", HTTPS: &off, CertID: "crt_a"},
+		},
+	}
+	if err := store.PutApp(app); err != nil {
+		t.Fatalf("PutApp: %v", err)
+	}
+	reg := rpc.NewRegistry(t.TempDir(), nil)
+	ph := NewProxyHandler(reg, store, hub)
+	pairs, err := ph.resolveBindingCerts(app)
+	if err != nil {
+		t.Fatalf("resolveBindingCerts: %v", err)
+	}
+	if len(pairs) != 2 {
+		t.Fatalf("pairs = %d, want 2", len(pairs))
+	}
+	if pairs[0].crt != nil || pairs[0].binding.CertID != "" {
+		t.Errorf("certless binding must stay HTTP-only, got %+v", pairs[0].binding)
+	}
+	if pairs[1].crt != nil || pairs[1].binding.CertID != "" {
+		t.Errorf("https=false must ignore the covering certificate, got %+v", pairs[1].binding)
 	}
 }
 
@@ -1093,6 +1168,83 @@ func TestBuildAcmeForwardVhost(t *testing.T) {
 	}
 }
 
+// TestBuildAcmeForwardVhostPassThrough: the temporary vhost owns the domain's
+// :80 name while it exists (the app's own vhost carries the same server_name
+// after an HTTP-first bind), so it must keep normal traffic working instead of
+// answering the whole site with 404 for the duration of the issuance.
+func TestBuildAcmeForwardVhostPassThrough(t *testing.T) {
+	got := buildAcmeForwardVhost([]string{"api.example.com"}, "https://panel.example.com", "10.0.0.5:8080", true)
+	for _, want := range []string{
+		"listen 80;",
+		"server_name api.example.com;",
+		"location ^~ /.well-known/acme-challenge/",
+		"client_max_body_size 64m;",
+		"location / {",
+		"proxy_pass http://10.0.0.5:8080;",
+		"proxy_set_header Upgrade $http_upgrade;",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("pass-through vhost missing %q:\n%s", want, got)
+		}
+	}
+	// The challenge location must still be reachable: ^~ wins over the prefix
+	// location regardless of order, but emitting it first keeps the intent
+	// obvious to anyone reading the generated file.
+	if strings.Index(got, "acme-challenge") > strings.Index(got, "location / {") {
+		t.Error("challenge location must precede the pass-through location")
+	}
+	// Without a known upstream (unbound domains, cert-center-only issuance) the
+	// block answers challenges only — the historical behavior.
+	if plain := buildAcmeForwardVhost([]string{"api.example.com"}, "https://panel.example.com", "", false); strings.Contains(plain, "location / {") {
+		t.Error("no upstream means no pass-through location")
+	}
+	// Duplicate server_name resolution depends on this file sorting ahead of
+	// watchman-<appID>.conf.
+	if !strings.HasPrefix(acmeForwardConfName, "00-") {
+		t.Errorf("forward conf %q must sort before the app vhosts", acmeForwardConfName)
+	}
+}
+
+// TestForwardUpstreamFor: the pass-through upstream is only mirrored when every
+// requested domain belongs to one app served from the given host and that app
+// has a persisted upstream; otherwise the vhost stays challenge-only.
+func TestForwardUpstreamFor(t *testing.T) {
+	store := newTestStore(t)
+	for _, a := range []*Application{
+		{ID: "a1", Name: "one", HostID: "h_app", ProxyMode: "local", ProxyUpstream: "127.0.0.1:8080",
+			ProxyDomains: []DomainBinding{{Domain: "api.example.com"}, {Domain: "www.example.com"}}},
+		{ID: "a2", Name: "two", HostID: "h_app", ProxyMode: "local", ProxyUpstream: "127.0.0.1:9090",
+			ProxyDomains: []DomainBinding{{Domain: "other.example.com"}}},
+		{ID: "a3", Name: "gw", HostID: "h_app3", ProxyMode: "gateway", ProxyGatewayHostID: "h_gw",
+			ProxyUpstream: "10.0.0.9:8080",
+			ProxyDomains:  []DomainBinding{{Domain: "shop.example.com"}}},
+	} {
+		if err := store.PutApp(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ph := NewProxyHandler(nil, store, nil)
+
+	if up, ws := ph.forwardUpstreamFor("h_app", []string{"API.example.com", "www.example.com"}); up != "127.0.0.1:8080" || !ws {
+		t.Errorf("single owning app: upstream=%q ws=%v, want 127.0.0.1:8080 true", up, ws)
+	}
+	if up, _ := ph.forwardUpstreamFor("h_gw", []string{"shop.example.com"}); up != "10.0.0.9:8080" {
+		t.Errorf("gateway binding is served from the gateway host: upstream=%q", up)
+	}
+	if up, _ := ph.forwardUpstreamFor("h_app", []string{"api.example.com", "other.example.com"}); up != "" {
+		t.Errorf("domains spanning two apps must not borrow either upstream, got %q", up)
+	}
+	if up, _ := ph.forwardUpstreamFor("h_app", []string{"api.example.com", "unbound.example.com"}); up != "" {
+		t.Errorf("a partially unbound set must not get a pass-through, got %q", up)
+	}
+	if up, _ := ph.forwardUpstreamFor("h_wrong", []string{"api.example.com"}); up != "" {
+		t.Errorf("another host must not resolve an upstream, got %q", up)
+	}
+	if up, _ := NewProxyHandler(nil, nil, nil).forwardUpstreamFor("h_app", []string{"api.example.com"}); up != "" {
+		t.Errorf("nil store must not resolve an upstream, got %q", up)
+	}
+}
+
 // TestValidPanelBase: the forward target is interpolated into proxy_pass, so
 // anything beyond scheme://host[:port] (paths, metacharacters, no scheme)
 // must be rejected up front.
@@ -1140,5 +1292,120 @@ func TestServingHostForDomains(t *testing.T) {
 	// No store (proxy handler without the app store): never resolves.
 	if _, ok := NewProxyHandler(nil, nil, nil).ServingHostForDomains([]string{"api.example.com"}); ok {
 		t.Error("nil store must not resolve a serving host")
+	}
+}
+
+// TestSamePendingBindingUsesSubmittedIntent pins the comparison used to reuse
+// a running ACME order. It must run against the request as submitted: after
+// applyProxyBind the plan carries resolved cert ids, and comparing those with
+// the stored intent (empty CertID for every missing domain) never matches —
+// which used to start a second order on every re-save.
+func TestSamePendingBindingUsesSubmittedIntent(t *testing.T) {
+	yes, no := true, false
+	pp := &ProxyPending{
+		Domains: []DomainBinding{
+			{Domain: "a.example.com", HTTPS: &yes},
+			{Domain: "b.example.com", HTTPS: &no},
+			{Domain: "c.example.com", HTTPS: &yes, ForceHTTPS: true},
+		},
+		Mode:          "local",
+		GatewayHostID: "",
+		Upstream:      "10.0.0.5:8080",
+		WebSocket:     &yes,
+	}
+	submitted := []DomainBinding{
+		{Domain: "a.example.com", HTTPS: &yes},
+		{Domain: "b.example.com", HTTPS: &no},
+		{Domain: "c.example.com", HTTPS: &yes, ForceHTTPS: true},
+	}
+	if !samePendingBinding(pp, submitted, "local", "", "10.0.0.5:8080", &yes) {
+		t.Fatal("identical submitted intent must match, or a re-save duplicates the ACME order")
+	}
+
+	// Resolved cert ids are what the issuance changes; they must not reset the
+	// match (keepPending compares against the submitted intent for this reason,
+	// but the helper itself must not treat resolved ids as a difference only
+	// when the submitted side says auto — an explicit id still counts).
+	resolved := []DomainBinding{
+		{Domain: "a.example.com", CertID: "crt_1", HTTPS: &yes},
+		{Domain: "b.example.com", HTTPS: &no},
+		{Domain: "c.example.com", CertID: "crt_2", HTTPS: &yes, ForceHTTPS: true},
+	}
+	if samePendingBinding(pp, resolved, "local", "", "10.0.0.5:8080", &yes) {
+		t.Error("resolved ids on the submitted side must not masquerade as the stored intent")
+	}
+
+	if samePendingBinding(pp, submitted, "gateway", "", "10.0.0.5:8080", &yes) {
+		t.Error("a different mode is a different intent")
+	}
+	if samePendingBinding(pp, submitted, "local", "", "10.0.0.5:9090", &yes) {
+		t.Error("a different upstream is a different intent")
+	}
+	if samePendingBinding(pp, submitted, "local", "", "10.0.0.5:8080", &no) {
+		t.Error("a different websocket choice is a different intent")
+	}
+	httpsOff := []DomainBinding{
+		{Domain: "a.example.com", HTTPS: &no},
+		{Domain: "b.example.com", HTTPS: &no},
+		{Domain: "c.example.com", HTTPS: &yes, ForceHTTPS: true},
+	}
+	if samePendingBinding(pp, httpsOff, "local", "", "10.0.0.5:8080", &yes) {
+		t.Error("turning HTTPS off for a pending domain must not match")
+	}
+	if samePendingBinding(nil, submitted, "local", "", "10.0.0.5:8080", &yes) {
+		t.Error("nil pending never matches")
+	}
+}
+
+// TestKeepPending: an identical save preserves the in-flight intent (so the
+// upgrade still lands), the intent's own completion consumes it, and a changed
+// request supersedes it.
+func TestKeepPending(t *testing.T) {
+	yes := true
+	pp := &ProxyPending{
+		Domains:   []DomainBinding{{Domain: "a.example.com", HTTPS: &yes}},
+		Mode:      "local",
+		Status:    ProxyPendingIssuing,
+		CreatedAt: time.Now(),
+	}
+	intent := []DomainBinding{{Domain: "a.example.com", HTTPS: &yes}}
+	plan := &proxyBindPlan{mode: "local"}
+
+	if !keepPending(pp, plan, intent) {
+		t.Fatal("identical save must keep the pending intent, else the issuance silently never lands")
+	}
+	plan.pendingEpoch = pp.CreatedAt
+	if keepPending(pp, plan, intent) {
+		t.Error("the intent's completion must consume it")
+	}
+	plan.pendingEpoch = time.Time{}
+	changed := []DomainBinding{{Domain: "a.example.com", HTTPS: new(bool)}}
+	if keepPending(pp, plan, changed) {
+		t.Error("turning HTTPS off supersedes the intent")
+	}
+	if keepPending(nil, plan, intent) {
+		t.Error("nil pending is never kept")
+	}
+}
+
+// TestValidatePendingIssueBeforeApply: malformed auto-issue parameters must be
+// rejected up front (400) instead of after the binding landed as a warning.
+// A missing ACME account stays a warning — the binding is still useful over
+// HTTP — so this helper must not require one.
+func TestValidatePendingIssueBeforeApply(t *testing.T) {
+	ph := NewProxyHandler(nil, nil, nil)
+	for _, bad := range []proxyBindReq{
+		{Challenge: "bogus"},
+		{Challenge: string(cert.ChallengeDNS01Manual)},
+	} {
+		if perr := ph.validatePendingIssue(bad); perr == nil || perr.status != http.StatusBadRequest {
+			t.Errorf("challenge %q: want 400, got %+v", bad.Challenge, perr)
+		}
+	}
+	if perr := ph.validatePendingIssue(proxyBindReq{Challenge: string(cert.ChallengeHTTP01)}); perr != nil {
+		t.Errorf("valid challenge must not be rejected: %+v", perr)
+	}
+	if perr := ph.validatePendingIssue(proxyBindReq{}); perr != nil {
+		t.Errorf("empty challenge means auto and must not be rejected: %+v", perr)
 	}
 }

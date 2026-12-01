@@ -10,8 +10,10 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -140,7 +142,7 @@ type Hub struct {
 // SetHTTP01ForwardFactory injects the serving-host forward resolver used by
 // renew / auto-renew (no request carries the serving host there). The
 // handler-driven paths (issue with proxy_host_id, reissue) build their
-// http01ForwardSpec directly and never consult this factory. A nil factory
+// HTTP01ForwardSpec directly and never consult this factory. A nil factory
 // disables background-forwarded http-01.
 func (h *Hub) SetHTTP01ForwardFactory(fn HTTP01ForwardFactory) {
 	h.mu.Lock()
@@ -153,7 +155,7 @@ func (h *Hub) SetHTTP01ForwardFactory(fn HTTP01ForwardFactory) {
 // wired or no serving host / panel base is resolvable. Must never be called
 // while holding h.mu (the factory reads the stores injected at wiring time
 // and may itself take locks).
-func (h *Hub) forwardSpecForDomains(domains []string) *http01ForwardSpec {
+func (h *Hub) forwardSpecForDomains(domains []string) *HTTP01ForwardSpec {
 	h.mu.RLock()
 	fn := h.http01ForwardFactory
 	h.mu.RUnlock()
@@ -164,7 +166,7 @@ func (h *Hub) forwardSpecForDomains(domains []string) *http01ForwardSpec {
 	if !ok || install == nil {
 		return nil
 	}
-	return &http01ForwardSpec{Install: install}
+	return &HTTP01ForwardSpec{Install: install}
 }
 
 // SetRenewBeforeDaysProvider injects the auto-renew lead-time source.
@@ -868,7 +870,7 @@ func (h *Hub) markIssueFailed(id, msg string) {
 // via dns-mng when HTTP-01 is unavailable or fails; wildcards require
 // DNS-01; IP identifiers (RFC 8738) require HTTP-01. An explicit non-auto
 // challenge preference restricts the flow to that mechanism.
-func (h *Hub) issueACME(acc *ACMEAccount, identifiers []string, ch ChallengePreference, clog *certLogger, fwd *http01ForwardSpec) (certPEM, keyPEM []byte, notBefore, notAfter time.Time, issuer string, err error) {
+func (h *Hub) issueACME(acc *ACMEAccount, identifiers []string, ch ChallengePreference, clog *certLogger, fwd *HTTP01ForwardSpec) (certPEM, keyPEM []byte, notBefore, notAfter time.Time, issuer string, err error) {
 	if clog != nil {
 		clog.Logf("准备账户", "使用 ACME 账户 %q (%s), 目标标识符: %s", acc.Name, acc.Email, strings.Join(identifiers, ", "))
 		clog.Logf("挑战选择", "首选验证机制: %s", string(ch))
@@ -1059,7 +1061,68 @@ func (h *Hub) StartIssueTask(identifiers []string, accountID string, ch Challeng
 // domains' traffic (app host in local mode, gateway host in gateway mode)
 // which forwards /.well-known/acme-challenge/ back to the panel, letting the
 // CA's fetch reach the only host the domain actually points at.
-func (h *Hub) StartIssueTaskWithForward(identifiers []string, accountID string, ch ChallengePreference, fwd *http01ForwardSpec) (*IssueTask, *Certificate, error) {
+func (h *Hub) StartIssueTaskWithForward(identifiers []string, accountID string, ch ChallengePreference, fwd *HTTP01ForwardSpec) (*IssueTask, *Certificate, error) {
+	return h.startIssueTask(identifiers, accountID, ch, fwd, true, false, false)
+}
+
+// StartBindIssueTask is the form used by background domain-binding issuance.
+// It keeps a certificate-center row — a failure has to be visible in the
+// certificate center, not only in the binding's intent record. The row ID is
+// derived from the domain set, so retrying the same domains rewrites that
+// single row (pending → failed → pending → issued) instead of appending one
+// 「签发失败」record per attempt. A deletion tombstone from an earlier deleted row
+// of the same ID is cleared first so a later retry can rebuild it.
+func (h *Hub) StartBindIssueTask(identifiers []string, accountID string, ch ChallengePreference, fwd *HTTP01ForwardSpec) (*IssueTask, error) {
+	task, _, err := h.startIssueTask(identifiers, accountID, ch, fwd, true, true, true)
+	return task, err
+}
+
+// bindCertID derives the stable certificate ID for one domain set.
+func bindCertID(domains []string) string {
+	sorted := make([]string, 0, len(domains))
+	seen := make(map[string]struct{}, len(domains))
+	for _, d := range domains {
+		d = strings.TrimSpace(strings.ToLower(d))
+		if d == "" {
+			continue
+		}
+		if _, ok := seen[d]; ok {
+			continue
+		}
+		seen[d] = struct{}{}
+		sorted = append(sorted, d)
+	}
+	sort.Strings(sorted)
+	sum := sha256.Sum256([]byte(strings.Join(sorted, "|")))
+	return "crt_bind_" + hex.EncodeToString(sum[:6])
+}
+
+// forgetDeleted drops the deletion tombstone of id so a later issuance may
+// create the row again (only called before registering a fresh placeholder).
+func (h *Hub) forgetDeleted(id string) {
+	h.mu.Lock()
+	delete(h.deletedCerts, id)
+	h.mu.Unlock()
+}
+
+// rowIssued reports whether id already holds an issued certificate. The stable
+// bind ID must never overwrite such a row with a「签发中」placeholder: if the new
+// attempt failed, an operator-deleted or downgraded row would take serving
+// material away from bindings that reference it.
+func (h *Hub) rowIssued(id string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c, ok := h.certs[id]
+	return ok && c.Status == CertStatusIssued
+}
+
+// startIssueTask is the shared implementation behind the public starters.
+// placeholder=true keeps the historical "签发中" row (cert-center initiated and
+// background binding issuances); false is a row-less form kept for callers that
+// must not surface an attempt in the certificate list. stableID makes the
+// certificate row ID derive from the domain set (see StartBindIssueTask);
+// clearTombstone drops a prior deletion tombstone for that ID.
+func (h *Hub) startIssueTask(identifiers []string, accountID string, ch ChallengePreference, fwd *HTTP01ForwardSpec, placeholder bool, stableID bool, clearTombstone bool) (*IssueTask, *Certificate, error) {
 	clean := make([]string, 0, len(identifiers))
 	for _, d := range identifiers {
 		d = strings.TrimSpace(strings.ToLower(d))
@@ -1087,39 +1150,72 @@ func (h *Hub) StartIssueTaskWithForward(identifiers []string, accountID string, 
 	}
 
 	// 提前预生成证书 ID 与任务 ID，并在协程启动前立即落一条「签发中」占位
-	// 记录，让用户点击申请后列表立刻可见。
+	// 记录，让用户点击申请后列表立刻可见。Detached 模式不落占位：签发失败
+	// 时证书中心不会累积失败记录，成功后才由 storeResult 建行。stableID（后台
+	// 域名绑定）用域名集合派生固定 ID：同一批域名的重试反复覆盖同一条记录，
+	// 失败可在证书中心看到，但不会一次失败多一条。
 	certID := "crt_" + randomHex(8)
-	if err := h.createPendingCert(certID, acc.ID, clean, ch); err != nil {
-		return nil, nil, fmt.Errorf("创建证书占位记录失败: %w", err)
+	if stableID {
+		// Reuse the domain-set row only while it is not an issued certificate;
+		// otherwise issue into a fresh row so serving material is never replaced
+		// by a placeholder.
+		if cand := bindCertID(clean); !h.rowIssued(cand) {
+			certID = cand
+			if clearTombstone {
+				h.forgetDeleted(certID)
+			}
+		}
+	}
+	if placeholder {
+		if err := h.createPendingCert(certID, acc.ID, clean, ch); err != nil {
+			return nil, nil, fmt.Errorf("创建证书占位记录失败: %w", err)
+		}
 	}
 
 	task, err := h.CreateIssueTaskWithError(clean, acc.ID, string(ch))
 	if err != nil {
+		// The placeholder exists so the attempt is visible; if the task cannot
+		// even be persisted, leaving it「签发中」would be a lie that never
+		// resolves (the reconciler only flips it on a restart). Mark it failed
+		// with the reason instead.
+		if placeholder {
+			h.markIssueFailed(certID, "保存签发任务失败："+err.Error())
+		}
 		return nil, nil, fmt.Errorf("保存签发任务失败: %w", err)
 	}
 
-	// 将任务与证书互相绑定（IssueTask.CertID 指向预生成的 certID）。
-	_ = h.UpdateIssueTaskWithError(task.ID, func(t *IssueTask) {
-		t.CertID = certID
-	})
-	task.CertID = certID
+	// 将任务与证书互相绑定（IssueTask.CertID 指向预生成的 certID）。Detached
+	// 模式下 certID 此时还没有对应的证书行，任务保持「无 cert_id」，签发成功
+	// 后才回填，避免前端拿一个不存在的证书 ID 去查询。
+	if placeholder {
+		_ = h.UpdateIssueTaskWithError(task.ID, func(t *IssueTask) {
+			t.CertID = certID
+		})
+		task.CertID = certID
+	}
 
 	clog := newCertLogger(task.ID, h.log)
 	h.RegisterLiveLog(task.ID, clog)
-	// 同时让证书 ID 也能实时消费（日志弹窗可直接用证书 ID 或任务 ID 查看）
-	h.RegisterLiveLog(certID, clog)
+	if placeholder {
+		// 同时让证书 ID 也能实时消费（日志弹窗可直接用证书 ID 或任务 ID 查看）
+		h.RegisterLiveLog(certID, clog)
+	}
 
 	go func() {
 		defer h.UnregisterLiveLog(task.ID)
-		defer h.UnregisterLiveLog(certID)
+		if placeholder {
+			defer h.UnregisterLiveLog(certID)
+		}
 		h.acmeMu.Lock()
 		defer h.acmeMu.Unlock()
 		clog.Logf("准备账户", "启动证书签发任务 [%s], 域名/IP: %s, 挑战机制: %s", task.ID, strings.Join(clean, ", "), string(ch))
 		certPEM, keyPEM, notBefore, notAfter, issuer, err := h.issueACME(acc, clean, ch, clog, fwd)
 		if err != nil {
 			clog.Warnf("完成入库", "证书签发失败: %v", err)
-			h.markIssueFailed(certID, err.Error())
-			_ = h.SaveCertLog(certID, clog.String())
+			if placeholder {
+				h.markIssueFailed(certID, err.Error())
+				_ = h.SaveCertLog(certID, clog.String())
+			}
 			if updateErr := h.UpdateIssueTaskWithError(task.ID, func(t *IssueTask) {
 				t.Status = TaskFailed
 				t.Error = err.Error()
@@ -1132,11 +1228,15 @@ func (h *Hub) StartIssueTaskWithForward(identifiers []string, accountID string, 
 		clog.Logf("完成入库", "证书获取完成，正在入库: ID=%s", certID)
 		if err := h.storeResult(certID, acc.ID, clean, certPEM, keyPEM, notBefore, notAfter, issuer, true); err != nil {
 			clog.Warnf("完成入库", "证书存储失败: %v", err)
-			h.markIssueFailed(certID, err.Error())
-			_ = h.SaveCertLog(certID, clog.String())
+			if placeholder {
+				h.markIssueFailed(certID, err.Error())
+				_ = h.SaveCertLog(certID, clog.String())
+			}
 			if updateErr := h.UpdateIssueTaskWithError(task.ID, func(t *IssueTask) {
 				t.Status = TaskFailed
-				t.CertID = certID
+				if placeholder {
+					t.CertID = certID
+				}
 				t.Error = err.Error()
 				t.Log = clog.String()
 			}); updateErr != nil {
@@ -1158,7 +1258,10 @@ func (h *Hub) StartIssueTaskWithForward(identifiers []string, accountID string, 
 		}
 	}()
 
-	certCopy, _ := h.Get(certID)
+	var certCopy *Certificate
+	if placeholder {
+		certCopy, _ = h.Get(certID)
+	}
 	return task, certCopy, nil
 }
 
@@ -1181,7 +1284,7 @@ func (h *Hub) StartReissueTask(id string, identifiers []string, accountID string
 // forward spec (see StartIssueTaskWithForward): renewing an app-bound
 // certificate over http-01 needs the same serving-host forward vhost —
 // the domain still points at the app/gateway host, never at the panel.
-func (h *Hub) StartReissueTaskWithForward(id string, identifiers []string, accountID string, ch ChallengePreference, fwd *http01ForwardSpec) (*IssueTask, *Certificate, error) {
+func (h *Hub) StartReissueTaskWithForward(id string, identifiers []string, accountID string, ch ChallengePreference, fwd *HTTP01ForwardSpec) (*IssueTask, *Certificate, error) {
 	clean := make([]string, 0, len(identifiers))
 	for _, d := range identifiers {
 		d = strings.TrimSpace(strings.ToLower(d))
@@ -1436,7 +1539,7 @@ func (h *Hub) Renew(id string) (*Certificate, error) {
 	// host). Nothing found (unbound domains, panel-domain certs, IP certs)
 	// keeps panel-local validation.
 	ch := c.effectiveChallenge()
-	var fwd *http01ForwardSpec
+	var fwd *HTTP01ForwardSpec
 	if ch == ChallengeAuto || ch == ChallengeHTTP01 {
 		fwd = h.forwardSpecForDomains(c.Domains)
 	}

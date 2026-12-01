@@ -297,13 +297,40 @@ export function deleteCert(id: string, force = false) {
   return unwrap<{ ok: boolean }>(http.delete(`/certs/${id}${force ? '?force=true' : ''}`))
 }
 
-// 绑定时 cert_id 可省略（或空串），表示由服务端按域名自动匹配当前可用证书；
-// 整批都匹配不到时服务端 400 返回 missing_domains 列表（此时未做任何主机写入）。
+// 绑定不再强制要求证书：https=false 的域名只走 80；https 开启但暂无可用证书
+// 时，服务端先把域名以 HTTP 绑定生效，并把缺失证书放进 proxy_pending，由后端
+// 后台签发（成功后自动升级到 443）。管理员显式 auto_issue 时才会启动签发。
 export interface ProxyBindDomain {
   domain: string
   cert_id?: string
+  // true/缺省 = 希望启用 HTTPS；false = 仅 HTTP 访问，不匹配也不签发证书。
+  https?: boolean
   // true = 该域名 80 端口 301 跳转 https；缺省/false = 80 直接提供明文访问。
+  // 域名没有证书时忽略（没有可跳转的 https 端点）。
   force_https?: boolean
+}
+
+// 待生效的后台绑定（域名已按 HTTP 生效，证书签发成功后自动升级 HTTPS）。
+export interface ProxyPendingDomain {
+  domain: string
+  cert_id?: string
+  https?: boolean
+  force_https?: boolean
+}
+
+export interface ProxyPending {
+  domains: ProxyPendingDomain[]
+  mode: string
+  gateway_host_id?: string
+  upstream?: string
+  account_id?: string
+  challenge?: string
+  task_id?: string
+  status: 'issuing' | 'failed'
+  error?: string
+  created_at: string
+  updated_at?: string
+  serving_host_id?: string
 }
 
 export interface ProxyBindRequest {
@@ -314,12 +341,25 @@ export interface ProxyBindRequest {
   gateway_host_id?: string
   upstream?: string
   websocket?: boolean
+  // 仅管理员：缺失证书交给后端后台签发（立即返回，不阻塞绑定）。
+  auto_issue?: boolean
+  account_id?: string
+  challenge?: string
 }
 
 export function bindProxy(appId: string, req: ProxyBindRequest) {
-  return unwrap<{ ok: boolean; domains?: DomainBinding[]; domain?: string; mode: string; upstream: string; warnings?: string[] }>(
-    http.put(`/apps/${appId}/proxy`, req),
-  )
+  return unwrap<{
+    ok: boolean
+    domains?: DomainBinding[]
+    domain?: string
+    mode: string
+    upstream: string
+    warnings?: string[]
+    // 绑定已生效但证书在后台签发时返回。
+    pending?: ProxyPending
+    missing_domains?: string[]
+    message?: string
+  }>(http.put(`/apps/${appId}/proxy`, req))
 }
 
 export function unbindProxy(appId: string) {

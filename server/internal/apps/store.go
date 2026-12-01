@@ -230,6 +230,15 @@ func cloneApplication(a *Application) *Application {
 		v := *a.ProxyWebSocket
 		cp.ProxyWebSocket = &v
 	}
+	if a.ProxyPending != nil {
+		pp := *a.ProxyPending
+		pp.Domains = append([]DomainBinding(nil), a.ProxyPending.Domains...)
+		if a.ProxyPending.WebSocket != nil {
+			v := *a.ProxyPending.WebSocket
+			pp.WebSocket = &v
+		}
+		cp.ProxyPending = &pp
+	}
 	return &cp
 }
 

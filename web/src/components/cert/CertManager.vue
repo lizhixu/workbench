@@ -895,6 +895,22 @@ const canPreviewHMAC = computed(
   () => !!accountForm.eab_hmac_key || (!!editingAccountID.value && hasEABHMAC.value && isAdmin.value),
 )
 
+// 是否当前填写的是 Google Trust Services（含测试环境与手工填写的 pki.goog 地址）。
+// GTS 独有的约束（必须填 contact、EAB Key 仅 7 天有效）不能挂到其他机构上，
+// 提示文案一律按这个判据显隐，否则选中 ZeroSSL/SSL.com/Let's Encrypt 时会误导。
+const isGTS = computed(() => {
+  const raw = accountForm.directory_url.trim().replace(/\/+$/, '')
+  if (!raw) return false
+  const preset = presets.value.find((p) => (p.directory_url || '').replace(/\/+$/, '') === raw)
+  if (preset) return preset.id === 'google' || preset.id === 'google_staging'
+  try {
+    const host = new URL(raw).hostname.toLowerCase()
+    return host === 'pki.goog' || host.endsWith('.pki.goog')
+  } catch {
+    return false
+  }
+})
+
 // 与后端 cert.RequiresContact 同一条判据：预设声明的 requires_contact 优先，
 // 主机名兜底（覆盖手工填写的 GTS 地址）。GTS 拒绝不带 contact 的 newAccount，
 // 这里提前拦下并给出可操作的提示。
@@ -1669,9 +1685,10 @@ onUnmounted(() => {
             </template>
           </NInput>
           <template #feedback>
-            <span class="tip-hint">
+            <span v-if="isGTS" class="tip-hint">
               GTS 的 EAB Key 创建后仅 7 天有效，过期会报 Unknown EAB key；续期不需要 EAB，重新签发失败时请先生成新 Key。支持粘贴整段（b64MacKey: 前缀与换行会自动清理）。
             </span>
+            <span v-else class="tip-hint">可直接粘贴控制台整行，b64MacKey: 前缀与换行会自动清理。</span>
           </template>
         </NFormItem>
 

@@ -11,6 +11,7 @@ import (
 	"context"
 
 	"github.com/gin-gonic/gin"
+	"watchman/proto/agentpb"
 	"watchman/server/internal/repoinspect"
 	"watchman/server/internal/rpc"
 	"watchman/server/internal/settings"
@@ -127,31 +128,31 @@ func (h *AppHandlers) getApp(c *gin.Context) {
 }
 
 type createAppReq struct {
-	Name            string            `json:"name"`
-	HostID          string            `json:"host_id"`
-	SourceType      string            `json:"source_type"` // "git" | "raw_compose" | "image" | "template"
-	RepoURL         string            `json:"repo_url"`
-	Branch          string            `json:"branch"`
-	AuthVaultID     string            `json:"auth_vault_id"`
-	RegistryVaultID string            `json:"registry_vault_id"`
-	CIRepo          string            `json:"ci_repo"`
-	AutoDeploy      bool              `json:"auto_deploy"`
-	WatchPaths      []string          `json:"watch_paths"`
-	BuildType       string            `json:"build_type"`
-	Dockerfile      string            `json:"dockerfile"`
-	BuildContext    string            `json:"build_context"`
-	BuildTimeout    int32             `json:"build_timeout_sec"`
-	ComposeContent  string            `json:"compose_content"` // raw compose.yaml
-	Image           string            `json:"image"`           // pre-built image for source_type=image/template
-	TemplateID      string            `json:"template_id"`
-	TemplateParams  map[string]string `json:"template_params"`
-	EnvVars         map[string]string `json:"env_vars"`
-	Ports           []PortMapping     `json:"ports"`
-	Volumes         []string          `json:"volumes"`
-	HealthcheckURL  string            `json:"healthcheck_url"`
-	ContainerName   string            `json:"container_name"`
-	AdoptContainer      string `json:"adopt_container"`
-	AdoptComposeProject string `json:"adopt_compose_project"`
+	Name                string            `json:"name"`
+	HostID              string            `json:"host_id"`
+	SourceType          string            `json:"source_type"` // "git" | "raw_compose" | "image" | "template"
+	RepoURL             string            `json:"repo_url"`
+	Branch              string            `json:"branch"`
+	AuthVaultID         string            `json:"auth_vault_id"`
+	RegistryVaultID     string            `json:"registry_vault_id"`
+	CIRepo              string            `json:"ci_repo"`
+	AutoDeploy          bool              `json:"auto_deploy"`
+	WatchPaths          []string          `json:"watch_paths"`
+	BuildType           string            `json:"build_type"`
+	Dockerfile          string            `json:"dockerfile"`
+	BuildContext        string            `json:"build_context"`
+	BuildTimeout        int32             `json:"build_timeout_sec"`
+	ComposeContent      string            `json:"compose_content"` // raw compose.yaml
+	Image               string            `json:"image"`           // pre-built image for source_type=image/template
+	TemplateID          string            `json:"template_id"`
+	TemplateParams      map[string]string `json:"template_params"`
+	EnvVars             map[string]string `json:"env_vars"`
+	Ports               []PortMapping     `json:"ports"`
+	Volumes             []string          `json:"volumes"`
+	HealthcheckURL      string            `json:"healthcheck_url"`
+	ContainerName       string            `json:"container_name"`
+	AdoptContainer      string            `json:"adopt_container"`
+	AdoptComposeProject string            `json:"adopt_compose_project"`
 	// Mesh Forwarding (TCP Relay via an entry host)
 	MeshForwardEnabled    bool   `json:"mesh_forward_enabled"`
 	MeshForwardHostID     string `json:"mesh_forward_host_id"`
@@ -1027,17 +1028,80 @@ func (h *AppHandlers) containerAction(c *gin.Context, op string) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "agent offline"})
 		return
 	}
-	container := app.ContainerName
-	if container == "" {
-		c.JSON(http.StatusConflict, gin.H{"error": "应用尚未部署过"})
-		return
-	}
-	res, err := execOnAgent(nil, hub, "app-ctl-"+randomToken(4), "docker "+op+" "+shellQuote(container), 60, 0, nil)
-	if err != nil {
-		c.JSON(http.StatusGatewayTimeout, gin.H{"error": err.Error()})
-		return
+	var (
+		res         *agentpb.ExecResult
+		err         error
+		fallbackErr string
+	)
+	if isComposeApp(app) {
+		if h.composeUnsupported(app) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Compose 应用暂仅支持 Linux 主机"})
+			return
+		}
+		// Compose 应用的「已部署」信号是 CurrentCommit（finishDeploySuccess 写
+		// "compose"）：ContainerName 在创建时就被派生填充，拿它兜底判断永远为真，
+		// 对从未部署的应用会下发一条必然失败的 docker compose 命令。
+		if app.CurrentCommit == "" {
+			c.JSON(http.StatusConflict, gin.H{"error": "应用尚未部署过"})
+			return
+		}
+		composeFile, workDir := composeConfigPath(app)
+		proj := composeProjectName(app.ID)
+		var cmd string
+		if workDir != "" {
+			cmd = fmt.Sprintf("cd %s && docker compose -f %s -p %s %s", shellQuote(workDir), shellQuote(composeFile), shellQuote(proj), op)
+		} else {
+			cmd = fmt.Sprintf("docker compose -f %s -p %s %s", shellQuote(composeFile), shellQuote(proj), op)
+		}
+		// op=restart 走 docker compose restart：只重启正在运行的服务，已停止的
+		// 服务不会被拉起（要全栈起来用 start），与 docker 语义一致。
+		res, err = execOnAgent(nil, hub, "app-ctl-"+randomToken(4), cmd, 120, 0, nil)
+		if err != nil {
+			c.JSON(http.StatusGatewayTimeout, gin.H{"error": err.Error()})
+			return
+		}
+		if res.GetExitCode() != 0 {
+			// 配置漂移（compose 文件被删/路径不对/解析失败）时按项目 label 回退，
+			// 避免整栈操作直接卡在配置文件上。
+			fallback := fmt.Sprintf(
+				`CIDS=$(docker ps -a --filter %s -q); if [ -n "$CIDS" ]; then docker %s $CIDS; else echo 'no containers found' >&2; exit 1; fi`,
+				shellQuote("label=com.docker.compose.project="+proj), op,
+			)
+			fres, ferr := execOnAgent(nil, hub, "app-ctl-fb-"+randomToken(4), fallback, 60, 0, nil)
+			switch {
+			case ferr != nil:
+				fallbackErr = "回退执行失败: " + ferr.Error()
+			case fres.GetExitCode() != 0:
+				fallbackErr = fmt.Sprintf("回退执行失败(exit %d): %s", fres.GetExitCode(), strings.TrimSpace(string(fres.GetStderr())))
+			default:
+				res = fres
+			}
+		}
+	} else {
+		container := app.ContainerName
+		if container == "" {
+			c.JSON(http.StatusConflict, gin.H{"error": "应用尚未部署过"})
+			return
+		}
+		res, err = execOnAgent(nil, hub, "app-ctl-"+randomToken(4), "docker "+op+" "+shellQuote(container), 60, 0, nil)
+		if err != nil {
+			c.JSON(http.StatusGatewayTimeout, gin.H{"error": err.Error()})
+			return
+		}
 	}
 	resp := gin.H{"ok": res.GetExitCode() == 0, "output": string(res.GetStdout())}
+	// stderr 一并回传：命令失败时真正的原因几乎都在 stderr，只给 stdout 会让
+	// 前端只能弹一句「操作失败」。
+	var stderrParts []string
+	if s := strings.TrimSpace(string(res.GetStderr())); s != "" {
+		stderrParts = append(stderrParts, s)
+	}
+	if fallbackErr != "" {
+		stderrParts = append(stderrParts, fallbackErr)
+	}
+	if len(stderrParts) > 0 {
+		resp["stderr"] = strings.Join(stderrParts, "\n")
+	}
 	if app.MeshForwardEnabled && app.MeshForwardHostID != "" {
 		fwdHub := h.reg.Hub(app.MeshForwardHostID)
 		if fwdHub == nil {
@@ -1092,6 +1156,102 @@ func (h *AppHandlers) getDeployment(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": dep})
 }
 
+// composeUnsupported reports whether Compose control/status cannot run on the
+// app's host. Compose apps are Linux-only (deploy paths hardcode /var/lib and
+// POSIX shell); the status probe and label fallback are POSIX scripts, which the
+// Windows agent would run under PowerShell and fail — surfacing that as
+// "missing" would be a lie.
+func (h *AppHandlers) composeUnsupported(app *Application) bool {
+	return h.engine != nil && h.engine.hostIsWindows(app.HostID)
+}
+
+// parseComposeStatusOutput aggregates multi-container `docker inspect`
+// (`{{.State.Status}}|{{.State.StartedAt}}|{{oneoff}}`) lines for a Compose project.
+func parseComposeStatusOutput(stdout string) (state, startedAt string) {
+	var (
+		total            int
+		running          int
+		restarting       int
+		paused           int
+		dead             int
+		exited           int
+		created          int
+		firstState       string
+		runningStartedAt string
+		anyStartedAt     string
+	)
+	for _, rawLine := range strings.Split(stdout, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || line == "missing" {
+			continue
+		}
+		parts := strings.SplitN(line, "|", 3)
+		st := strings.TrimSpace(parts[0])
+		if st == "" || st == "missing" {
+			continue
+		}
+		// `docker compose run` 的一次性容器同样挂在项目 label 下，但跑完就退出；
+		// 计入聚合会让整栈状态永远停在 "degraded"。
+		if len(parts) > 2 && strings.TrimSpace(parts[2]) == "True" {
+			continue
+		}
+		var started string
+		if len(parts) > 1 {
+			started = strings.TrimSpace(parts[1])
+			if started == "0001-01-01T00:00:00Z" {
+				started = ""
+			}
+		}
+		total++
+		if firstState == "" {
+			firstState = st
+		}
+		if anyStartedAt == "" && started != "" {
+			anyStartedAt = started
+		}
+		switch st {
+		case "running":
+			running++
+			if started != "" && (runningStartedAt == "" || started < runningStartedAt) {
+				runningStartedAt = started
+			}
+		case "restarting":
+			restarting++
+		case "paused":
+			paused++
+		case "dead":
+			dead++
+		case "exited":
+			exited++
+		case "created":
+			created++
+		}
+	}
+	if total == 0 {
+		return "missing", ""
+	}
+	switch {
+	case running == total:
+		return "running", runningStartedAt
+	case running > 0 && restarting > 0:
+		return "restarting", runningStartedAt
+	case running > 0:
+		return "degraded", runningStartedAt
+	case restarting > 0:
+		return "restarting", anyStartedAt
+	case paused > 0:
+		return "paused", anyStartedAt
+	case dead > 0:
+		return "dead", anyStartedAt
+	case exited > 0:
+		return "exited", anyStartedAt
+	case created > 0:
+		return "created", anyStartedAt
+	default:
+		return firstState, anyStartedAt
+	}
+}
+
 // appStatus returns the live container state of the app on its host.
 func (h *AppHandlers) appStatus(c *gin.Context) {
 	app, ok := h.store.GetApp(c.Param("id"))
@@ -1112,6 +1272,37 @@ func (h *AppHandlers) appStatus(c *gin.Context) {
 		return
 	}
 	resp["agent_online"] = true
+	if isComposeApp(app) {
+		if h.composeUnsupported(app) {
+			resp["state"] = "unknown"
+			resp["unsupported"] = "Compose 应用暂仅支持 Linux 主机"
+			c.JSON(http.StatusOK, gin.H{"data": resp})
+			return
+		}
+		proj := composeProjectName(app.ID)
+		// 第三列取 oneoff 标签，交回 parseComposeStatusOutput 剔除 compose run
+		// 的一次性容器（标签缺失时 index 输出 <no value>，按非一次性处理）。
+		cmd := fmt.Sprintf(
+			`CIDS=$(docker ps -a --filter %s -q 2>/dev/null); if [ -z "$CIDS" ]; then echo 'missing'; else docker inspect --format '{{.State.Status}}|{{.State.StartedAt}}|{{index .Config.Labels "com.docker.compose.oneoff"}}' $CIDS 2>/dev/null || echo 'missing'; fi`,
+			shellQuote("label=com.docker.compose.project="+proj),
+		)
+		res, err := execOnAgent(nil, hub, "app-stat-"+randomToken(4), cmd, 20, 0, nil)
+		if err != nil {
+			resp["state"] = "unknown"
+			c.JSON(http.StatusOK, gin.H{"data": resp})
+			return
+		}
+		state, startedAt := parseComposeStatusOutput(string(res.GetStdout()))
+		if state == "missing" && app.CurrentCommit == "" {
+			state = "undeployed"
+		}
+		resp["state"] = state
+		if startedAt != "" {
+			resp["started_at"] = startedAt
+		}
+		c.JSON(http.StatusOK, gin.H{"data": resp})
+		return
+	}
 	container := app.ContainerName
 	if container == "" {
 		resp["state"] = "undeployed"

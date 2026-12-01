@@ -50,6 +50,9 @@ docker_ps.json
 .idea/
 *.swp
 
+# 安全扫描工具的本地配置（每个工作副本各自生成，不入库）
+.security/
+
 # OS
 .DS_Store
 Thumbs.db

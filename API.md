@@ -212,16 +212,16 @@
 | POST | `/apps/:id/upgrade` | 升级应用：先拉取最新镜像再重新部署（单条部署记录，`trigger=upgrade`；见 `AGENTS.md` §3.7「应用升级」） |
 | POST | `/apps/:id/deployments/cancel` | 终止当前正在进行的部署任务 |
 | POST | `/apps/:id/rollback` | 版本回滚（`git` 按 `commit_hash`、`raw_compose` 按 `compose_content`、`image` 按 `image_ref` 快照） |
-| POST | `/apps/:id/stop` | 停止 |
-| POST | `/apps/:id/start` | 启动 |
-| POST | `/apps/:id/restart` | 重启 |
+| POST | `/apps/:id/stop` | 停止（Compose 应用整栈：`docker compose -f … -p watchman-<id> stop`，文件缺失/解析失败按 `com.docker.compose.project` label 回退） |
+| POST | `/apps/:id/start` | 启动（Compose 应用同上，整栈 `start`） |
+| POST | `/apps/:id/restart` | 重启（Compose 应用整栈 `restart`，只重启正在运行的服务；失败同样按 label 回退）。启停响应为 `{ok, output, stderr?, relay_warning?}`：`ok=false` 表示两条路径都失败，`stderr` 含 compose 与回退两段原因 |
 | POST | `/apps/:id/migrate` | 跨主机迁移 `{target_host_id, migrate_volumes?, clean_source?}`；同步校验后 202 返回 Deployment（`trigger=migrate`），失败自动回滚源主机 |
 | POST | `/apps/:id/migrate/precheck` | 只读预检 `{target_host_id}` → `{agent_online, docker_running, s3_ready, s3_bucket, volume_count, port_conflicts, warnings}`；读组、免审计，问题只以 `warnings` 上报 |
 | GET | `/apps/:id/deployments` | 部署历史（分页；列表不含 `build_log`，正文走单条接口） |
 | GET | `/apps/:id/deployments/:depID` | 单条部署记录。运行中时 `build_log` 叠加引擎内存缓冲（实时日志） |
 | GET | `/apps/:id/triggers` | 应用最近推送 / CI 触发动态（最新 30 条，含 `triggered` / `skipped` / `rejected` 状态及具体跳过/拒绝原因；只读，免审计） |
 | POST | `/apps/:id/deployments/:depID/diagnose` | AI 排障 |
-| GET | `/apps/:id/status` | 应用状态 |
+| GET | `/apps/:id/status` | 应用状态（Compose 应用按项目 label 聚合多容器状态：`running` / `degraded` / `exited` / `missing`，从未部署映射为 `undeployed`；Windows 主机返回 `state=unknown` + `unsupported`，见 `AGENTS.md` §3.7） |
 | PUT | `/apps/:id/proxy` | 绑定域名（全量替换；缺证书的域名先按 HTTP 生效，管理员可后台签发并自动升级 HTTPS，见下） |
 | DELETE | `/apps/:id/proxy` | 解绑（同时清理应用主机与网关主机配置） |
 | GET/POST | `/apps/webhook/:token` | 应用级通用 Webhook 触发器（token-in-path 或 `Authorization: Bearer <token>` 鉴权，安全入口豁免）：`git` 来源校验分支与 `watch_paths` 后触发构建（`trigger=webhook`）；`image` / `raw_compose` 来源支持 CI 触发镜像升级（免 `branch` 校验，可传 `{tag?, image?, actor?}` 仅允许同镜像仓库切换 tag，`trigger=ci` 或 `webhook`），全部结果写入应用触发动态 |

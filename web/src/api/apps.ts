@@ -437,16 +437,39 @@ export function rollbackApp(id: string, deploymentId?: string) {
   return unwrap<{ data: Deployment }>(http.post(`/apps/${id}/rollback${q}`)).then((r) => r.data)
 }
 
+export interface ContainerActionResult {
+  ok: boolean
+  output?: string
+  stderr?: string
+  relay_warning?: string
+}
+
+// 容器启停接口即使执行失败也回 200（ok=false），调用方若只看 HTTP 状态就会把
+// 失败弹成「已停止」。这里统一把 ok=false 变成 reject，并把 Agent 的 stderr /
+// stdout 摘要带进提示；中继容器（组网转发）的告警不算失败，保留在结果里。
+async function runContainerAction(p: Promise<{ data: ContainerActionResult }>) {
+  const { data } = await p
+  if (!data.ok) {
+    const detail = (data.stderr || data.output || '').trim().slice(0, 300)
+    throw new Error(detail ? `操作失败：${detail}` : '操作失败')
+  }
+  return data
+}
+
+// Compose 整栈操作可能耗时数十秒，配置漂移时还要再跑一轮按 label 的回退，
+// 默认 15 秒的 axios 超时会在操作仍在进行时报错。
+const containerActionTimeout = { timeout: 200000 }
+
 export function stopApp(id: string) {
-  return unwrap<{ ok: boolean }>(http.post(`/apps/${id}/stop`))
+  return runContainerAction(http.post(`/apps/${id}/stop`, undefined, containerActionTimeout))
 }
 
 export function startApp(id: string) {
-  return unwrap<{ ok: boolean }>(http.post(`/apps/${id}/start`))
+  return runContainerAction(http.post(`/apps/${id}/start`, undefined, containerActionTimeout))
 }
 
 export function restartApp(id: string) {
-  return unwrap<{ ok: boolean }>(http.post(`/apps/${id}/restart`))
+  return runContainerAction(http.post(`/apps/${id}/restart`, undefined, containerActionTimeout))
 }
 
 export function listDeployments(appId: string, offset = 0, pageSize = 20) {

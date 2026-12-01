@@ -40,6 +40,7 @@ import {
 } from '../../api/git'
 import { bothMeshed } from '../../utils/mesh'
 import { fmtDateTime } from '../../utils/time'
+import { appStateLabel, appStateTagType } from '../../utils/appState'
 import { copyToClipboard } from '../../utils/clipboard'
 import { useAuthStore } from '../../stores/auth'
 import { useWorkspaceStore } from '../../stores/workspace'
@@ -2586,8 +2587,10 @@ async function doAction(op: 'stop' | 'start' | 'restart') {
   acting.value = true
   try {
     const fn = op === 'stop' ? stopApp : op === 'start' ? startApp : restartApp
-    await fn(appId.value)
+    const res = await fn(appId.value)
     message.success(op === 'stop' ? '已停止' : op === 'start' ? '已启动' : '已重启')
+    // 组网转发入口主机离线/中继操作失败只影响中继容器，主操作已成功：如实提示。
+    if (res?.relay_warning) message.warning(res.relay_warning)
     await loadStatus()
   } catch (e: any) {
     message.error(e.message || '操作失败')
@@ -3095,10 +3098,8 @@ onUnmounted(() => {
         </NButton>
         <h2 class="page-title">{{ app.name }}</h2>
         <NTag v-if="deploying" type="info" size="small">部署中</NTag>
-        <NTag v-else-if="status?.state === 'running'" type="success" size="small">运行中</NTag>
-        <NTag v-else-if="status?.state === 'undeployed'" size="small">未部署</NTag>
-        <NTag v-else-if="status" :type="status.agent_online ? 'warning' : 'error'" size="small">
-          {{ status.agent_online ? status.state : '主机离线' }}
+        <NTag v-else-if="status" :type="status.agent_online ? appStateTagType(status.state) : 'error'" size="small">
+          {{ status.agent_online ? appStateLabel(status.state) : '主机离线' }}
         </NTag>
       </NSpace>
       <NSpace v-if="canWrite">

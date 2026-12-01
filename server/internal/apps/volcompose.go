@@ -44,17 +44,18 @@ func composeProjectName(appID string) string {
 }
 
 // composeConfigPath returns the compose file path and working directory for an app.
+//
+// For git + compose the location must mirror the deploy path (gitComposeLocation):
+// a Monorepo build_context puts the compose file in a subdirectory, and the
+// relative build/env_file/volume paths inside it only resolve from there.
+// Resolving from the repo root instead either fails to find the file or parses
+// it with the wrong base directory.
 func composeConfigPath(app *Application) (composeFile, workDir string) {
 	if app.SourceType == "raw_compose" {
 		return fmt.Sprintf("/var/lib/watchman/apps/%s/compose.yaml", app.ID), ""
 	}
-	// git + compose
-	repoDir := fmt.Sprintf("/var/lib/watchman/apps/%s/repo", app.ID)
-	cf := strings.TrimSpace(app.Dockerfile)
-	if cf == "" || cf == "Dockerfile" {
-		cf = "compose.yaml"
-	}
-	return cf, repoDir
+	workDir, composeFile = gitComposeLocation(fmt.Sprintf("/var/lib/watchman/apps/%s/repo", app.ID), app)
+	return composeFile, workDir
 }
 
 // composeDiscoverScript generates a shell script to inspect all volumes and mounts

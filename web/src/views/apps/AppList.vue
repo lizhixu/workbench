@@ -19,6 +19,7 @@ import { useWorkspaceStore } from '../../stores/workspace'
 import { useAuthStore } from '../../stores/auth'
 import { useTablePagination } from '../../composables/useTablePagination'
 import { fmtDateTimeMinute } from '../../utils/time'
+import { appStateLabel, appStateTagType } from '../../utils/appState'
 import AppMigrateModal from '../../components/apps/AppMigrateModal.vue'
 
 defineOptions({ name: 'AppList' })
@@ -284,17 +285,7 @@ const stateTag = (a: AppEntity) => {
   if (!st.agent_online) {
     return h(NTag, { size: 'small', type: 'warning', bordered: false }, { default: () => '主机离线' })
   }
-  switch (st.state) {
-    case 'running':
-      return h(NTag, { size: 'small', type: 'success', bordered: false }, { default: () => '运行中' })
-    case 'undeployed':
-      return h(NTag, { size: 'small', bordered: false }, { default: () => '未部署' })
-    case 'exited':
-    case 'dead':
-      return h(NTag, { size: 'small', type: 'error', bordered: false }, { default: () => '已停止' })
-    default:
-      return h(NTag, { size: 'small', bordered: false }, { default: () => st.state })
-  }
+  return h(NTag, { size: 'small', type: appStateTagType(st.state), bordered: false }, { default: () => appStateLabel(st.state) })
 }
 
 const columns = computed<DataTableColumns<AppEntity>>(() => [

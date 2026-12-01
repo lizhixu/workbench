@@ -126,8 +126,9 @@ func (d *outDecoder) decodeGBK(p []byte) []byte {
 		case nil:
 			return out
 		case transform.ErrShortSrc:
-			// A multi-byte character was cut off by the write boundary.
-			d.tail = append(append([]byte(nil), d.tail[:0]...), src...)
+			// A multi-byte character was cut off by the write boundary; copy
+			// the remainder (src may alias the caller's buffer).
+			d.tail = append(d.tail[:0], src...)
 			return out
 		case transform.ErrShortDst:
 			continue
@@ -153,6 +154,13 @@ func isASCII(p []byte) bool {
 // classify decides the stream encoding for the buffered, not-yet-decided bytes.
 // encodingUndecided means "wait for more bytes": the buffer ends in a partial
 // UTF-8 sequence that could still turn out to be valid.
+//
+// Known limit: this is a one-shot sniff. A GBK stream whose first non-ASCII
+// fragment happens to be valid UTF-8 on its own (e.g. GBK "一" = D2 BB, which
+// UTF-8 reads as U+04BB) is locked to UTF-8 and the rest of the stream then
+// shows up as mojibake. Rare in practice because real output usually brings
+// more GBK bytes in the same write, and detecting it would need a code-page
+// probe that Windows does not expose per stream.
 func classify(p []byte) int {
 	if utf8.Valid(p) {
 		return encodingUTF8

@@ -649,7 +649,7 @@ func verifyDNSTXTPropagation(ctx context.Context, logf func(format string, args 
 		addrs := rotateNSAddrs(nsAddrs, attempt)
 		found, hits, answered, total, d := lookupAuthoritativeTXT(attemptCtx, addrs, fqdn, want)
 		cancel()
-		if hits > bestHits {
+		if hits > bestHits || (hits == bestHits && answered > bestAnswered) {
 			bestHits, bestAnswered, bestTotal = hits, answered, total
 		}
 		if found {
@@ -708,7 +708,7 @@ func verifyPublicTXTPropagation(ctx context.Context, logf func(format string, ar
 	timeoutErr := func() error {
 		quorumClause := "已在系统解析器生效"
 		if quorumTotal > 0 {
-			quorumClause = fmt.Sprintf("已在多数权威 NS 生效（%d/%d）", quorumHits, quorumTotal)
+			quorumClause = fmt.Sprintf("已在可应答权威 NS 生效（%d/%d，其余地址不可达或未应答）", quorumHits, quorumTotal)
 		}
 		return fmt.Errorf("DNS 公共解析器校验超时（已等待 %s）: %s 的 TXT 记录 %q %s，但公共解析器未见记录（最后一次: %s）；CA 可能同样查不到，请等待 DNS 传播完成后再试",
 			time.Since(start).Round(time.Second), fqdn, want, quorumClause, detail)

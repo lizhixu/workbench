@@ -189,12 +189,18 @@ export function execCommand(hostId: string, command: string, shell = '', timeout
 }
 
 export function batchExec(hostIds: string[], command: string, shell = '', timeoutSec = 60, confirmRisk = false) {
+  // The server holds this request for the whole batch and only answers after
+  // the slowest host (timeout_sec + headroom). The global 15s axios timeout
+  // would abort the request in the browser while the command keeps running, so
+  // size it exactly like the single-host exec call.
+  const httpTimeout = Math.max(timeoutSec + 30, 60) * 1000
+  const headers = confirmRisk ? { 'X-Confirm-Risk': 'true' } : undefined
   return unwrap<{ results: BatchExecResult[] }>(http.post('/hosts/batch-exec', {
     host_ids: hostIds,
     command,
     shell,
     timeout_sec: timeoutSec,
-  }, confirmRisk ? { headers: { 'X-Confirm-Risk': 'true' } } : {})).then((r) => r.results)
+  }, { timeout: httpTimeout, headers })).then((r) => r.results)
 }
 
 // ---- Metrics ----

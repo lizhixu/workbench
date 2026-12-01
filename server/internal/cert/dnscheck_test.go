@@ -689,7 +689,7 @@ func TestVerifyDNSTXTPropagationPublicCheck(t *testing.T) {
 	if err == nil {
 		t.Fatal("public view missing: expected timeout error")
 	}
-	if !strings.Contains(err.Error(), "公共解析器") || !strings.Contains(err.Error(), "多数权威 NS") {
+	if !strings.Contains(err.Error(), "公共解析器") || !strings.Contains(err.Error(), "可应答权威 NS") {
 		t.Errorf("error = %q, want the public-view timeout naming the quorum", err.Error())
 	}
 

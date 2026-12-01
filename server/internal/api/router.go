@@ -1349,6 +1349,27 @@ func (h *handlers) batchExec(c *gin.Context) {
 		return
 	}
 
+	// Dedupe host ids up front: each host runs the command once, and the
+	// completion check below compares the answered count against the host
+	// list. A repeated id used to leave the handler spinning until the
+	// deadline (the pending map could only ever yield one row per host) and
+	// also produced duplicate table row keys.
+	seen := make(map[string]bool, len(body.HostIDs))
+	uniq := make([]string, 0, len(body.HostIDs))
+	for _, hid := range body.HostIDs {
+		hid = strings.TrimSpace(hid)
+		if hid == "" || seen[hid] {
+			continue
+		}
+		seen[hid] = true
+		uniq = append(uniq, hid)
+	}
+	body.HostIDs = uniq
+	if len(body.HostIDs) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "host_ids 不能为空"})
+		return
+	}
+
 	// High-risk command policy check (batch).
 	batchRisk := audit.RiskLow
 	if h.policy != nil {
@@ -1404,6 +1425,10 @@ func (h *handlers) batchExec(c *gin.Context) {
 	}
 	results := make([]result, 0, len(body.HostIDs))
 	done := make(chan result, len(body.HostIDs))
+	// One cleanser per dispatched exec id: after the batch returns, a host that
+	// is still running must not keep a handler (and its done-channel closure)
+	// registered in the hub until the agent finally answers or reconnects.
+	cleanups := make([]func(), 0, len(body.HostIDs))
 
 	for _, hid := range body.HostIDs {
 		hub := h.reg.Hub(hid)
@@ -1448,12 +1473,24 @@ func (h *handlers) batchExec(c *gin.Context) {
 				},
 			},
 		})
+		hubRef, execRef := hub, execID
+		cleanups = append(cleanups, func() { hubRef.SetRespHandler(execRef, nil) })
 	}
 
 	// One shared deadline for the whole batch. Waiting timeout_sec again per
-	// silent host would stretch a 10-host push into tens of minutes, and the
-	// caller's own HTTP budget is already sized for a single round.
-	deadline := time.After(120 * time.Second)
+	// silent host would stretch a 10-host push into tens of minutes, so the
+	// whole batch shares the caller's timeout plus round-trip headroom (the
+	// browser sizes its own request timeout slightly larger, so it never gives
+	// up before the server can report per-host rows).
+	waitFor := 120 * time.Second
+	if body.Timeout > 0 {
+		waitFor = time.Duration(body.Timeout+20) * time.Second
+	}
+	if waitFor > 900*time.Second {
+		waitFor = 900 * time.Second
+	}
+	deadline := time.NewTimer(waitFor)
+	defer deadline.Stop()
 	pending := make(map[string]bool, len(body.HostIDs))
 	for _, hid := range body.HostIDs {
 		pending[hid] = true
@@ -1468,7 +1505,7 @@ collect:
 			}
 			delete(pending, r.HostID)
 			results = append(results, r)
-		case <-deadline:
+		case <-deadline.C:
 			break collect
 		}
 	}
@@ -1479,6 +1516,12 @@ collect:
 			results = append(results, result{HostID: hid, Error: "timeout"})
 			delete(pending, hid)
 		}
+	}
+	// Drop any handler still waiting for a late answer; otherwise a command that
+	// outlives the batch window leaves its callback registered until the agent
+	// replies or reconnects.
+	for _, cl := range cleanups {
+		cl()
 	}
 	// Keep the caller's pick order so the result table reads like the host list.
 	order := make(map[string]int, len(body.HostIDs))

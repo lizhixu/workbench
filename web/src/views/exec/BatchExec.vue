@@ -163,8 +163,18 @@ async function copyCommand() {
   }
 }
 
+// 复制时按 stdout / stderr / error 分段：三者可能同时存在，旧的 `stdout ||
+// stderr` 会把失败命令最关键的 stderr 吞掉。
+function copyBody(r: BatchExecResult) {
+  const parts: string[] = []
+  if (r.stdout) parts.push(r.stdout)
+  if (r.stderr) parts.push(`[stderr]\n${r.stderr}`)
+  if (r.error) parts.push(`[error] ${r.error}`)
+  return parts.join('\n')
+}
+
 async function copyResult(r: BatchExecResult) {
-  const content = r.stdout || r.stderr || r.error || (r.exit_code !== undefined ? `退出码: ${r.exit_code}` : '')
+  const content = copyBody(r)
   if (!content) {
     message.warning('该执行结果无输出内容')
     return
@@ -198,9 +208,20 @@ function hostLabel(id: string) {
   return hostNameById.value.get(id) || id
 }
 
-function fmtDuration(ms?: number) {
+function fmtDuration(ms?: number, hasError = false) {
   if (ms === undefined || ms === null || Number.isNaN(ms)) return '—'
-  return `${Number(ms)} ms`
+  const n = Number(ms)
+  // 超时/离线行没有真实耗时，0 显示成「0 ms」会被读成瞬间执行完
+  if (n <= 0) return hasError ? '—' : '0 ms'
+  if (n < 1000) return `${n} ms`
+  const s = n / 1000
+  const text = s < 10 ? s.toFixed(1).replace(/\.0$/, '') : String(Math.round(s))
+  return `${text} s`
+}
+
+// 没有退出码（离线/超时）时不能显示 0，否则看起来像执行成功
+function exitText(r: BatchExecResult) {
+  return r.error && !r.exit_code ? '—' : String(r.exit_code ?? '—')
 }
 
 // 命令输出常是无空格的超长单行（base64、长路径）：内置 ellipsis tooltip 默认
@@ -240,8 +261,8 @@ function exitCell(r: BatchExecResult) {
 async function copyAllResults() {
   if (!results.value.length) return
   const blocks = results.value.map((r) => {
-    const body = r.stdout || r.stderr || r.error || '(无输出)'
-    return `===== ${hostLabel(r.host_id)} (${r.host_id}) · 退出码 ${r.exit_code} · ${fmtDuration(r.duration_ms)} =====\n${body}`
+    const body = copyBody(r) || '(无输出)'
+    return `===== ${hostLabel(r.host_id)} (${r.host_id}) · 退出码 ${exitText(r)} · ${fmtDuration(r.duration_ms, !!r.error)} =====\n${body}`
   })
   const ok = await copyToClipboard(blocks.join('\n\n'))
   if (ok) {
@@ -312,7 +333,7 @@ const resultColumns = [
     title: '耗时',
     key: 'duration_ms',
     width: 90,
-    render: (r: BatchExecResult) => h('span', { class: 'cell-duration' }, fmtDuration(r.duration_ms)),
+    render: (r: BatchExecResult) => h('span', { class: 'cell-duration' }, fmtDuration(r.duration_ms, !!r.error)),
   },
   {
     title: 'stdout',
@@ -474,15 +495,17 @@ onMounted(async () => {
           </NSpace>
         </template>
         <!-- 结果条数 = 所选主机数，天然有限；表头固定、数据区随视口自适应滚动（DESIGN.md §9.4 例外） -->
-        <NDataTable
-          flex-height
-          :columns="resultColumns"
-          :data="results"
-          :row-key="(r: BatchExecResult) => r.host_id"
-          :bordered="false"
-          size="small"
-          :scroll-x="1140"
-        />
+        <div class="card-inner">
+          <NDataTable
+            flex-height
+            :columns="resultColumns"
+            :data="results"
+            :row-key="(r: BatchExecResult) => r.host_id"
+            :bordered="false"
+            size="small"
+            :scroll-x="1140"
+          />
+        </div>
       </NCard>
     </div>
 
@@ -539,8 +562,8 @@ onMounted(async () => {
 .command-card { flex: 0 0 auto; }
 .hosts-card,
 .result-card { flex: 1 1 0; }
-/* 主机卡里还有一行提示文字：.table-flex-fill 会把卡片 content 的 padding 清零，
-   这里用内层容器补回内边距，同时保证表格仍能 flex 撑满 */
+/* 两张表卡里都还有一行卡头/提示：.table-flex-fill 会把卡片 content 的 padding
+   清零，这里用内层容器补回内边距，同时保证表格仍能 flex 撑满、表格与卡头左右对齐 */
 .card-inner {
   flex: 1;
   min-height: 0;

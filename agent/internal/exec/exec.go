@@ -24,8 +24,10 @@ import (
 	"fmt"
 	"log/slog"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -298,8 +300,16 @@ func (m *Manager) run(req *agentpb.ExecRequest, entry *runningExec) {
 
 	var cmd *exec.Cmd
 	if req.GetIsScript() {
-		// Run as a script piped to the shell.
-		cmd = exec.CommandContext(runCtx, shell)
+		// Run as a script piped to the shell. PowerShell 必须以
+		// `-Command -` 的管道脚本模式启动：裸 `powershell` 接 stdin 会进入
+		// 交互模式，把启动 banner、`PS C:\>` 提示符和每条被回显的命令都写进
+		// stdout（面板侧会把这一段当成命令输出，例如应用状态列曾显示出
+		// PowerShell 版权 banner）；cmd/bash 的 `shell` 本身即读 stdin，无需参数。
+		if runtime.GOOS == "windows" && isPowerShell(shell) {
+			cmd = exec.CommandContext(runCtx, shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-")
+		} else {
+			cmd = exec.CommandContext(runCtx, shell)
+		}
 		cmd.Stdin = bytes.NewReader([]byte(req.GetCommand()))
 	} else {
 		cmd = exec.CommandContext(runCtx, shell, "-c", req.GetCommand())
@@ -406,4 +416,14 @@ func defaultShell() string {
 		return "powershell"
 	}
 	return "bash"
+}
+
+// isPowerShell 判定 shell 是 Windows PowerShell / PowerShell Core（含绝对路径
+// 与 .exe 后缀），两者都支持 `-Command -` 的 stdin 脚本模式。
+func isPowerShell(shell string) bool {
+	switch strings.ToLower(filepath.Base(shell)) {
+	case "powershell", "powershell.exe", "pwsh", "pwsh.exe":
+		return true
+	}
+	return false
 }

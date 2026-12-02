@@ -11,7 +11,7 @@ import {
   TrashOutline,
 } from '@vicons/ionicons5'
 import {
-  deleteApp, deployApp, getAppStatus, listApps, restartApp, startApp, stopApp,
+  deleteApp, deployApp, listApps, listAppStatuses, restartApp, startApp, stopApp,
   type AppEntity, type AppStatus,
 } from '../../api/apps'
 import { listHosts } from '../../api/hosts'
@@ -35,6 +35,8 @@ const searchKeyword = ref('')
 const statuses = ref<Record<string, AppStatus>>({})
 // 状态首轮拉取未完成前，状态格不得渲染「未知」等确定性文案（见 stateTag）。
 const statusesLoading = ref(false)
+// 轮询是 15 秒定时器，一次批量请求若比间隔还慢就不再叠加下一次（避免请求堆叠）。
+const statusInFlight = ref(false)
 // host_id → hostname. /apps does not join the host record; the list maps it
 // client-side from the host inventory (same pattern as AppDetail).
 const hostnameById = ref<Map<string, string>>(new Map())
@@ -274,8 +276,10 @@ const stateTag = (a: AppEntity) => {
   if (!st) {
     // 加载期内不渲染确定性文案：状态尚未取回时「未知」是误导（走查：
     // 初载先闪「未知」再变「运行中」），先给加载态，取回后再显示真实状态。
+    // 占位必须与 NTag(small) 同高（22px）：NSpin 自带 28px 行高，会把整行
+    // 顶高约 11px，状态回填后行高再缩回去，页面跟着抖一下。
     if (loading.value || statusesLoading.value) {
-      return h(NSpin, { size: 'small' })
+      return h('span', { class: 'app-list-state-skeleton', 'aria-label': '状态加载中' })
     }
     return h(NTag, { size: 'small', bordered: false }, { default: () => '未知' })
   }
@@ -414,15 +418,19 @@ async function loadData() {
 }
 
 async function refreshStatuses() {
+  // 一次请求取回全部应用状态（服务端并发摊平），不再逐台串行请求。
+  if (statusInFlight.value) return
+  statusInFlight.value = true
   try {
-    for (const a of apps.value) {
-      try {
-        statuses.value[a.id] = await getAppStatus(a.id)
-      } catch {
-        statuses.value[a.id] = { app_id: a.id, deploying: false, agent_online: false, state: 'unknown' }
-      }
-    }
+    const list = await listAppStatuses()
+    const map: Record<string, AppStatus> = {}
+    for (const st of list) map[st.app_id] = st
+    statuses.value = map
+  } catch {
+    // 保留上一轮状态，避免一次网络抖动把整列刷成「未知」；首轮失败由状态格
+    // 回落到「未知」，与原先逐台兜底的行为一致。
   } finally {
+    statusInFlight.value = false
     statusesLoading.value = false
   }
 }
@@ -511,8 +519,10 @@ async function confirmDelete() {
 
 onMounted(() => {
   loadData().then(refreshStatuses)
-  statusTimer = setInterval(async () => {
-    if (apps.value.length > 0) await refreshStatuses()
+  statusTimer = setInterval(() => {
+    // 页面不可见时不轮询；状态请求尚在途时跳过本轮，避免定时器叠加请求。
+    if (document.hidden || apps.value.length === 0) return
+    void refreshStatuses()
   }, 15000)
 })
 
@@ -845,5 +855,24 @@ onDeactivated(() => {
   align-items: center;
   flex: 1;
   min-height: 0;
+}
+</style>
+
+<!-- 状态格占位条由 columns.render 里的 h() 创建，不带 SFC 的 scoped 属性，
+     因此必须放在非 scoped 块里，否则命中不到、占位高度为 0（表格会先空着再突然出现标签）。 -->
+<style lang="scss">
+.app-list-state-skeleton {
+  display: inline-block;
+  width: 56px;
+  height: 22px; // 与 NTag size="small" 同高，保证首轮加载与回填后行高一致
+  border-radius: 11px;
+  vertical-align: middle;
+  background: rgba(128, 128, 128, 0.18);
+  animation: app-list-state-skeleton-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes app-list-state-skeleton-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.9; }
 }
 </style>

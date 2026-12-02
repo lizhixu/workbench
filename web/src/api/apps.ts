@@ -498,6 +498,12 @@ export function getAppStatus(id: string) {
   return unwrap<{ data: AppStatus }>(http.get(`/apps/${id}/status`)).then((r) => r.data)
 }
 
+// 列表页一次取回全部应用状态：逐台请求会把 15 秒轮询压成 N 个串行请求，
+// 列表一长就会互相重叠；服务端并发摊平后单次返回全量。
+export function listAppStatuses() {
+  return unwrap<{ data: AppStatus[] }>(http.get('/apps-status')).then((r) => r.data)
+}
+
 export interface TriggerEvent {
   id: string
   app_id: string

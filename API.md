@@ -222,6 +222,7 @@
 | GET | `/apps/:id/triggers` | 应用最近推送 / CI 触发动态（最新 30 条，含 `triggered` / `skipped` / `rejected` 状态及具体跳过/拒绝原因；只读，免审计） |
 | POST | `/apps/:id/deployments/:depID/diagnose` | AI 排障 |
 | GET | `/apps/:id/status` | 应用状态（Compose 应用按项目 label 聚合多容器状态：`running` / `degraded` / `exited` / `missing`，从未部署映射为 `undeployed`；Windows 主机返回 `state=unknown` + `unsupported`，见 `AGENTS.md` §3.7） |
+| GET | `/apps-status` | 全部应用状态批量快照 `{data: [AppStatus]}`，字段与 `/apps/:id/status` 完全一致（同一 `appStatusOf` 实现），服务端并发上限 8 台摊平；应用中心列表轮询用它，避免逐台串行请求堆叠。放在顶层而非 `/apps/status` 是因为与 `GET /apps/:id` 的通配段冲突 |
 | PUT | `/apps/:id/proxy` | 绑定域名（全量替换；缺证书的域名先按 HTTP 生效，管理员可后台签发并自动升级 HTTPS，见下） |
 | DELETE | `/apps/:id/proxy` | 解绑（同时清理应用主机与网关主机配置） |
 | GET/POST | `/apps/webhook/:token` | 应用级通用 Webhook 触发器（token-in-path 或 `Authorization: Bearer <token>` 鉴权，安全入口豁免）：`git` 来源校验分支与 `watch_paths` 后触发构建（`trigger=webhook`）；`image` / `raw_compose` 来源支持 CI 触发镜像升级（免 `branch` 校验，可传 `{tag?, image?, actor?}` 仅允许同镜像仓库切换 tag，`trigger=ci` 或 `webhook`），全部结果写入应用触发动态 |

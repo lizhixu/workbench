@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"context"
@@ -57,6 +58,7 @@ func (h *AppHandlers) SetAI(fn AIDiagnoseFunc) {
 // random token, mirroring CI providers' webhook semantics.
 func (h *AppHandlers) RegisterAppRoutes(readRG, writeRG, public *gin.RouterGroup) {
 	readRG.GET("/apps", h.listApps)
+	readRG.GET("/apps-status", h.appStatuses)
 	readRG.GET("/apps/:id", h.getApp)
 	readRG.GET("/apps/:id/deployments", h.listDeployments)
 	readRG.GET("/apps/:id/deployments/:depID", h.getDeployment)
@@ -1259,6 +1261,36 @@ func (h *AppHandlers) appStatus(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "app not found"})
 		return
 	}
+	c.JSON(http.StatusOK, gin.H{"data": h.appStatusOf(app)})
+}
+
+// appStatuses returns the live state of every app in one response. The list
+// page polls statuses on a timer; one request per row meant N serial agent
+// round trips (and overlapping timers when the list is long), so the fan-out
+// happens here with a small concurrency window instead.
+func (h *AppHandlers) appStatuses(c *gin.Context) {
+	apps := h.store.ListApps()
+	statuses := make([]gin.H, len(apps))
+	const maxParallel = 8
+	sem := make(chan struct{}, maxParallel)
+	var wg sync.WaitGroup
+	for i, app := range apps {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, app *Application) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			statuses[i] = h.appStatusOf(app)
+		}(i, app)
+	}
+	wg.Wait()
+	c.JSON(http.StatusOK, gin.H{"data": statuses})
+}
+
+// appStatusOf probes one app's container state. It is shared by the single-app
+// endpoint (detail page) and the batch endpoint (list page), so both surfaces
+// report identical fields.
+func (h *AppHandlers) appStatusOf(app *Application) gin.H {
 	resp := gin.H{
 		"app_id":         app.ID,
 		"deploying":      h.engine.IsRunning(app.ID),
@@ -1268,16 +1300,14 @@ func (h *AppHandlers) appStatus(c *gin.Context) {
 	if hub == nil {
 		resp["agent_online"] = false
 		resp["state"] = "unknown"
-		c.JSON(http.StatusOK, gin.H{"data": resp})
-		return
+		return resp
 	}
 	resp["agent_online"] = true
 	if isComposeApp(app) {
 		if h.composeUnsupported(app) {
 			resp["state"] = "unknown"
 			resp["unsupported"] = "Compose 应用暂仅支持 Linux 主机"
-			c.JSON(http.StatusOK, gin.H{"data": resp})
-			return
+			return resp
 		}
 		proj := composeProjectName(app.ID)
 		// 第三列取 oneoff 标签，交回 parseComposeStatusOutput 剔除 compose run
@@ -1289,8 +1319,7 @@ func (h *AppHandlers) appStatus(c *gin.Context) {
 		res, err := execOnAgent(nil, hub, "app-stat-"+randomToken(4), cmd, 20, 0, nil)
 		if err != nil {
 			resp["state"] = "unknown"
-			c.JSON(http.StatusOK, gin.H{"data": resp})
-			return
+			return resp
 		}
 		state, startedAt := parseComposeStatusOutput(string(res.GetStdout()))
 		if state == "missing" && app.CurrentCommit == "" {
@@ -1300,30 +1329,68 @@ func (h *AppHandlers) appStatus(c *gin.Context) {
 		if startedAt != "" {
 			resp["started_at"] = startedAt
 		}
-		c.JSON(http.StatusOK, gin.H{"data": resp})
-		return
+		return resp
 	}
 	container := app.ContainerName
 	if container == "" {
 		resp["state"] = "undeployed"
-		c.JSON(http.StatusOK, gin.H{"data": resp})
-		return
+		return resp
 	}
-	res, err := execOnAgent(nil, hub, "app-stat-"+randomToken(4),
-		fmt.Sprintf("docker inspect --format '{{.State.Status}}|{{.State.StartedAt}}' %s 2>/dev/null || echo 'missing'", shellQuote(container)), 20, 0, nil)
+	// 单容器的状态探测同样被执行端 shell 决定：POSIX 下 `2>/dev/null || echo`
+	// 是合法写法，交给 Windows 的 PowerShell 会被解析错，stdout 里落进 shell
+	// 自己的输出（曾把 PowerShell 版权 banner 当成 state 显示在列表状态列），
+	// 所以 Windows 主机单独用 PowerShell 语法探测。
+	cmd := fmt.Sprintf("docker inspect --format '{{.State.Status}}|{{.State.StartedAt}}' %s 2>/dev/null || echo 'missing'", shellQuote(container))
+	if h.composeUnsupported(app) {
+		// PowerShell 里 `$LASTEXITCODE` 会留在非零值上成为整个脚本的退出码，
+		// 容器不存在时会被 agent 当成执行失败（原本只想打印 missing），故显式
+		// `exit 0`；`2>$null` 吞掉 docker 的 "no such object" 噪声。
+		cmd = fmt.Sprintf(`$out = docker inspect --format "{{.State.Status}}|{{.State.StartedAt}}" '%s' 2>$null; if ($LASTEXITCODE -eq 0) { $out } else { "missing" }; exit 0`,
+			strings.ReplaceAll(container, "'", "''"))
+	}
+	res, err := execOnAgent(nil, hub, "app-stat-"+randomToken(4), cmd, 20, 0, nil)
 	if err != nil {
 		resp["state"] = "unknown"
-		c.JSON(http.StatusOK, gin.H{"data": resp})
-		return
+		return resp
 	}
-	fields := strings.Split(strings.TrimSpace(string(res.GetStdout())), "|")
-	if len(fields) > 0 && fields[0] != "" {
-		resp["state"] = fields[0]
+	state, startedAt := parseContainerStatusOutput(string(res.GetStdout()))
+	if state == "" {
+		// 探测脚本出错时 stdout 可能是别的文本（旧版 Windows agent 的
+		// PowerShell banner 之类），宁可回 unknown 也不把噪声写进状态列。
+		resp["state"] = "unknown"
+		return resp
 	}
-	if len(fields) > 1 {
-		resp["started_at"] = fields[1]
+	resp["state"] = state
+	if startedAt != "" {
+		resp["started_at"] = startedAt
 	}
-	c.JSON(http.StatusOK, gin.H{"data": resp})
+	return resp
+}
+
+// parseContainerStatusOutput 逐行找 docker 自报的容器状态：正常输出只有
+// 一行 `status|StartedAt`，但 Windows 上 shell 可能额外输出 banner/提示符，
+// 取最后一行合法状态即可（找不到返回空串）。
+func parseContainerStatusOutput(stdout string) (state, startedAt string) {
+	for _, line := range strings.Split(stdout, "\n") {
+		fields := strings.Split(strings.TrimSpace(line), "|")
+		if len(fields) > 0 && knownContainerState(fields[0]) {
+			state = strings.TrimSpace(fields[0])
+			if len(fields) > 1 {
+				startedAt = strings.TrimSpace(fields[1])
+			}
+		}
+	}
+	return state, startedAt
+}
+
+// knownContainerState 判定探测输出是否为 docker 的容器状态值（外加本项目
+// 合成的 missing/undeployed），用于挡住 shell 噪声被当成状态展示。
+func knownContainerState(s string) bool {
+	switch strings.TrimSpace(s) {
+	case "created", "running", "restarting", "removing", "paused", "exited", "dead", "missing", "undeployed":
+		return true
+	}
+	return false
 }
 
 func usernameOf(c *gin.Context) string {

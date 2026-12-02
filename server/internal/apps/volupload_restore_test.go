@@ -46,6 +46,13 @@ func newUploadRestoreTestEnv(t *testing.T, agentOS string, bindDomain bool) (*gi
 	e := NewEngine(nil, store, nil, nil)
 	e.SetVolumeStore(vols)
 	e.SetVolumeUploadStore(us)
+	// The commit/uploads handlers answer 202 and finish the restore in a
+	// background goroutine, which writes the archive metadata back when it
+	// ends. t.TempDir() cleanup would otherwise delete the data directory
+	// first, and the racing rename answers "Access is denied" on Windows.
+	// Cleanups run LIFO, so registering after the stores registered theirs
+	// makes this wait happen before the directory is removed.
+	t.Cleanup(e.waitVolumeOps)
 	h := NewAppHandlers(reg, store, e)
 	s, err := settings.NewStore(t.TempDir(), nil)
 	if err != nil {

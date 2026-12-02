@@ -245,7 +245,9 @@ func (h *AppHandlers) createVolumeBackup(c *gin.Context) {
 		return
 	}
 
+	endOp := h.engine.beginVolumeOp()
 	go func() {
+		defer endOp()
 		defer h.engine.releaseVolumeSlot(app.ID)
 		opts := BackupSnapshotOptions{
 			Specs:           req.Volumes,
@@ -319,7 +321,9 @@ func (h *AppHandlers) restoreVolumeBackup(c *gin.Context) {
 		CleanRestore: cleanRestore,
 		Specs:        req.Volumes,
 	}
+	endOp := h.engine.beginVolumeOp()
 	go func() {
+		defer endOp()
 		defer h.engine.releaseVolumeSlot(app.ID)
 		if _, err := h.engine.runRestoreAppVolume(app, arch, opts); err != nil {
 			h.engine.log.Warn("volume restore failed", "app", app.ID, "archive", arch.ID, "err", err)
@@ -941,7 +945,9 @@ func (h *AppHandlers) commitVolumeUploadRestore(c *gin.Context) {
 		})
 	}
 
+	endOp := h.engine.beginVolumeOp()
 	go func() {
+		defer endOp()
 		defer h.engine.releaseVolumeSlot(app.ID)
 		if _, rerr := h.engine.runRestoreUploadedBatch(app, items, RestoreVolumeOptions{CleanRestore: true}); rerr != nil {
 			h.engine.log.Warn("volume upload restore failed", "app", app.ID, "archives", len(items), "err", rerr)

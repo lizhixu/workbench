@@ -1553,6 +1553,47 @@ func (e *Engine) resolveRestoreDestinations(hub *rpc.Hub, app *Application, arch
 	return targets, nil
 }
 
+// beginVolumeOp registers one in-flight background volume operation and
+// returns its release function. Call it synchronously before the goroutine is
+// started: registering inside the goroutine would let a waiter observe "idle"
+// while the goroutine simply had not been scheduled yet.
+func (e *Engine) beginVolumeOp() func() {
+	e.volOpsMu.Lock()
+	defer e.volOpsMu.Unlock()
+	if e.volOps == 0 {
+		e.volOpsCh = make(chan struct{})
+	}
+	e.volOps++
+	return func() { e.endVolumeOp() }
+}
+
+func (e *Engine) endVolumeOp() {
+	e.volOpsMu.Lock()
+	defer e.volOpsMu.Unlock()
+	if e.volOps == 0 {
+		return
+	}
+	e.volOps--
+	if e.volOps == 0 && e.volOpsCh != nil {
+		close(e.volOpsCh)
+		e.volOpsCh = nil
+	}
+}
+
+// waitVolumeOps blocks until every background volume operation registered
+// through beginVolumeOp has finished. Used by tests before they delete the
+// data directory, and available for a graceful shutdown.
+func (e *Engine) waitVolumeOps() {
+	e.volOpsMu.Lock()
+	if e.volOps == 0 {
+		e.volOpsMu.Unlock()
+		return
+	}
+	ch := e.volOpsCh
+	e.volOpsMu.Unlock()
+	<-ch
+}
+
 // recordVolumeRestoreOutcome writes the restore result back to the archive.
 func (e *Engine) recordVolumeRestoreOutcome(app *Application, arch *VolumeArchive, err error) {
 	if arch == nil || e.vols == nil {

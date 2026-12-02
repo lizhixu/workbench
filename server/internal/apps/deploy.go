@@ -78,6 +78,17 @@ type Engine struct {
 	// agent scripts over the same data dir would interleave tar with untar.
 	volMu   sync.Mutex
 	volBusy map[string]bool
+
+	// volOps tracks the background volume goroutines the HTTP handlers start
+	// (backup, single-archive restore, uploaded-batch restore). They outlive
+	// the response by design and write the archive metadata back when they
+	// finish, so anything that owns the data directory — tests, a graceful
+	// shutdown — must be able to wait for the last write instead of deleting
+	// the directory under them (Windows answers the racing rename with
+	// "Access is denied").
+	volOpsMu sync.Mutex
+	volOps   int
+	volOpsCh chan struct{} // closed when the count drops to zero; nil while idle
 }
 
 // SetGitHubAppTokenProvider injects the GitHub App installation-token

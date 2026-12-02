@@ -587,7 +587,7 @@ web/
 - **页签内滚动容器高度约束**：
   页签内的自定义滚动容器**必须显式声明 `height: 100%` 并搭配 `min-height: 0`**；单独写 `overflow-y: auto` 不成立。`NTabPane` 虽然内部撑满，但子容器若默认为 `height: auto` 会跟随内容无界长高并溢出页签底边，导致外层 `overflow: hidden` 将超出内容静默截断（用户看不见也无法滚动）。验收口径：容器在 `scrollHeight > clientHeight` 时必须能够产生大于 0 的有效 `scrollTop` 滚动位移。
 
-### 9.8 表单控件设计规范：NSelect 空值约定与暗色可见边框
+### 9.8 表单控件设计规范：NSelect 空值约定、暗色可见边框与自动填充抑制
 #### 1. NSelect 空值约定
 - **绑定 NSelect `v-model:value` 的字段一律用 `null` 作为空值**（声明 `null as string | null`），**严禁使用 `''`（空字符串）**。Naive UI 在遇到未命中选项列表的值时会触发默认 `fallbackOption`，把空字符串合成一个 `label: ''` 的真实选项，使选择器误认为「已选中空值」，导致 Placeholder 占位文本永不渲染（幽灵选中态）。只有 `null` 才会被识别为空，占位符方可正常显示。
 - **唯一例外**：选项列表中**真实存在 `value: ''` 条目**时允许使用 `''`（如应用中心「高级：手动指定证书」中的「自动匹配（推荐）」选项）。
@@ -602,6 +602,14 @@ web/
   // InternalSelection: { border: darkControlBorder }
   ```
   该配置经 `NConfigProvider` 全局生效（含 InputNumber、DatePicker 以及 Modal 内控件），禁止在各个页面私自手写零散的输入框边框样式。
+
+#### 3. 浏览器自动填充抑制（凭据类表单）
+- **触发条件**：同一 `<form>` 内同时出现「邮箱 / 用户名类文本输入」与「密码型输入」时，Chrome / Edge 会把它识别为登录（或注册）表单，弹窗一打开就自动填充已保存的账号密码，并可能弹出「是否保存密码」。证书中心「添加/编辑 ACME 机构账户」就是典型：联系邮箱 + EAB HMAC Key（`type="password"`）。
+- **统一写法**：
+  1. `NForm` 上加 `autocomplete="off"`（NForm 根节点即 `<form>`）；
+  2. 所有文本类 `NInput` 加 `:input-props="{ autocomplete: 'off' }"`，并给出语义中立、全站唯一的 `name`（如 `name: 'acme-contact'`），避免命中浏览器按 `name` / `id` / label 文案做的字段识别；
+  3. **密码型 `NInput` 必须用 `:input-props="{ autocomplete: 'new-password' }"`**——Chrome 对 `type="password"` 会忽略 `autocomplete="off"`，只有 `new-password` 才能让它放弃回填已保存的凭据，同时也避免提交后弹出「保存密码」。
+- **适用范围**：凡弹窗/表单内同时存在凭据类文本字段与密码型字段的场景（ACME 机构账户、凭据库、AI API Key、dns-mng Basic Auth、备份加密口令等）一律按此处理；纯搜索框、备注等业务输入无需添加。
 
 ### 9.9 紧凑表单与间距补偿规范
 当 `NForm` 声明 `:show-feedback="false"` 启用紧凑模式时，Naive UI 会彻底移除 `.n-form-item` 底部的 `margin-bottom`（实测为 `0px`），导致多个相邻表单字段直接粘连。

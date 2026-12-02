@@ -1573,18 +1573,36 @@ onUnmounted(() => {
       title="dns-mng 集成配置 (DNS-01 验证后端)"
       style="width: 560px; max-width: 94vw"
     >
-      <NForm label-placement="top">
+      <!-- 用户名 + 密码组合同样会被浏览器判定为登录表单而自动填充；按 DESIGN.md
+           §9.8「浏览器自动填充抑制」逐字段关闭，密码型字段用 new-password。 -->
+      <NForm label-placement="top" autocomplete="off">
         <NFormItem label="启用证书中心">
           <NSwitch v-model:value="config.enabled" />
         </NFormItem>
         <NFormItem label="dns-mng 服务地址" required>
-          <NInput v-model:value="config.base_url" placeholder="http://127.0.0.1:8080" :disabled="!config.enabled" />
+          <NInput
+            v-model:value="config.base_url"
+            placeholder="http://127.0.0.1:8080"
+            :input-props="{ autocomplete: 'off', name: 'dnsmng-base-url' }"
+            :disabled="!config.enabled"
+          />
         </NFormItem>
         <NFormItem label="Basic Auth 用户名" required>
-          <NInput v-model:value="config.username" placeholder="admin" :disabled="!config.enabled" />
+          <NInput
+            v-model:value="config.username"
+            placeholder="admin"
+            :input-props="{ autocomplete: 'off', name: 'dnsmng-account' }"
+            :disabled="!config.enabled"
+          />
         </NFormItem>
         <NFormItem label="Basic Auth 密码" required>
-          <NInput v-model:value="config.password" type="password" show-password-on="click" :disabled="!config.enabled" />
+          <NInput
+            v-model:value="config.password"
+            type="password"
+            show-password-on="click"
+            :input-props="{ autocomplete: 'new-password', name: 'dnsmng-secret' }"
+            :disabled="!config.enabled"
+          />
         </NFormItem>
       </NForm>
       <template #footer>
@@ -1620,18 +1638,30 @@ onUnmounted(() => {
         </NSpace>
       </div>
 
-      <NForm label-placement="top">
+      <!-- 本弹窗同时含「邮箱 + 密码型输入」（EAB HMAC Key），浏览器会把它误判成
+           登录/注册表单而自动填充账号密码；逐个字段关闭自动填充，密码型字段用
+           new-password 让 Chrome 放弃回填已保存的凭据。 -->
+      <NForm label-placement="top" autocomplete="off">
         <NFormItem label="账户/机构别名" required>
-          <NInput v-model:value="accountForm.name" placeholder="如 Google Trust Services" />
+          <NInput
+            v-model:value="accountForm.name"
+            :input-props="{ autocomplete: 'off', name: 'acme-account-name' }"
+            placeholder="如 Google Trust Services"
+          />
         </NFormItem>
 
         <NFormItem label="ACME Directory URL" required>
-          <NInput v-model:value="accountForm.directory_url" placeholder="https://..." />
+          <NInput
+            v-model:value="accountForm.directory_url"
+            :input-props="{ autocomplete: 'off', name: 'acme-directory-url' }"
+            placeholder="https://..."
+          />
         </NFormItem>
 
         <NFormItem label="联系邮箱" :required="contactRequired">
           <NInput
             v-model:value="accountForm.email"
+            :input-props="{ autocomplete: 'off', name: 'acme-contact' }"
             :placeholder="contactRequired ? '必填；该机构要求账户至少有一个联系邮箱' : '可选；留空则不向 CA 提交联系邮箱'"
           />
           <template v-if="contactRequired" #feedback>
@@ -1642,7 +1672,11 @@ onUnmounted(() => {
         </NFormItem>
 
         <NFormItem label="EAB Key ID (KID)（ZeroSSL/Google/SSL.com 需填写）">
-          <NInput v-model:value="accountForm.eab_key_id" placeholder="由 CA 机构控制台生成的 Key ID" />
+          <NInput
+            v-model:value="accountForm.eab_key_id"
+            :input-props="{ autocomplete: 'off', name: 'acme-eab-kid' }"
+            placeholder="由 CA 机构控制台生成的 Key ID"
+          />
           <template #feedback>
             <span class="tip-hint">可直接粘贴控制台整行，keyId: 前缀与空白会自动清理。</span>
           </template>
@@ -1658,6 +1692,7 @@ onUnmounted(() => {
           <NInput
             v-model:value="accountForm.eab_hmac_key"
             :type="hmacRevealed ? 'text' : 'password'"
+            :input-props="{ autocomplete: 'new-password', name: 'acme-eab-hmac' }"
             :placeholder="editingAccountID && hasEABHMAC ? '已配置，留空则保持不变' : '由 CA 机构控制台生成的 HMAC Key'"
           >
             <template #suffix>

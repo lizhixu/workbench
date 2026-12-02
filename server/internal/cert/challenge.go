@@ -347,6 +347,10 @@ type challengeFailedError struct {
 	solverType string
 	identifier string
 	err        error
+	// transient marks a failure that never reached the CA (network, gateway,
+	// timeout). Retrying with another solver would just repeat the same
+	// transport fault, so the order attempt must not be rebuilt for it.
+	transient bool
 }
 
 func (e *challengeFailedError) Error() string {

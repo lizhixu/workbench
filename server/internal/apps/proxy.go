@@ -1869,9 +1869,17 @@ func buildAcmeForwardVhost(domains []string, panelBase, upstream string, websock
 // URI part, so nginx forwards the original /.well-known/acme-challenge/<token>
 // path unchanged to the panel, whose HTTP stack answers from the shared
 // registry on any port it serves.
+//
+// proxy_ssl_server_name is not optional for an https panel base: without SNI
+// the TLS handshake to a name-based virtual host (or a CDN/WAF in front of the
+// panel) fails or returns the wrong site, and the CA sees a 502 from the
+// serving host's nginx instead of the challenge. Harmless for http upstreams.
 func writeAcmeForwardLocation(b *strings.Builder, panelBase string) {
 	fmt.Fprintf(b, "    location ^~ /.well-known/acme-challenge/ {\n")
 	fmt.Fprintf(b, "        proxy_pass %s;\n", strings.TrimSuffix(strings.TrimSpace(panelBase), "/"))
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(panelBase)), "https://") {
+		fmt.Fprintf(b, "        proxy_ssl_server_name on;\n")
+	}
 	fmt.Fprintf(b, "        proxy_set_header Host $host;\n")
 	fmt.Fprintf(b, "        proxy_set_header X-Real-IP $remote_addr;\n")
 	fmt.Fprintf(b, "        proxy_read_timeout 30s;\n")
@@ -2028,6 +2036,14 @@ func (h *ProxyHandler) InstallHTTP01Forward(hostID, panelBase string, domains []
 		_, _ = execOnAgent(nil, agentHub, "acme-fwd-clean-"+randomToken(4),
 			"rm -f "+shellQuote(confPath), 30, 0, nil)
 		return nil, fmt.Errorf("HTTP-01 转发 vhost 生效失败: %w", err)
+	}
+	// panelBase and the serving host are the two values every 502 diagnosis
+	// needs: the CA reaches the serving host, which then proxies the challenge
+	// path back to panelBase. Log them so the failure is reproducible from the
+	// certificate log alone.
+	if h.log != nil {
+		h.log.Info("ACME HTTP-01 转发 vhost 已生效",
+			"host", hostID, "panel_base", panelBase, "domains", clean, "path", confPath)
 	}
 	cleanup := func() {
 		h.pushMu.Lock()

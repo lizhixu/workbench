@@ -19,10 +19,36 @@ import (
 	"time"
 )
 
-// jwsRequest performs one signed ACME request (RFC 8555 §6.2). A nil payload
-// with kid set becomes POST-as-GET. When noKid is true (newAccount), the
-// protected header carries the JWK instead of the KID.
+// jwsRequest performs one signed ACME request (RFC 8555 §6.2) and retries once
+// when the CA rejects the nonce. A nil payload with kid set becomes POST-as-GET.
+// When noKid is true (newAccount), the protected header carries the JWK instead
+// of the KID.
+//
+// Nonces are single-use and short-lived; a CA that answers badNonce has made no
+// state change, so retrying the identical request with a fresh nonce is both
+// safe and required — otherwise one stale nonce (a parallel request, a CA node
+// restart) turns into a failed order that has to be rebuilt from scratch.
 func (a *acmeClient) jwsRequest(url string, payload any, kid string, key crypto.Signer, noKid bool) (body []byte, location string, status int, err error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		body, location, status, err = a.jwsRequestOnce(url, payload, kid, key, noKid)
+		if err != nil || !isBadNonce(status, body) {
+			return
+		}
+		if a.log != nil {
+			a.log.Warn("acme nonce rejected (badNonce), retrying with a fresh nonce", "url", url)
+		}
+	}
+	return
+}
+
+// isBadNonce reports the RFC 8555 §6.5 retryable nonce error.
+func isBadNonce(status int, body []byte) bool {
+	return status == http.StatusBadRequest && bytes.Contains(body, []byte("urn:ietf:params:acme:error:badNonce"))
+}
+
+// jwsRequestOnce performs exactly one signed request with a freshly fetched
+// nonce.
+func (a *acmeClient) jwsRequestOnce(url string, payload any, kid string, key crypto.Signer, noKid bool) (body []byte, location string, status int, err error) {
 	if a.http == nil {
 		a.http = &http.Client{Timeout: 30 * time.Second}
 	}

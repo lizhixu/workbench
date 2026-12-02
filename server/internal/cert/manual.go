@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -248,7 +249,10 @@ func (h *Hub) manualClient(accountID string, clog *certLogger) (*acmeClient, cry
 		log:          h.log,
 		clog:         clog,
 	}
-	knownAccountURL := h.loadAccountURL(acc.ID, dirURL)
+	knownAccountURL, cacheMiss := h.loadAccountURL(acc.ID, dirURL)
+	if knownAccountURL == "" && clog != nil {
+		clog.Logf("准备账户", "未使用缓存的账户 URL：%s", cacheMiss)
+	}
 	if err := client.ensureAccount(accountKey, knownAccountURL); err != nil {
 		return nil, nil, nil, fmt.Errorf("acme account (%s): %w", acc.Name, err)
 	}
@@ -433,11 +437,46 @@ func (h *Hub) GetPendingOrder(id string) (*PendingOrder, error) {
 // with missing records burns the authorization (the CA marks it invalid and
 // the whole order must be recreated), so a clear local error here saves the
 // administrator from a wasted round-trip.
+//
+// The check asks public recursive resolvers directly, the same external view
+// the automatic flow's stage 2 uses: the host's stub resolver (systemd-resolved
+// 127.0.0.53, dnsmasq, a provider's internal DNS) caches the NXDOMAIN it
+// answered before the record existed — up to the SOA TTL — and would keep
+// reporting "record not there" long after it is live everywhere. Only when no
+// public resolver is reachable at all does it fall back to the system resolver,
+// so an egress-restricted host is not blocked from confirming.
 func checkDNSTXT(host, want string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+
+	answered := false
+	var lastErr error
+	for _, server := range dns01PublicResolvers {
+		txts, err := queryPublicTXTServer(ctx, server, host)
+		if err != nil {
+			var rcodeErr *dnsRcodeError
+			if errors.As(err, &rcodeErr) {
+				answered = true
+			}
+			lastErr = err
+			continue
+		}
+		answered = true
+		for _, t := range txts {
+			if t == want {
+				return nil
+			}
+		}
+	}
+	if answered {
+		return fmt.Errorf("未在 %s 查到期望的 TXT 记录值（已查询公共 DNS 解析器；请确认解析已添加且已全球生效）", host)
+	}
+
 	txts, err := net.DefaultResolver.LookupTXT(ctx, host)
 	if err != nil {
+		if lastErr != nil {
+			return fmt.Errorf("查询 %s 的 TXT 记录失败: 公共解析器不可达（%v），系统解析器也失败（%v）；请确认已添加解析并等待生效", host, lastErr, err)
+		}
 		return fmt.Errorf("查询 %s 的 TXT 记录失败: %v（请确认已添加解析并等待生效）", host, err)
 	}
 	for _, t := range txts {
@@ -582,7 +621,8 @@ func (h *Hub) ConfirmManualDNSOrder(id string) (*Certificate, error) {
 	// records were provisioned by hand and DNS propagation takes longer.
 	for _, az := range p.Authz {
 		clog.Logf("CA验证", "通知 CA 开始验证 DNS-01 挑战: %s (URL=%s)", az.IdentifierValue, az.ChallengeURL)
-		if err := client.triggerChallenge(az.ChallengeURL, accountKey); err != nil {
+		_, err := client.triggerChallenge(az.ChallengeURL, accountKey)
+		if err != nil {
 			return fail(fmt.Sprintf("通知 CA 验证 %q 失败", az.IdentifierValue), err, false)
 		}
 		if err := client.pollAuthorizationWithTimeout(az.URL, accountKey, caAuthzPollTimeout); err != nil {

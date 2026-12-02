@@ -1203,6 +1203,15 @@ func TestBuildAcmeForwardVhostPassThrough(t *testing.T) {
 	if !strings.HasPrefix(acmeForwardConfName, "00-") {
 		t.Errorf("forward conf %q must sort before the app vhosts", acmeForwardConfName)
 	}
+	// An https panel base needs SNI: without proxy_ssl_server_name nginx sends
+	// no server name, so a name-based vhost (or a CDN/WAF in front of the
+	// panel) answers with the wrong certificate and the CA sees 502.
+	if !strings.Contains(got, "proxy_ssl_server_name on;") {
+		t.Errorf("https panel base must enable SNI on the challenge upstream:\n%s", got)
+	}
+	if plain := buildAcmeForwardVhost([]string{"api.example.com"}, "http://panel.example.com:18080", "", false); strings.Contains(plain, "proxy_ssl_server_name") {
+		t.Error("plain-http panel base must not emit TLS-only directives")
+	}
 }
 
 // TestForwardUpstreamFor: the pass-through upstream is only mirrored when every

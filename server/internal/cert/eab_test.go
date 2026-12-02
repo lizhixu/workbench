@@ -201,16 +201,16 @@ func TestAccountURLCacheIsDirectoryScoped(t *testing.T) {
 	if err := h.saveAccountURL("acc_1", gts, gts+"/acct/1"); err != nil {
 		t.Fatalf("saveAccountURL: %v", err)
 	}
-	if got := h.loadAccountURL("acc_1", gts); got != gts+"/acct/1" {
+	if got, _ := h.loadAccountURL("acc_1", gts); got != gts+"/acct/1" {
 		t.Errorf("load for the same directory = %q, want the cached URL", got)
 	}
-	if got := h.loadAccountURL("acc_1", gtsTst); got != "" {
-		t.Errorf("load for another directory = %q, want no cache", got)
+	if got, reason := h.loadAccountURL("acc_1", gtsTst); got != "" || reason == "" {
+		t.Errorf("load for another directory = %q (reason %q), want no cache and a reason", got, reason)
 	}
 	if err := h.saveAccountURL("acc_1", gtsTst, gtsTst+"/acct/2"); err != nil {
 		t.Fatalf("saveAccountURL(second directory): %v", err)
 	}
-	if got := h.loadAccountURL("acc_1", gtsTst); got != gtsTst+"/acct/2" {
+	if got, _ := h.loadAccountURL("acc_1", gtsTst); got != gtsTst+"/acct/2" {
 		t.Errorf("load after directory switch = %q, want the new URL", got)
 	}
 }

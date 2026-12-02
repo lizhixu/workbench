@@ -552,11 +552,18 @@ func (h *Hub) loadCerts() error {
 			c.LastError = "服务重启，签发中断"
 			needSave = true
 		}
+		// Renewing 是内存中的「某个协程正在推进」标记，进程重启后持有它的
+		// 协程已消失。不复位会让这张证书被续期循环永久跳过、手动续期/重新
+		// 签发一直 409「正在续期中」，直到证书自然过期再无人能救。
+		if c.Renewing {
+			c.Renewing = false
+			needSave = true
+		}
 		h.certs[c.ID] = c
 	}
 	if needSave {
 		if err := h.saveCertsLocked(); err != nil {
-			h.log.Warn("persist interrupted pending certs failed", "err", err)
+			h.log.Warn("persist interrupted cert state failed", "err", err)
 		}
 	}
 	return nil
@@ -982,7 +989,12 @@ func (h *Hub) issueACME(acc *ACMEAccount, identifiers []string, ch ChallengePref
 		}
 		return nil, nil, time.Time{}, time.Time{}, "", fmt.Errorf("account key: %w", err)
 	}
-	knownAccountURL := h.loadAccountURL(acc.ID, dirURL)
+	knownAccountURL, cacheMiss := h.loadAccountURL(acc.ID, dirURL)
+	if knownAccountURL == "" && clog != nil {
+		// 缓存未命中的原因必须留痕：账户最终走 EAB 重新注册时，是否
+		// 「缓存丢了」是判断 EAB 会不会在 7 天后过期续期失败的关键。
+		clog.Logf("准备账户", "未使用缓存的账户 URL：%s", cacheMiss)
+	}
 	if err := acmeClient.ensureAccount(accountKey, knownAccountURL); err != nil {
 		return nil, nil, time.Time{}, time.Time{}, "", fmt.Errorf("acme account (%s): %w", acc.Name, err)
 	}
@@ -1005,16 +1017,27 @@ func (h *Hub) issueACME(acc *ACMEAccount, identifiers []string, ch ChallengePref
 			if clog != nil {
 				clog.Warnf("挑战选择", "下发 HTTP-01 转发 vhost 失败: %v", err)
 			}
-			return nil, nil, time.Time{}, time.Time{}, "", fmt.Errorf("HTTP-01 验证转发配置下发失败: %w", err)
-		}
-		if clog != nil {
-			clog.Logf("挑战选择", "HTTP-01 转发 vhost 已下发，验证结束后自动清理")
-		}
-		defer func() {
-			if cleanup != nil {
-				cleanup()
+			// 转发配置下发不了（服务主机离线、反代容器起不来、Windows 主机、
+			// 控制端地址不可达）时 http-01 必然取不回验证：有 DNS-01 就当场改用
+			// DNS-01，而不是把一个「验证方式本身不可用」的问题报成签发失败——
+			// 这与 http-01 在 CA 校验阶段失败后的回退口径保持一致。
+			if solvers.dns == nil {
+				return nil, nil, time.Time{}, time.Time{}, "", fmt.Errorf("HTTP-01 验证转发配置下发失败: %w", err)
 			}
-		}()
+			solvers.http = nil
+			if clog != nil {
+				clog.Logf("挑战选择", "改用 DNS-01 验证（HTTP-01 转发不可用）")
+			}
+		} else {
+			if clog != nil {
+				clog.Logf("挑战选择", "HTTP-01 转发 vhost 已下发，验证结束后自动清理")
+			}
+			defer func() {
+				if cleanup != nil {
+					cleanup()
+				}
+			}()
+		}
 	}
 
 	certPEM, keyPEM, notBefore, notAfter, issuer, err = acmeClient.obtainCertificate(accountKey, identifiers, solvers)
@@ -1671,6 +1694,18 @@ func (h *Hub) RunRenewalLoop(stop <-chan struct{}) {
 	go func() {
 		ticker := time.NewTicker(6 * time.Hour)
 		defer ticker.Stop()
+		// Scan shortly after startup instead of waiting a full 6-hour tick: a
+		// panel that was down across the renewal window (or restarted right
+		// before it) would otherwise leave an expiring certificate untouched
+		// for hours. The delay keeps startup clear of listener/agent wiring.
+		initial := time.NewTimer(time.Minute)
+		defer initial.Stop()
+		select {
+		case <-stop:
+			return
+		case <-initial.C:
+			h.renewExpiring()
+		}
 		for {
 			select {
 			case <-stop:
@@ -1753,24 +1788,31 @@ type acmeAccountURL struct {
 	AccountURL   string `json:"account_url"`
 }
 
-// loadAccountURL returns the cached account URL, or "" when there is none or
-// it belongs to another directory.
-func (h *Hub) loadAccountURL(accountID, directoryURL string) string {
-	b, err := os.ReadFile(h.acmeAccountURLPath(accountID))
+// loadAccountURL returns the cached account URL and, when it is not usable, a
+// short human-readable reason. The reason is logged by the issuance path: a
+// silent cache miss is indistinguishable from "this account was never
+// registered", which is exactly the ambiguity that made an EAB re-registration
+// look inexplicable in the field.
+func (h *Hub) loadAccountURL(accountID, directoryURL string) (url, reason string) {
+	path := h.acmeAccountURLPath(accountID)
+	b, err := os.ReadFile(path)
 	if err != nil {
-		return ""
+		if os.IsNotExist(err) {
+			return "", "本机没有该机构账户的 kid 缓存"
+		}
+		return "", fmt.Sprintf("读取 kid 缓存失败: %v", err)
 	}
 	var cached acmeAccountURL
 	if err := json.Unmarshal(b, &cached); err != nil {
-		return ""
+		return "", fmt.Sprintf("kid 缓存解析失败: %v", err)
 	}
 	if !strings.HasPrefix(cached.AccountURL, "https://") && !strings.HasPrefix(cached.AccountURL, "http://") {
-		return ""
+		return "", "kid 缓存中的账户 URL 不是合法地址"
 	}
 	if NormalizeDirectoryURL(cached.DirectoryURL) != NormalizeDirectoryURL(directoryURL) {
-		return ""
+		return "", fmt.Sprintf("kid 缓存属于另一个 Directory（缓存=%s，当前=%s）", cached.DirectoryURL, directoryURL)
 	}
-	return cached.AccountURL
+	return cached.AccountURL, ""
 }
 
 // saveAccountURL caches the account URL after a successful locate/register so

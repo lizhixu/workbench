@@ -414,11 +414,14 @@ func (a *acmeClient) locateExistingAccount(accountKey crypto.Signer) error {
 		return err
 	}
 	if status/100 != 2 {
-		a.logStagef("准备账户", "账户密钥尚未在 CA 注册 (status %d)，将使用 EAB 注册新账户", status)
+		// 只打 status 会让「账户确实不存在」与「CA 要求每个 newAccount 都
+		// 带 EAB（GTS 对 onlyReturnExisting 也如此）」两种情况在日志里长得
+		// 一模一样，排查时只能靠猜。带上 CA 的 problem detail 原文。
 		snippet := string(body)
 		if len(snippet) > 160 {
 			snippet = snippet[:160]
 		}
+		a.logStagef("准备账户", "账户密钥尚未在 CA 定位到 (status %d: %s)，将使用 EAB 注册新账户", status, strings.TrimSpace(snippet))
 		return fmt.Errorf("account not found: status %d: %s", status, snippet)
 	}
 	if location == "" {
@@ -464,6 +467,10 @@ func (a *acmeClient) obtainCertificate(accountKey crypto.Signer, identifiers []s
 		}
 		var cfe *challengeFailedError
 		if !errors.As(err, &cfe) || excluded != "" {
+			return nil, nil, time.Time{}, time.Time{}, "", err
+		}
+		if cfe.transient {
+			a.warnStagef("挑战选择", "通知 CA 校验时网络失败（未产生 CA 侧判定），保留验证方式不重下单: %v", cfe.err)
 			return nil, nil, time.Time{}, time.Time{}, "", err
 		}
 		if cfe.solverType == "dns-01" {
@@ -586,19 +593,24 @@ func (a *acmeClient) fetchAuthorization(authzURL string, accountKey crypto.Signe
 
 // triggerChallenge asks the CA to validate the challenge (RFC 8555 §7.5.1:
 // an empty JSON object acknowledges the challenge).
-func (a *acmeClient) triggerChallenge(challengeURL string, accountKey crypto.Signer) error {
+// triggerChallenge notifies the CA to validate one challenge. rejected reports
+// a CA-side refusal (a problem document): the challenge is spent and the
+// solver is genuinely unusable. err with rejected=false is a transport-level
+// failure — nothing was decided at the CA, so the caller must not treat it as
+// "this challenge type does not work" and rebuild the order.
+func (a *acmeClient) triggerChallenge(challengeURL string, accountKey crypto.Signer) (rejected bool, err error) {
 	body, _, status, err := a.jwsRequest(challengeURL, map[string]any{}, a.kid, accountKey, false)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// RFC 8555 §7.5.1: a successful trigger answers 200 with the updated
 	// challenge object. Anything else carries a problem document — polling
 	// the authorization afterwards would just run out the clock and report
 	// a generic "authorization timeout" that discards the CA's reason.
 	if status/100 != 2 {
-		return acmeError("challenge trigger", status, body)
+		return true, acmeError("challenge trigger", status, body)
 	}
-	return nil
+	return false, nil
 }
 
 // waitOrderReady polls the order until its status becomes "ready".
@@ -606,6 +618,7 @@ func (a *acmeClient) waitOrderReady(orderURL string, order *acmeOrder, accountKe
 	a.logStagef("提交Finalize", "等待 CA 订单进入就绪状态 (URL=%s, 当前状态=%s)...", orderURL, order.Status)
 	deadline := time.Now().Add(5 * time.Minute)
 	lastStatus := order.Status
+	failures := 0
 	for order.Status != "ready" {
 		if time.Now().After(deadline) {
 			a.warnStagef("提交Finalize", "等待订单就绪超时: %s", order.Status)
@@ -614,11 +627,17 @@ func (a *acmeClient) waitOrderReady(orderURL string, order *acmeOrder, accountKe
 		time.Sleep(3 * time.Second)
 		body, _, status, err := a.jwsRequest(orderURL, nil, a.kid, accountKey, false)
 		if err != nil {
-			return err
+			// 与 finalizeOrder 同口径：单次抖动重试，连续 5 次拿不到才放弃。
+			failures++
+			if failures >= 5 {
+				return err
+			}
+			continue
 		}
 		if status/100 != 2 {
 			return acmeError("poll order", status, body)
 		}
+		failures = 0
 		if err := json.Unmarshal(body, order); err != nil {
 			return err
 		}
@@ -675,24 +694,36 @@ func (a *acmeClient) finalizeOrder(orderURL string, order *acmeOrder, accountKey
 	_ = json.Unmarshal(body, &finOrder)
 
 	a.logStagef("提交Finalize", "Finalize 提交成功，轮询等待证书签发 (当前状态=%s)...", finOrder.Status)
-	deadline := time.Now().Add(3 * time.Minute)
+	// 预算与 waitOrderReady 对齐（同为 5 分钟）：慢 CA 在两者之间不该出现
+	// 「订单等得够、证书却等不及」的断崖。
+	deadline := time.Now().Add(5 * time.Minute)
 	certURL := finOrder.Certificate
 	lastStatus := finOrder.Status
+	failures := 0
 	for {
 		if time.Now().After(deadline) {
 			a.warnStagef("提交Finalize", "等待证书签发超时: %s", finOrder.Status)
 			return nil, nil, time.Time{}, time.Time{}, "", fmt.Errorf("finalize timeout: %s", finOrder.Status)
 		}
-		if certURL == "" {
+		// 只有 status=valid 才是终态。processing 阶段 CA 也可能已经填好
+		// certificate 字段，若以「certURL 非空」当完成条件，就会拿着一个
+		// 尚未签发的 URL 去下载、或原地空转到超时。
+		if certURL == "" || finOrder.Status != "valid" {
 			body, _, status, err := a.jwsRequest(orderURL, nil, a.kid, accountKey, false)
 			if err != nil {
-				return nil, nil, time.Time{}, time.Time{}, "", err
-			}
-			if status/100 != 2 {
+				// 单次网络抖动不该废掉一个已经 finalize 的订单：连续 5 次
+				// （约 15 秒）都拿不到才放弃。
+				failures++
+				if failures >= 5 {
+					return nil, nil, time.Time{}, time.Time{}, "", err
+				}
+			} else if status/100 != 2 {
 				return nil, nil, time.Time{}, time.Time{}, "", acmeError("poll finalize", status, body)
+			} else {
+				failures = 0
+				_ = json.Unmarshal(body, &finOrder)
+				certURL = finOrder.Certificate
 			}
-			_ = json.Unmarshal(body, &finOrder)
-			certURL = finOrder.Certificate
 		}
 		if finOrder.Status != lastStatus {
 			a.logStagef("提交Finalize", "订单签发状态更新: %s", finOrder.Status)
@@ -917,16 +948,19 @@ func (a *acmeClient) satisfyAuthorizations(authzURLs []string, accountKey crypto
 	}
 	if len(dnsChecks) > 0 {
 		a.logStagef("挑战呈现", "等待 DNS-01 记录在权威域名服务器生效 (共 %d 条记录)...", len(dnsChecks))
-		// One extra interval of margin beyond the propagation budget lets the
-		// polling loop always end on its diagnostic timeout message instead of
-		// racing a raw context.DeadlineExceeded at the last instant.
-		ctx, cancel := context.WithTimeout(context.Background(), dns01PropagationCheckTimeout+30*time.Second)
-		defer cancel()
 		for _, pc := range dnsChecks {
+			// 每条记录一份独立预算。共用一个 ctx 时，前面记录（慢服务商、
+			// 跨节点同步延迟）会把后面记录的等待窗口吃到只剩几十秒，
+			// 最终报的却是「这条记录没传播」，诊断完全误导。
+			// One extra interval of margin beyond the propagation budget lets the
+			// polling loop always end on its diagnostic timeout message instead of
+			// racing a raw context.DeadlineExceeded at the last instant.
+			ctx, cancel := context.WithTimeout(context.Background(), dns01PropagationCheckTimeout+30*time.Second)
 			a.logStagef("挑战呈现", "正在校验权威 NS 解析: %s TXT %s", pc.dnsFQDN, pc.dnsTXT)
 			err := dns01AuthoritativeCheck(ctx, func(format string, args ...any) {
 				a.logStagef("挑战呈现", format, args...)
 			}, pc.dnsFQDN, pc.dnsTXT)
+			cancel()
 			if err != nil {
 				a.warnStagef("挑战呈现", "DNS 传播校验失败: %v", err)
 				// Batch present depends on the DNS backend appending values
@@ -953,12 +987,16 @@ func (a *acmeClient) satisfyAuthorizations(authzURLs []string, accountKey crypto
 	// Phase 4: Unified trigger.
 	for _, pc := range pending {
 		a.logStagef("CA验证", "通知 CA 开始校验 %s 挑战: %s (域名: %s)", strings.ToUpper(pc.solverType), pc.chalURL, pc.identifier)
-		if err := a.triggerChallenge(pc.chalURL, accountKey); err != nil {
+		rejected, err := a.triggerChallenge(pc.chalURL, accountKey)
+		if err != nil {
 			a.warnStagef("CA验证", "通知 CA 触发校验失败: %v", err)
 			return cleanups, &challengeFailedError{
 				solverType: pc.solverType,
 				identifier: pc.identifier,
 				err:        fmt.Errorf("challenge notify: %w", err),
+				// 网络/网关错误在 CA 侧没有产生任何判定，换个验证方式重下单
+				// 只会把同一个故障再撞一次、并白白消耗一张订单。
+				transient: !rejected,
 			}
 		}
 	}
@@ -1019,16 +1057,28 @@ func (a *acmeClient) pollAuthorizationWithTimeout(authzURL string, accountKey cr
 	a.logStagef("CA验证", "轮询 CA 授权状态 (URL=%s, 最长等待=%s)...", authzURL, timeout)
 	deadline := time.Now().Add(timeout)
 	lastStatus := ""
+	failures := 0
+	var lastErr error
 	for {
 		if time.Now().After(deadline) {
+			if failures > 0 && lastErr != nil {
+				// 全程失败时把最后一次错误带上，否则只剩一行「授权超时」，
+				// 分不清是 CA 一直 pending 还是本地根本连不上 CA。
+				a.warnStagef("CA验证", "轮询 CA 授权超时 (%s)，期间 %d 次请求失败，最后一次: %v", timeout, failures, lastErr)
+				return fmt.Errorf("authorization timeout: %w", lastErr)
+			}
 			a.warnStagef("CA验证", "轮询 CA 授权超时 (%s)", timeout)
 			return fmt.Errorf("authorization timeout")
 		}
 		time.Sleep(3 * time.Second)
 		body, err := a.postAsGet(authzURL, a.kid, accountKey)
 		if err != nil {
+			failures++
+			lastErr = err
 			continue
 		}
+		// 传输恢复后重新计数，但保留 lastErr 供超时诊断引用。
+		failures = 0
 		var st struct {
 			Status     string `json:"status"`
 			Challenges []struct {

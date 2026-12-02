@@ -4,7 +4,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 // A renewal interrupted by a process restart leaves renewing=true on disk. The
@@ -120,5 +124,78 @@ func TestJWSRequestDoesNotRetryOtherErrors(t *testing.T) {
 	}
 	if posts != 1 || status != http.StatusForbidden {
 		t.Fatalf("posts=%d status=%d, want a single attempt with the CA verdict", posts, status)
+	}
+}
+
+// Failed issuance placeholders have no .crt/.key files on disk; restarting the
+// hub must preserve their real failure reason rather than overwriting LastError
+// with "certificate material missing on disk".
+func TestLoadCertsPreservesFailedLastError(t *testing.T) {
+	dir := t.TempDir()
+	hub, err := NewHub(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.createPendingCert("crt_fail_keep", "acc_test1", []string{"fail.example.com"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	hub.markIssueFailed("crt_fail_keep", "EAB 凭据无效")
+
+	reloaded, err := NewHub(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, ok := reloaded.Get("crt_fail_keep")
+	if !ok {
+		t.Fatal("failed cert lost across reload")
+	}
+	if c.LastError != "EAB 凭据无效" {
+		t.Fatalf("LastError = %q, want %q", c.LastError, "EAB 凭据无效")
+	}
+}
+
+// storeResult must check the deletion tombstone before touching disk so no
+// orphan .crt/.key files are left behind for a deleted cert.
+func TestStoreResultRespectsDeletedTombstoneWithoutWritingFiles(t *testing.T) {
+	hub, err := NewHub(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedIssued(t, hub, "crt_del_tomb", []string{"del.example.com"}, true)
+	if err := hub.Delete("crt_del_tomb"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := hub.storeResult("crt_del_tomb", "", []string{"del.example.com"}, []byte("cert"), []byte("key"), now, now.Add(time.Hour), "test", true); err == nil {
+		t.Fatal("storeResult succeeded on deleted cert, want error")
+	}
+	if _, err := os.Stat(hub.certFile("crt_del_tomb")); !os.IsNotExist(err) {
+		t.Fatalf("orphan cert file exists: %v", err)
+	}
+	if _, err := os.Stat(hub.keyFile("crt_del_tomb")); !os.IsNotExist(err) {
+		t.Fatalf("orphan key file exists: %v", err)
+	}
+}
+
+// loadOrCreateAccountKey must refuse to overwrite a corrupt/unreadable key file.
+func TestLoadOrCreateAccountKeyDoesNotOverwriteCorruptFile(t *testing.T) {
+	hub, err := NewHub(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(hub.dir, "acme-account-acc_corrupt.key")
+	corrupt := []byte("not-a-valid-pem-key")
+	if err := os.WriteFile(keyPath, corrupt, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.loadOrCreateAccountKey("acc_corrupt"); err == nil {
+		t.Fatal("expected error for corrupt account key, got nil")
+	}
+	got, err := os.ReadFile(keyPath)
+	if err != nil || string(got) != string(corrupt) {
+		t.Fatalf("corrupt account key was modified/overwritten: %q (err=%v)", got, err)
+	}
+	if !strings.Contains(string(got), "not-a-valid-pem-key") {
+		t.Fatalf("unexpected content: %q", got)
 	}
 }

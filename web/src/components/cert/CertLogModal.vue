@@ -84,15 +84,20 @@ async function fetchLog(silent = false) {
         }
       }
     } else if (props.certId) {
+      const wasRunning = isRunning.value
       const res = await getCertLog(props.certId)
       logText.value = res.log || ''
       isRunning.value = res.running
-      taskStatus.value = res.running ? 'running' : 'success'
+      taskStatus.value = res.status !== undefined ? res.status : (res.running ? 'running' : 'success')
+      errorMessage.value = res.error || ''
       updatedAt.value = res.updated_at
       scrollToBottom()
 
       if (!res.running) {
         stopPolling()
+        if (wasRunning && taskStatus.value !== 'failed') {
+          emit('completed', props.certId)
+        }
       }
     }
   } catch (err: any) {

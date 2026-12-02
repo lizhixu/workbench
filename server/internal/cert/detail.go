@@ -226,9 +226,25 @@ func publicKeyDescription(algo x509.PublicKeyAlgorithm, key any) string {
 	}
 }
 
-// DomainCovers reports whether the SAN entry san (exact or wildcard) matches
-// the normalized domain. Shared by FindByDomain, the used-by lookup and the
+// DomainCovers reports whether the SAN entry san (exact or single-label wildcard)
+// matches domain per RFC 6125. Shared by FindByDomain, the used-by lookup and the
 // apps-side renewal re-push so every surface applies the same matching rule.
 func DomainCovers(san, domain string) bool {
-	return san == domain || (strings.HasPrefix(san, "*.") && strings.HasSuffix(domain, strings.TrimPrefix(san, "*")))
+	san = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(san)), ".")
+	domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if san == "" || domain == "" {
+		return false
+	}
+	if san == domain {
+		return true
+	}
+	if strings.HasPrefix(san, "*.") {
+		suffix := san[1:] // ".example.com"
+		if !strings.HasSuffix(domain, suffix) {
+			return false
+		}
+		prefix := strings.TrimSuffix(domain, suffix)
+		return prefix != "" && !strings.Contains(prefix, ".")
+	}
+	return false
 }

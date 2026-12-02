@@ -52,6 +52,12 @@ const (
 // (HTTP 409), not a missing record (HTTP 404); handlers map it with errors.Is.
 var ErrCertificateBeingIssued = errors.New("certificate is being issued and cannot be deleted yet")
 
+var (
+	ErrCertNotFound   = errors.New("certificate not found")
+	ErrCertRenewing   = errors.New("该证书正在续期中")
+	ErrCertOrphanedIP = errors.New("面板已绑定域名，IP 证书不再适用；如不再需要可在证书中心删除该证书，或解绑面板域名后重新申请")
+)
+
 // Certificate is one issued certificate with its PEM material.
 type Certificate struct {
 	ID        string              `json:"id"`
@@ -536,14 +542,6 @@ func (h *Hub) loadCerts() error {
 	}
 	needSave := false
 	for _, c := range list {
-		certB, errCert := os.ReadFile(h.certFile(c.ID))
-		keyB, errKey := os.ReadFile(h.keyFile(c.ID))
-		if errCert == nil && errKey == nil {
-			c.CertPEM = string(certB)
-			c.KeyPEM = string(keyB)
-		} else {
-			c.LastError = "certificate material missing on disk"
-		}
 		// 重启对账：残留的「签发中」占位记录不可能还在推进（签发协程已随
 		// 进程消失），置为失败，避免前端永远显示签发中。与 loadTasks 把
 		// running 任务对账为 failed 同一语义。
@@ -551,6 +549,18 @@ func (h *Hub) loadCerts() error {
 			c.Status = CertStatusFailed
 			c.LastError = "服务重启，签发中断"
 			needSave = true
+		}
+		// 只有已签发（含存量空状态）的记录才期望磁盘上有证书与私钥材料；
+		// pending/failed 占位记录本来就没有材料，绝不能覆盖它们真实的 LastError。
+		if c.Status != CertStatusFailed {
+			certB, errCert := os.ReadFile(h.certFile(c.ID))
+			keyB, errKey := os.ReadFile(h.keyFile(c.ID))
+			if errCert == nil && errKey == nil {
+				c.CertPEM = string(certB)
+				c.KeyPEM = string(keyB)
+			} else {
+				c.LastError = "certificate material missing on disk"
+			}
 		}
 		// Renewing 是内存中的「某个协程正在推进」标记，进程重启后持有它的
 		// 协程已消失。不复位会让这张证书被续期循环永久跳过、手动续期/重新
@@ -787,12 +797,30 @@ func (c *Certificate) effectiveChallenge() ChallengePreference {
 }
 
 func (h *Hub) storeResult(id string, accountID string, domains []string, certPEM, keyPEM []byte, notBefore, notAfter time.Time, issuer string, autoRenew bool) error {
-	if err := os.WriteFile(h.certFile(id), certPEM, 0600); err != nil {
+	h.mu.RLock()
+	_, exists := h.certs[id]
+	_, deleted := h.deletedCerts[id]
+	h.mu.RUnlock()
+	if !exists && deleted {
+		return fmt.Errorf("证书 %s 已被删除，丢弃本次签发结果", id)
+	}
+
+	nonce := fmt.Sprintf(".tmp.%d", time.Now().UnixNano())
+	certTmp := h.certFile(id) + nonce
+	keyTmp := h.keyFile(id) + nonce
+	cleanupTmp := func() {
+		_ = os.Remove(certTmp)
+		_ = os.Remove(keyTmp)
+	}
+	if err := os.WriteFile(certTmp, certPEM, 0600); err != nil {
+		cleanupTmp()
 		return err
 	}
-	if err := os.WriteFile(h.keyFile(id), keyPEM, 0600); err != nil {
+	if err := os.WriteFile(keyTmp, keyPEM, 0600); err != nil {
+		cleanupTmp()
 		return err
 	}
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	// Only a still-registered record may be rebuilt. If the operator deleted
@@ -803,10 +831,17 @@ func (h *Hub) storeResult(id string, accountID string, domains []string, certPEM
 	// create a fresh record as before.
 	if _, exists := h.certs[id]; !exists {
 		if _, deleted := h.deletedCerts[id]; deleted {
-			_ = os.Remove(h.certFile(id))
-			_ = os.Remove(h.keyFile(id))
+			cleanupTmp()
 			return fmt.Errorf("证书 %s 已被删除，丢弃本次签发结果", id)
 		}
+	}
+	if err := os.Rename(certTmp, h.certFile(id)); err != nil {
+		cleanupTmp()
+		return err
+	}
+	if err := os.Rename(keyTmp, h.keyFile(id)); err != nil {
+		_ = os.Remove(keyTmp)
+		return err
 	}
 	// A renewal rebuilds the record in place (same ID); the admin-managed
 	// remark and the stored challenge preference predate it and must
@@ -1173,15 +1208,14 @@ func (h *Hub) forgetDeleted(id string) {
 	h.mu.Unlock()
 }
 
-// rowIssued reports whether id already holds an issued certificate. The stable
-// bind ID must never overwrite such a row with a「签发中」placeholder: if the new
-// attempt failed, an operator-deleted or downgraded row would take serving
-// material away from bindings that reference it.
-func (h *Hub) rowIssued(id string) bool {
+// rowActiveOrIssued reports whether id already holds an issued certificate or
+// an active in-flight attempt (pending/renewing). The stable bind ID must never
+// overwrite such a row with a fresh「签发中」placeholder or collide on liveLogs.
+func (h *Hub) rowActiveOrIssued(id string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	c, ok := h.certs[id]
-	return ok && c.Status == CertStatusIssued
+	return ok && (c.Status == CertStatusIssued || c.Status == CertStatusPending || c.Renewing)
 }
 
 // startIssueTask is the shared implementation behind the public starters.
@@ -1224,10 +1258,10 @@ func (h *Hub) startIssueTask(identifiers []string, accountID string, ch Challeng
 	// 失败可在证书中心看到，但不会一次失败多一条。
 	certID := "crt_" + randomHex(8)
 	if stableID {
-		// Reuse the domain-set row only while it is not an issued certificate;
-		// otherwise issue into a fresh row so serving material is never replaced
-		// by a placeholder.
-		if cand := bindCertID(clean); !h.rowIssued(cand) {
+		// Reuse the domain-set row only when it is not issued or actively
+		// running; otherwise issue into a fresh row so serving material and
+		// live logs are never clobbered.
+		if cand := bindCertID(clean); !h.rowActiveOrIssued(cand) {
 			certID = cand
 			if clearTombstone {
 				h.forgetDeleted(certID)
@@ -1395,7 +1429,7 @@ func (h *Hub) StartReissueTaskWithForward(id string, identifiers []string, accou
 	}
 	if cur.Status == CertStatusPending {
 		h.mu.Unlock()
-		return nil, nil, fmt.Errorf("%w: %s", ErrCertificateBeingIssued, id)
+		return nil, nil, fmt.Errorf("%w: 该证书正在签发中，请等待签发完成后再申请", ErrCertificateBeingIssued)
 	}
 	if cur.Renewing {
 		h.mu.Unlock()
@@ -1535,50 +1569,63 @@ func (h *Hub) Import(certPEM, keyPEM []byte) (*Certificate, error) {
 
 // Renew re-issues an existing certificate using its original ACME account.
 func (h *Hub) Renew(id string) (*Certificate, error) {
-	c, ok := h.Get(id)
-	if !ok {
-		return nil, fmt.Errorf("certificate %s not found", id)
+	c, clog, err := h.prepareRenew(id)
+	if err != nil {
+		return nil, err
 	}
+	return h.finishRenew(id, c, clog)
+}
+
+// StartRenew synchronously validates guards, marks the certificate renewing, and
+// registers its live log before launching the ACME renewal in the background.
+func (h *Hub) StartRenew(id string) error {
+	c, clog, err := h.prepareRenew(id)
+	if err != nil {
+		return err
+	}
+	go func() {
+		if _, err := h.finishRenew(id, c, clog); err != nil {
+			h.log.Warn("certificate renewal failed", "id", id, "err", err)
+		}
+	}()
+	return nil
+}
+
+func (h *Hub) prepareRenew(id string) (*Certificate, *certLogger, error) {
 	// Decide both guards inside one h.mu critical section, against the
-	// current h.certs[id] rather than the stale value copy above. Two
-	// concurrent Renews otherwise both read Renewing=false from their
-	// copies and pass; acmeMu only serializes the ACME work and never
-	// re-checks, so the same domain would be issued twice and storeResult
-	// would overwrite the row twice. Failed rows still pass (retry path).
-	// Read the provider outside the lock: panelDomainOrDefault takes h.mu
-	// itself, and the value here is advisory — the renewal loop re-checks
-	// every scan.
+	// current h.certs[id]. Read the provider outside the lock:
+	// panelDomainOrDefault takes h.mu itself.
 	panelDomain := h.panelDomainOrDefault()
 	h.mu.Lock()
 	cur, ok := h.certs[id]
 	if !ok {
 		h.mu.Unlock()
-		return nil, fmt.Errorf("certificate %s not found", id)
+		return nil, nil, fmt.Errorf("%w: %s", ErrCertNotFound, id)
 	}
 	if cur.Status == CertStatusPending {
 		h.mu.Unlock()
-		return nil, fmt.Errorf("该证书正在签发中，请等待签发完成后再申请")
+		return nil, nil, fmt.Errorf("%w: 该证书正在签发中，请等待签发完成后再申请", ErrCertificateBeingIssued)
 	}
 	if cur.Renewing {
 		h.mu.Unlock()
-		return nil, fmt.Errorf("该证书正在续期中")
+		return nil, nil, ErrCertRenewing
 	}
-	// A bound panel domain makes an IP-only certificate unusable (strict
-	// domain restriction 403s direct IP access), so renewing it would burn
-	// CA quota for material nobody can ever serve. The panel issuer refuses
-	// to create new IP certificates while a domain is bound; reissue carries
-	// the same guard on the requested identifiers.
 	if cur.IsIPOnly() && panelDomain != "" {
 		h.mu.Unlock()
-		return nil, fmt.Errorf("面板已绑定域名，IP 证书不再适用；如不再需要可在证书中心删除该证书，或解绑面板域名后重新申请")
+		return nil, nil, ErrCertOrphanedIP
 	}
 	cur.Renewing = true
 	cur.LastError = ""
 	_ = h.saveCertsLocked()
+	cp := *cur
 	h.mu.Unlock()
 
 	clog := newCertLogger(id, h.log)
 	h.RegisterLiveLog(id, clog)
+	return &cp, clog, nil
+}
+
+func (h *Hub) finishRenew(id string, c *Certificate, clog *certLogger) (*Certificate, error) {
 	defer h.UnregisterLiveLog(id)
 	h.acmeMu.Lock()
 	defer h.acmeMu.Unlock()
@@ -1834,20 +1881,31 @@ func (h *Hub) saveAccountURL(accountID, directoryURL, accountURL string) error {
 }
 
 // loadOrCreateAccountKey maintains a private key per ACME account.
+// Existing unreadable or unparseable key files are never silently overwritten,
+// so a transient I/O issue or corrupt file cannot invalidate an already-registered
+// ACME account (whose EAB key may already have expired).
 func (h *Hub) loadOrCreateAccountKey(accountID string) (crypto.Signer, error) {
 	keyName := "acme-account.key"
 	if accountID != "" {
 		keyName = "acme-account-" + accountID + ".key"
 	}
 	path := filepath.Join(h.dir, keyName)
-	if b, err := os.ReadFile(path); err == nil {
+	b, err := os.ReadFile(path)
+	if err == nil {
 		block, _ := pem.Decode(b)
-		if block != nil {
-			if key, err := x509.ParseECPrivateKey(block.Bytes); err == nil {
-				return key, nil
-			}
+		if block == nil {
+			return nil, fmt.Errorf("ACME 账户密钥 %s 格式损坏（非有效 PEM），拒绝自动覆盖", keyName)
 		}
+		key, perr := x509.ParseECPrivateKey(block.Bytes)
+		if perr != nil {
+			return nil, fmt.Errorf("解析 ACME 账户密钥 %s 失败（%v），拒绝自动覆盖", keyName, perr)
+		}
+		return key, nil
 	}
+	if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("读取 ACME 账户密钥 %s 失败: %w", keyName, err)
+	}
+
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
@@ -1857,8 +1915,15 @@ func (h *Hub) loadOrCreateAccountKey(accountID string) (crypto.Signer, error) {
 		return nil, err
 	}
 	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})
-	if err := os.WriteFile(path, pemBytes, 0600); err != nil {
+	tmp := path + fmt.Sprintf(".tmp.%d", time.Now().UnixNano())
+	if err := os.WriteFile(tmp, pemBytes, 0600); err != nil {
+		_ = os.Remove(tmp)
 		return nil, err
 	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return nil, err
+	}
+	_ = os.Remove(h.acmeAccountURLPath(accountID))
 	return key, nil
 }

@@ -231,3 +231,59 @@ func TestEnsureAccountRequiresContactFailsFast(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// RFC 7518 §6.2.1.2/3 requires EC JWK x and y coordinates to be fixed-length
+// big-endian octet strings (32 bytes for P-256) including leading zeros.
+func TestJWKJSONPadsLeadingZeroCoordinates(t *testing.T) {
+	// X has 1 significant byte (31 leading zero bytes); Y has 31 significant bytes (1 leading zero byte).
+	x := big.NewInt(1)
+	yBytes := make([]byte, 31)
+	for i := range yBytes {
+		yBytes[i] = byte(i + 1)
+	}
+	y := new(big.Int).SetBytes(yBytes)
+	priv := &ecdsa.PrivateKey{
+		PublicKey: ecdsa.PublicKey{
+			Curve: elliptic.P256(),
+			X:     x,
+			Y:     y,
+		},
+		D: big.NewInt(1),
+	}
+
+	jwk, err := jwkJSON(priv.Public())
+	if err != nil {
+		t.Fatalf("jwkJSON: %v", err)
+	}
+	xb, err := base64.RawURLEncoding.DecodeString(jwk["x"])
+	if err != nil {
+		t.Fatalf("decode x: %v", err)
+	}
+	yb, err := base64.RawURLEncoding.DecodeString(jwk["y"])
+	if err != nil {
+		t.Fatalf("decode y: %v", err)
+	}
+	if len(xb) != 32 {
+		t.Fatalf("decoded x len = %d, want 32", len(xb))
+	}
+	if len(yb) != 32 {
+		t.Fatalf("decoded y len = %d, want 32", len(yb))
+	}
+	if xb[31] != 1 || xb[0] != 0 {
+		t.Fatalf("decoded x value mismatch: %x", xb)
+	}
+	if yb[0] != 0 || yb[1] != 1 {
+		t.Fatalf("decoded y value mismatch: %x", yb)
+	}
+
+	tp, err := keyThumbprint(priv)
+	if err != nil {
+		t.Fatalf("keyThumbprint: %v", err)
+	}
+	canonical := `{"crv":"P-256","kty":"EC","x":"` + jwk["x"] + `","y":"` + jwk["y"] + `"}`
+	sum := sha256.Sum256([]byte(canonical))
+	wantTP := base64.RawURLEncoding.EncodeToString(sum[:])
+	if tp != wantTP {
+		t.Fatalf("keyThumbprint = %q, want %q", tp, wantTP)
+	}
+}

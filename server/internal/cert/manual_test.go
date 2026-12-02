@@ -591,3 +591,145 @@ func TestRecoverInterruptedPending(t *testing.T) {
 		t.Fatal("interrupted verification must stay retryable")
 	}
 }
+
+// RFC 8555 returns identifier.value="example.com" with wildcard=true for
+// "*.example.com". When both "*.example.com" and "example.com" are requested in
+// one manual DNS-01 order, StartManualDNSOrder must label the wildcard record
+// "*.example.com" and ConfirmManualDNSOrder must pre-check BOTH distinct TXT
+// values (never overwriting one in a domain-keyed map).
+func TestManualDNSWildcardPlusApexChecksBothTXTValues(t *testing.T) {
+	mux := http.NewServeMux()
+	var srv *httptest.Server
+	url := func(p string) string { return srv.URL + p }
+	var chalTriggers int
+	mux.HandleFunc("/directory", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"newNonce":   url("/new-nonce"),
+			"newAccount": url("/new-account"),
+			"newOrder":   url("/new-order"),
+		})
+	})
+	mux.HandleFunc("/new-nonce", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Replay-Nonce", "n")
+	})
+	mux.HandleFunc("/new-account", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", url("/account/1"))
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"status":"valid"}`))
+	})
+	mux.HandleFunc("/new-order", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", url("/order/1"))
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprintf(w, `{"status":"pending","authorizations":[%q,%q],"finalize":%q}`,
+			url("/authz/1"), url("/authz/2"), url("/finalize/1"))
+	})
+	// Both authz objects carry identifier.value="example.com"; authz/1 has wildcard=true.
+	mux.HandleFunc("/authz/1", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"status":"pending","wildcard":true,"identifier":{"type":"dns","value":"example.com"},"challenges":[{"type":"dns-01","url":%q,"token":"tok-wild","status":"pending"}]}`,
+			url("/chal/1"))
+	})
+	mux.HandleFunc("/authz/2", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"status":"pending","identifier":{"type":"dns","value":"example.com"},"challenges":[{"type":"dns-01","url":%q,"token":"tok-apex","status":"pending"}]}`,
+			url("/chal/2"))
+	})
+	mux.HandleFunc("/chal/", func(w http.ResponseWriter, r *http.Request) {
+		chalTriggers++
+		w.WriteHeader(http.StatusOK)
+	})
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+
+	h, err := NewHub(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.PutAccount(&ACMEAccount{Name: "ca", DirectoryURL: srv.URL + "/directory", IsDefault: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	order, err := h.StartManualDNSOrder([]string{"*.example.com", "example.com"}, "")
+	if err != nil {
+		t.Fatalf("StartManualDNSOrder: %v", err)
+	}
+	if len(order.Records) != 2 {
+		t.Fatalf("records len = %d, want 2", len(order.Records))
+	}
+	if order.Records[0].Domain != "*.example.com" || order.Records[1].Domain != "example.com" {
+		t.Fatalf("record domains = [%q, %q], want [*.example.com, example.com]", order.Records[0].Domain, order.Records[1].Domain)
+	}
+	if order.Records[0].Value == order.Records[1].Value {
+		t.Fatalf("distinct tokens must produce distinct TXT values")
+	}
+
+	// Only the second TXT record is live; pre-check must fail on the first and never trigger the CA.
+	oldLookup := dnsTXTLookup
+	dnsTXTLookup = func(host, want string) error {
+		if want == order.Records[1].Value {
+			return nil
+		}
+		return fmt.Errorf("missing txt %q", want)
+	}
+	defer func() { dnsTXTLookup = oldLookup }()
+
+	if _, err := h.ConfirmManualDNSOrder(order.ID); err == nil {
+		t.Fatal("expected pre-check failure when only apex TXT is present")
+	}
+	if chalTriggers != 0 {
+		t.Fatalf("CA challenge triggered %d time(s) despite missing wildcard TXT", chalTriggers)
+	}
+}
+
+// Retrying ConfirmManualDNSOrder on a multi-domain order must skip triggering
+// authorizations that the CA already marked valid.
+func TestConfirmManualDNSSkipsAlreadyValidAuthz(t *testing.T) {
+	stubDNSLookup(t)
+	certPEM, _ := makeTestCertPEM(t)
+	fake := newFakeDNSACME(t, certPEM, false)
+	defer fake.close()
+
+	var chal1Hits int
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chal/1" {
+			chal1Hits++
+		}
+		fake.srv.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer proxySrv.Close()
+
+	h, err := NewHub(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.PutAccount(&ACMEAccount{Name: "ca", DirectoryURL: fake.srv.URL + "/directory", IsDefault: true}); err != nil {
+		t.Fatal(err)
+	}
+	order, err := h.StartManualDNSOrder([]string{"example.com", "*.example.com"}, "")
+	if err != nil {
+		t.Fatalf("StartManualDNSOrder: %v", err)
+	}
+	// Mark first authorization valid before confirm; only the second should be triggered.
+	fake.mu.Lock()
+	fake.state[0] = "valid"
+	fake.valid[0] = true
+	fake.mu.Unlock()
+
+	h.mu.Lock()
+	loaded, err := h.loadPending(order.ID)
+	if err != nil {
+		h.mu.Unlock()
+		t.Fatal(err)
+	}
+	loaded.Authz[0].ChallengeURL = proxySrv.URL + "/chal/1"
+	if err := h.savePendingLocked(loaded); err != nil {
+		h.mu.Unlock()
+		t.Fatal(err)
+	}
+	h.mu.Unlock()
+
+	if _, err := h.ConfirmManualDNSOrder(order.ID); err != nil {
+		t.Fatalf("ConfirmManualDNSOrder: %v", err)
+	}
+	if chal1Hits != 0 {
+		t.Fatalf("already-valid authz/1 challenge was triggered %d time(s), want 0", chal1Hits)
+	}
+}

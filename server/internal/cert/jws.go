@@ -173,16 +173,22 @@ func es256Sign(key crypto.Signer, signingInput string) ([]byte, error) {
 }
 
 // jwkJSON renders the JWK for an ECDSA public key (ES256).
+// Coordinates are zero-padded to the curve field byte length per RFC 7518 §6.2.1.2/3.
 func jwkJSON(pub crypto.PublicKey) (map[string]string, error) {
 	ecPub, ok := pub.(*ecdsa.PublicKey)
 	if !ok {
 		return nil, fmt.Errorf("jwk: unsupported key type")
 	}
+	coordLen := (ecPub.Curve.Params().BitSize + 7) / 8
+	xb := make([]byte, coordLen)
+	yb := make([]byte, coordLen)
+	ecPub.X.FillBytes(xb)
+	ecPub.Y.FillBytes(yb)
 	return map[string]string{
 		"kty": "EC",
 		"crv": "P-256",
-		"x":   base64.RawURLEncoding.EncodeToString(ecPub.X.Bytes()),
-		"y":   base64.RawURLEncoding.EncodeToString(ecPub.Y.Bytes()),
+		"x":   base64.RawURLEncoding.EncodeToString(xb),
+		"y":   base64.RawURLEncoding.EncodeToString(yb),
 	}, nil
 }
 

@@ -120,6 +120,38 @@ func (p *PanelCertIssuer) StartIssue(mode, ip, challenge string) (*IssueJob, err
 	if p.certHub == nil {
 		return nil, fmt.Errorf("证书中心不可用")
 	}
+	// Check existing jobs for the same target BEFORE calling StartManualDNSOrder
+	// so repeated clicks on manual DNS-01 reuse the existing awaiting_dns job
+	// instead of creating an orphan ACME order on disk and at the CA.
+	var cancelOldPendingID string
+	p.mu.Lock()
+	for id, j := range p.jobs {
+		if j.Target != target {
+			continue
+		}
+		if j.Status == "running" {
+			cp := *j
+			p.mu.Unlock()
+			return &cp, nil
+		}
+		if j.Status == "awaiting_dns" {
+			if ch == cert.ChallengeDNS01Manual {
+				cp := *j
+				p.mu.Unlock()
+				return &cp, nil
+			}
+			// Operator switched away from manual DNS-01: replace the awaiting job
+			// and clean up its pending order outside the lock.
+			cancelOldPendingID = j.PendingID
+			delete(p.jobs, id)
+			break
+		}
+	}
+	p.mu.Unlock()
+	if cancelOldPendingID != "" {
+		_ = p.certHub.CancelManualDNSOrder(cancelOldPendingID)
+	}
+
 	// Manual DNS-01 is a two-phase flow: create the CA order now (network
 	// I/O, done outside the job lock), show the TXT records to the
 	// administrator, and wait for ConfirmIssue — no validation is triggered
@@ -138,10 +170,13 @@ func (p *PanelCertIssuer) StartIssue(mode, ip, challenge string) (*IssueJob, err
 	}
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	for _, j := range p.jobs {
 		if (j.Status == "running" || j.Status == "awaiting_dns") && j.Target == target {
 			cp := *j
+			p.mu.Unlock()
+			if manualOrder != nil {
+				_ = p.certHub.CancelManualDNSOrder(manualOrder.ID)
+			}
 			return &cp, nil
 		}
 	}
@@ -158,10 +193,12 @@ func (p *PanelCertIssuer) StartIssue(mode, ip, challenge string) (*IssueJob, err
 		job.DNSRecords = manualOrder.Records
 		p.jobs[job.ID] = job
 		cp := *job
+		p.mu.Unlock()
 		return &cp, nil
 	}
 	p.jobs[job.ID] = job
 	cp := *job
+	p.mu.Unlock()
 	go p.run(job.ID, mode, target, ch)
 	return &cp, nil
 }
@@ -212,16 +249,11 @@ func (p *PanelCertIssuer) runManualConfirm(id, pendingID string) {
 	c, err := p.certHub.ConfirmManualDNSOrder(pendingID)
 	if err != nil {
 		p.log.Warn("panel manual dns-01 confirmation failed", "job", id, "err", err)
-		p.finish(id, "", "验证失败: "+err.Error())
-		// Surface whether the underlying order may be retried, so the UI can
-		// hide the re-confirm button for terminal CA verdicts.
+		terminal := false
 		if order, gerr := p.certHub.GetPendingOrder(pendingID); gerr == nil {
-			p.mu.Lock()
-			if j, ok := p.jobs[id]; ok {
-				j.Terminal = order.Terminal
-			}
-			p.mu.Unlock()
+			terminal = order.Terminal
 		}
+		p.finishError(id, "", "验证失败: "+err.Error(), terminal)
 		return
 	}
 	if err := p.bindPanelCertificate(c.ID, mode, target); err != nil {
@@ -276,6 +308,10 @@ func (p *PanelCertIssuer) GetJob(id string) (*IssueJob, bool) {
 }
 
 func (p *PanelCertIssuer) finish(id, certID, errMsg string) {
+	p.finishError(id, certID, errMsg, false)
+}
+
+func (p *PanelCertIssuer) finishError(id, certID, errMsg string, terminal bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	j, ok := p.jobs[id]
@@ -285,9 +321,11 @@ func (p *PanelCertIssuer) finish(id, certID, errMsg string) {
 	if errMsg != "" {
 		j.Status = "error"
 		j.Error = errMsg
+		j.Terminal = terminal
 	} else {
 		j.Status = "done"
 		j.CertID = certID
+		j.Terminal = false
 	}
 }
 

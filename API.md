@@ -363,11 +363,11 @@ Body `{domains: [{domain, cert_id?, https?, force_https?}], mode: local|gateway,
 | POST | `/certs/:id/key` | 查看私钥明文 `{data:{key_pem}}`（adminOnly + 审计 `cert_key_reveal` / high；常规响应一律剥离私钥，本端点是唯一显式出口） |
 | POST | `/certs/accounts/:id/key` | 查看 ACME 账户 EAB HMAC Key 明文 `{data:{eab_hmac_key}}`（adminOnly + 审计 `cert_account_key_reveal` / high；常规响应只给掩码，本端点是唯一显式出口；账户未配置 EAB 返回 404） |
 | POST | `/certs/issue` | ACME 签发 `{domains[], account_id?, challenge?, proxy_host_id?}`。异步，202 受理返回 `{ok:true, task_id, cert_id, message}`；`challenge`：`""` 自动 / `"http-01"` / `"dns-01"` / `"dns-01-manual"`，显式指定后不再自动回退；`proxy_host_id` 指定域名流量落地的服务主机（local=应用主机 / gateway=网关主机），http-01 签发期间在该主机临时下发 ACME 转发 vhost（`/.well-known/acme-challenge/` 反代回控制端、订单结束自动清理），使 CA 能按域名解析走到真实服务主机完成验证——应用绑定流程传入；未传时对已绑定域名自动按绑定关系解析服务主机，其余保持控制端本地 :80 应答 |
-| GET | `/certs/:id/log` | 证书执行日志（只读）：`{data:{id, running, log, updated_at}}`。优先读续期中 liveLogs，无活跃任务回退读落盘 `<crt_id>.log`；登录即可、免操作审计 |
+| GET | `/certs/:id/log` | 证书执行日志（只读）：`{data:{id, running, status?, error?, log, updated_at}}`（`status` 为 `running\|success\|failed\|""`，失败时附带 `error`）。优先读续期中 liveLogs，无活跃任务回退读落盘 `<crt_id>.log`；登录即可、免操作审计 |
 | GET | `/certs/tasks` | 签发任务列表（只读）：`{data: IssueTask[]}`（精简载荷，不含大文本 log；登录即可、免操作审计） |
 | GET | `/certs/tasks/:taskID` | 签发任务状态与日志（只读）：`{data: IssueTask}`（含全量步骤日志，运行中叠加 live log；登录即可、免操作审计） |
 | POST | `/certs/import` | 上传已有证书 `{cert_pem, key_pem}`（服务端校验 PEM 与私钥匹配，入库后进入已签发列表，不自动续期） |
-| POST | `/certs/:id/renew` | 续期（ACME 重新签发，按记录存量验证方式；未存则自动）。http-01 且域名已绑定应用时自动经服务主机转发 vhost 应答（见 `/certs/issue` 的 `proxy_host_id` 说明） |
+| POST | `/certs/:id/renew` | 续期（ACME 重新签发，按记录存量验证方式；未存则自动）。返回 202 前同步完成前置守卫（pending/renewing 回 409、孤儿 IP 证书回 400）、置 `renewing=true` 并注册 liveLog；http-01 且域名已绑定应用时自动经服务主机转发 vhost 应答（见 `/certs/issue` 的 `proxy_host_id` 说明） |
 | POST | `/certs/:id/reissue` | 按新配置重新签发 `{domains, account_id, challenge}`（异步任务 202；手动 DNS-01 返回 order 走两阶段确认；adminOnly + 审计 `cert_reissue` / high） |
 | PUT | `/certs/:id/remark` | 编辑管理员备注 `{remark}`（≤200 字，仅元信息；adminOnly + 审计） |
 | DELETE | `/certs/:id` | 删除证书 |
@@ -382,7 +382,7 @@ Body `{domains: [{domain, cert_id?, https?, force_https?}], mode: local|gateway,
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/certs/manual/:id/confirm` | `challenge="dns-01-manual"` 时 `/certs/issue` 同步创建 ACME 订单并返回待添加的 TXT 记录 `{id, identifiers[], records[{domain, host, type, value}], status, expires_at}`（200）；管理员在 DNS 服务商添加解析后调本接口通知 CA 开始验证（异步 202，轮询下条查询进度） |
+| POST | `/certs/manual/:id/confirm` | `challenge="dns-01-manual"` 时 `/certs/issue` 同步创建 ACME 订单并返回待添加的 TXT 记录 `{id, identifiers[], records[{domain, host, type, value}], status, expires_at}`（200）；管理员在 DNS 服务商添加解析后调本接口通知 CA 开始验证（返回 202 前同步校验状态、置 `verifying` 并注册 liveLog，重复确认返回 409；轮询下条查询进度） |
 | GET | `/certs/manual/:id` | 手动订单状态与 TXT 记录 `{status: awaiting_dns\|verifying\|done\|error, cert_id?, error?}` |
 | DELETE | `/certs/manual/:id` | 取消待处理的手动订单（`verifying` 中不可取消；CA 侧订单自然过期） |
 

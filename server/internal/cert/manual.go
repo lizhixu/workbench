@@ -30,9 +30,17 @@ type pendingAuthz struct {
 	URL             string `json:"url"`
 	IdentifierType  string `json:"identifier_type"`
 	IdentifierValue string `json:"identifier_value"`
+	Wildcard        bool   `json:"wildcard,omitempty"`
+	ExpectedTXT     string `json:"expected_txt,omitempty"`
 	ChallengeURL    string `json:"challenge_url"`
 	Token           string `json:"token"`
 }
+
+var (
+	ErrManualOrderNotFound     = errors.New("手动签发任务不存在或已过期")
+	ErrManualOrderVerifying    = errors.New("任务正在验证中，请勿重复确认")
+	ErrManualOrderInvalidState = errors.New("任务当前不可确认验证")
+)
 
 // Pending-order lifecycle states.
 const (
@@ -377,17 +385,24 @@ func (h *Hub) startManualDNSOrder(identifiers []string, accountID string, target
 			return nil, fmt.Errorf("CA 未为 %q 提供 dns-01 验证方式", authz.Identifier.Value)
 		}
 		keyAuthz := dnsCh.Token + "." + thumbprint
+		txtVal := dns01TXTValue(keyAuthz)
+		displayDomain := authz.Identifier.Value
+		if authz.Wildcard && !strings.HasPrefix(displayDomain, "*.") {
+			displayDomain = "*." + displayDomain
+		}
 		rec := DNSRecord{
-			Domain: authz.Identifier.Value,
+			Domain: displayDomain,
 			Host:   dns01RecordHost(authz.Identifier.Value),
 			Type:   "TXT",
-			Value:  dns01TXTValue(keyAuthz),
+			Value:  txtVal,
 		}
 		p.Records = append(p.Records, rec)
 		p.Authz = append(p.Authz, pendingAuthz{
 			URL:             authzURL,
 			IdentifierType:  authz.Identifier.Type,
 			IdentifierValue: authz.Identifier.Value,
+			Wildcard:        authz.Wildcard,
+			ExpectedTXT:     txtVal,
 			ChallengeURL:    dnsCh.URL,
 			Token:           dnsCh.Token,
 		})
@@ -499,41 +514,73 @@ var dnsTXTLookup = checkDNSTXT
 // terminal error means the CA already gave a final verdict on this order and
 // a fresh order must be started instead.
 func (h *Hub) ConfirmManualDNSOrder(id string) (*Certificate, error) {
+	p, clog, err := h.prepareConfirmManualDNSOrder(id)
+	if err != nil {
+		return nil, err
+	}
+	return h.runConfirmManualDNSOrder(id, p, clog)
+}
+
+// StartConfirmManualDNSOrder synchronously validates and transitions the pending
+// order to ManualOrderVerifying with its live log registered, then runs the CA
+// validation in the background.
+func (h *Hub) StartConfirmManualDNSOrder(id string) error {
+	p, clog, err := h.prepareConfirmManualDNSOrder(id)
+	if err != nil {
+		return err
+	}
+	go func() {
+		if _, err := h.runConfirmManualDNSOrder(id, p, clog); err != nil {
+			h.log.Warn("manual dns-01 confirmation failed", "id", id, "err", err)
+		}
+	}()
+	return nil
+}
+
+func (h *Hub) prepareConfirmManualDNSOrder(id string) (*PendingOrder, *certLogger, error) {
 	if !validPendingID(id) {
-		return nil, fmt.Errorf("手动签发任务不存在或已过期")
+		return nil, nil, ErrManualOrderNotFound
 	}
 	h.mu.Lock()
 	p, err := h.loadPending(id)
 	if err != nil {
 		h.mu.Unlock()
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("手动签发任务不存在或已过期")
+			return nil, nil, ErrManualOrderNotFound
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	if time.Now().After(p.ExpiresAt) {
 		h.mu.Unlock()
-		return nil, fmt.Errorf("手动签发任务已过期，请重新发起")
+		return nil, nil, fmt.Errorf("%w：手动签发任务已过期，请重新发起", ErrManualOrderInvalidState)
+	}
+	if p.Status == ManualOrderVerifying {
+		h.mu.Unlock()
+		return nil, nil, ErrManualOrderVerifying
 	}
 	if p.Status != ManualOrderAwaitingDNS && p.Status != ManualOrderError {
 		h.mu.Unlock()
-		return nil, fmt.Errorf("任务当前状态为 %s，无法确认验证", manualOrderStatusLabel(p.Status))
+		return nil, nil, fmt.Errorf("%w：任务当前状态为 %s", ErrManualOrderInvalidState, manualOrderStatusLabel(p.Status))
 	}
 	if p.Status == ManualOrderError && p.Terminal {
 		h.mu.Unlock()
-		return nil, fmt.Errorf("CA 已对该订单作出终态判定（验证不通过），请重新发起签发")
+		return nil, nil, fmt.Errorf("%w：CA 已对该订单作出终态判定（验证不通过），请重新发起签发", ErrManualOrderInvalidState)
 	}
 	p.Status = ManualOrderVerifying
 	p.Error = ""
 	p.Terminal = false
 	if err := h.savePendingLocked(p); err != nil {
 		h.mu.Unlock()
-		return nil, err
+		return nil, nil, err
 	}
 	h.mu.Unlock()
 
 	clog := newCertLogger(id, h.log)
 	h.RegisterLiveLog(id, clog)
+	return p, clog, nil
+}
+
+func (h *Hub) runConfirmManualDNSOrder(id string, p *PendingOrder, clog *certLogger) (*Certificate, error) {
 	defer h.UnregisterLiveLog(id)
 	h.acmeMu.Lock()
 	defer h.acmeMu.Unlock()
@@ -596,15 +643,25 @@ func (h *Hub) ConfirmManualDNSOrder(id string) (*Certificate, error) {
 	}
 
 	// Sanity check first: every expected TXT value must be visible before
-	// any challenge is triggered.
-	wantByDomain := make(map[string]string, len(p.Records))
-	for _, r := range p.Records {
-		wantByDomain[r.Domain] = r.Value
-	}
-	for _, az := range p.Authz {
+	// any challenge is triggered. Read per-authz ExpectedTXT directly so
+	// orders sharing a base domain (*.example.com + example.com) check both
+	// distinct TXT values instead of overwriting one in a domain-keyed map.
+	for i, az := range p.Authz {
 		host := dns01RecordHost(az.IdentifierValue)
-		clog.Logf("挑战呈现", "执行本地 DNS TXT 解析预检: %s (期望值: %s)...", host, wantByDomain[az.IdentifierValue])
-		if err := dnsTXTLookup(host, wantByDomain[az.IdentifierValue]); err != nil {
+		want := az.ExpectedTXT
+		if want == "" && i < len(p.Records) && p.Records[i].Host == host {
+			want = p.Records[i].Value
+		}
+		if want == "" {
+			for _, r := range p.Records {
+				if r.Host == host {
+					want = r.Value
+					break
+				}
+			}
+		}
+		clog.Logf("挑战呈现", "执行本地 DNS TXT 解析预检: %s (期望值: %s)...", host, want)
+		if err := dnsTXTLookup(host, want); err != nil {
 			clog.Warnf("挑战呈现", "本地 DNS TXT 记录预检未通过: %v", err)
 			return fail("DNS 预检查未通过（尚未通知 CA，不会消耗验证机会）", err, false)
 		}
@@ -616,10 +673,13 @@ func (h *Hub) ConfirmManualDNSOrder(id string) (*Certificate, error) {
 		return fail("ACME 账户准备失败", err, false)
 	}
 
-	// Trigger every challenge, then wait for the CA to validate.
-	// A longer deadline is used here than in the automatic flow because the
-	// records were provisioned by hand and DNS propagation takes longer.
+	// Trigger every pending challenge, skipping authorizations already valid
+	// (e.g. when retrying a multi-domain order after an earlier partial pass).
 	for _, az := range p.Authz {
+		if curAuthz, ferr := client.fetchAuthorization(az.URL, accountKey); ferr == nil && curAuthz.Status == "valid" {
+			clog.Logf("CA验证", "域名 %q 授权已生效 (status=valid)，跳过重复触发", az.IdentifierValue)
+			continue
+		}
 		clog.Logf("CA验证", "通知 CA 开始验证 DNS-01 挑战: %s (URL=%s)", az.IdentifierValue, az.ChallengeURL)
 		_, err := client.triggerChallenge(az.ChallengeURL, accountKey)
 		if err != nil {

@@ -1130,6 +1130,8 @@ async function confirmDNS() {
   confirming.value = true
   try {
     await confirmManualDNSOrder(manualOrder.value.id)
+    manualOrder.value.status = 'verifying'
+    manualOrder.value.error = ''
     message.success('已通知 CA 开始验证，请稍候')
     pollManualOrder()
   } catch (e: any) {
@@ -1822,7 +1824,7 @@ onUnmounted(() => {
       <div v-if="manualOrder" style="display: flex; flex-direction: column; gap: 12px">
         <NCard
           v-for="rec in manualOrder.records"
-          :key="rec.host"
+          :key="`${rec.host}:${rec.value}`"
           size="small"
           :title="rec.domain"
           embedded

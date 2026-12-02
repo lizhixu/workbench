@@ -198,7 +198,8 @@ func TestFindByDomainRanking(t *testing.T) {
 		t.Fatalf("exact must win over wildcard regardless of expiry: got %v", best)
 	}
 
-	// 2. wildcard with more labels wins
+	// 2. wildcard with more labels wins (*.shop.org does not cover api.sub.shop.org per RFC 6125,
+	// only *.sub.shop.org legally matches it).
 	_ = h.storeResult("c_wild_broad", "", []string{"*.shop.org"}, certPEM, keyPEM, now, now.Add(90*24*time.Hour), "test", false)
 	_ = h.storeResult("c_wild_specific", "", []string{"*.sub.shop.org"}, certPEM, keyPEM, now, now.Add(30*24*time.Hour), "test", false)
 	best, ok = h.FindByDomain("api.sub.shop.org")
@@ -375,5 +376,38 @@ func TestGetCertCoverUsableReason(t *testing.T) {
 		if !strings.Contains(body, tc.wantReason) {
 			t.Errorf("%s: reason %q missing, body %s", tc.domain, tc.wantReason, body)
 		}
+	}
+}
+
+func TestDomainCoversStrictSingleLabelWildcard(t *testing.T) {
+	cases := []struct {
+		san    string
+		domain string
+		want   bool
+	}{
+		{"*.example.com", "a.example.com", true},
+		{"*.Example.COM", "API.example.com.", true},
+		{"*.example.com", "a.b.example.com", false},
+		{"*.example.com", ".example.com", false},
+		{"*.example.com", "example.com", false},
+		{"api.example.com", "api.example.com", true},
+		{"", "a.example.com", false},
+		{"*.example.com", "", false},
+	}
+	for _, tc := range cases {
+		if got := DomainCovers(tc.san, tc.domain); got != tc.want {
+			t.Errorf("DomainCovers(%q, %q) = %v, want %v", tc.san, tc.domain, got, tc.want)
+		}
+	}
+
+	h, err := NewHub(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, keyPEM := makeTestCertPEM(t)
+	now := time.Now()
+	_ = h.storeResult("c_wild", "", []string{"*.example.com"}, certPEM, keyPEM, now, now.Add(30*24*time.Hour), "test", false)
+	if got, ok := h.FindByDomain("a.b.example.com"); ok {
+		t.Fatalf("FindByDomain(a.b.example.com) unexpectedly matched %v", got)
 	}
 }

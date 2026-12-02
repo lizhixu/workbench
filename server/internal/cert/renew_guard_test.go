@@ -170,3 +170,42 @@ func TestDeleteCertPendingReturnsConflict(t *testing.T) {
 		t.Fatal("pending cert vanished despite 409")
 	}
 }
+
+func TestRenewCertHandlerGuardsAndLiveLog(t *testing.T) {
+	h, err := NewHub(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.createPendingCert("crt_p1", "acc1", []string{"p.example.com"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	seedIssued(t, h, "crt_ip1", []string{"203.0.113.10"}, true)
+	h.SetPanelDomainProvider(func() string { return "panel.example.com" })
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	NewHandlers(h, nil, nil).Register(r.Group(""), r.Group(""))
+
+	// Pending cert -> 409 Conflict synchronously.
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/certs/crt_p1/renew", nil))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("renew(pending) = %d, want 409 (body %s)", w.Code, w.Body.String())
+	}
+
+	// Orphaned IP cert -> 400 BadRequest synchronously.
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/certs/crt_ip1/renew", nil))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("renew(orphaned ip) = %d, want 400 (body %s)", w.Code, w.Body.String())
+	}
+
+	// Failed cert log returns status=failed + error.
+	h.markIssueFailed("crt_p1", "dns timeout")
+	_ = h.SaveCertLog("crt_p1", "[log] failed")
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/certs/crt_p1/log", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"failed"`) || !strings.Contains(w.Body.String(), "dns timeout") {
+		t.Fatalf("getCertLog(failed) = %d %s", w.Code, w.Body.String())
+	}
+}

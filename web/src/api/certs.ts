@@ -180,6 +180,8 @@ export interface IssueTask {
 export interface CertLog {
   id: string
   running: boolean
+  status?: 'running' | 'success' | 'failed' | ''
+  error?: string
   log: string
   updated_at: string
 }

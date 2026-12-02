@@ -489,19 +489,55 @@ func (h *Handlers) getCertLog(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"data": gin.H{
 			"id":         id,
 			"running":    true,
+			"status":     "running",
 			"log":        live,
 			"updated_at": time.Now(),
 		}})
 		return
 	}
 
+	resolveCertOutcome := func(crt *Certificate) (status string, running bool, errMsg string) {
+		if crt == nil {
+			return "", false, ""
+		}
+		if crt.Status == CertStatusPending || crt.Renewing {
+			return "running", true, ""
+		}
+		if crt.Status == CertStatusFailed || crt.LastError != "" {
+			return "failed", false, crt.LastError
+		}
+		return "success", false, ""
+	}
+
 	if logText, modTime, ok := h.hub.GetCertLog(id); ok {
-		c.JSON(http.StatusOK, gin.H{"data": gin.H{
+		status, running, errMsg := "success", false, ""
+		if crt, ok := h.hub.Get(id); ok {
+			status, running, errMsg = resolveCertOutcome(crt)
+		} else if validPendingID(id) {
+			if order, oerr := h.hub.GetPendingOrder(id); oerr == nil {
+				switch order.Status {
+				case ManualOrderVerifying:
+					status, running = "running", true
+				case ManualOrderError:
+					status, errMsg = "failed", order.Error
+				case ManualOrderDone:
+					status = "success"
+				default:
+					status = ""
+				}
+			}
+		}
+		payload := gin.H{
 			"id":         id,
-			"running":    false,
+			"running":    running,
+			"status":     status,
 			"log":        logText,
 			"updated_at": modTime,
-		}})
+		}
+		if errMsg != "" {
+			payload["error"] = errMsg
+		}
+		c.JSON(http.StatusOK, gin.H{"data": payload})
 		return
 	}
 
@@ -510,6 +546,7 @@ func (h *Handlers) getCertLog(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "证书日志不存在"})
 		return
 	}
+	status, running, errMsg := resolveCertOutcome(crt)
 	fallback := ""
 	if crt.LastError != "" {
 		fallback = fmt.Sprintf("[%s] [异常记录] %s", crt.CreatedAt.Format("2006-01-02 15:04:05"), crt.LastError)
@@ -518,12 +555,17 @@ func (h *Handlers) getCertLog(c *gin.Context) {
 			crt.CreatedAt.Format("2006-01-02 15:04:05"), crt.Issuer,
 			crt.NotBefore.Format("2006-01-02 15:04:05"), crt.NotAfter.Format("2006-01-02 15:04:05"))
 	}
-	c.JSON(http.StatusOK, gin.H{"data": gin.H{
+	payload := gin.H{
 		"id":         id,
-		"running":    crt.Renewing,
+		"running":    running,
+		"status":     status,
 		"log":        fallback,
 		"updated_at": crt.CreatedAt,
-	}})
+	}
+	if errMsg != "" {
+		payload["error"] = errMsg
+	}
+	c.JSON(http.StatusOK, gin.H{"data": payload})
 }
 
 // getManualOrder returns the status and DNS records of a pending manual
@@ -542,24 +584,17 @@ func (h *Handlers) getManualOrder(c *gin.Context) {
 // runs async and the UI polls getManualOrder for progress.
 func (h *Handlers) confirmManualOrder(c *gin.Context) {
 	id := c.Param("id")
-	order, err := h.hub.GetPendingOrder(id)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
-		return
-	}
-	if order.Status != ManualOrderAwaitingDNS && order.Status != ManualOrderError {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "任务当前不可确认验证"})
-		return
-	}
-	if order.Status == ManualOrderError && order.Terminal {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "CA 已对该订单作出终态判定（验证不通过），请重新发起签发"})
-		return
-	}
-	go func() {
-		if _, err := h.hub.ConfirmManualDNSOrder(id); err != nil {
-			h.hub.log.Warn("manual dns-01 confirmation failed", "id", id, "err", err)
+	if err := h.hub.StartConfirmManualDNSOrder(id); err != nil {
+		switch {
+		case errors.Is(err, ErrManualOrderNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		case errors.Is(err, ErrManualOrderVerifying):
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		default:
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		}
-	}()
+		return
+	}
 	c.JSON(http.StatusAccepted, gin.H{"ok": true, "message": "已通知 CA 开始验证，请稍后查询任务状态"})
 }
 
@@ -594,15 +629,17 @@ func (h *Handlers) importCert(c *gin.Context) {
 
 func (h *Handlers) renewCert(c *gin.Context) {
 	id := c.Param("id")
-	if _, ok := h.hub.Get(id); !ok {
-		c.JSON(http.StatusNotFound, gin.H{"error": "certificate not found"})
+	if err := h.hub.StartRenew(id); err != nil {
+		switch {
+		case errors.Is(err, ErrCertNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		case errors.Is(err, ErrCertificateBeingIssued), errors.Is(err, ErrCertRenewing):
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		default:
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		}
 		return
 	}
-	go func() {
-		if _, err := h.hub.Renew(id); err != nil {
-			h.hub.log.Warn("certificate renewal failed", "id", id, "err", err)
-		}
-	}()
 	c.JSON(http.StatusAccepted, gin.H{"ok": true, "message": "续期请求已受理，请稍后刷新列表"})
 }
 

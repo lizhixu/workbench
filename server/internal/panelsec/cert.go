@@ -206,7 +206,11 @@ func (cp *CertProvider) InspectActiveCert() (*CertSummary, error) {
 	remaining := int(time.Until(x509Cert.NotAfter).Hours() / 24)
 	valid := now.After(x509Cert.NotBefore) && now.Before(x509Cert.NotAfter)
 
-	domains := x509Cert.DNSNames
+	domains := make([]string, 0, len(x509Cert.DNSNames)+len(x509Cert.IPAddresses))
+	domains = append(domains, x509Cert.DNSNames...)
+	for _, ip := range x509Cert.IPAddresses {
+		domains = append(domains, ip.String())
+	}
 	if len(domains) == 0 && x509Cert.Subject.CommonName != "" {
 		domains = []string{x509Cert.Subject.CommonName}
 	}

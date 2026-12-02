@@ -114,8 +114,8 @@ async function loadData() {
   }
 }
 
-async function detectIP() {
-  if (ipInput.value || ipDetecting.value) return
+async function detectIP(force = false) {
+  if ((!force && ipInput.value) || ipDetecting.value) return
   ipDetecting.value = true
   try {
     ipInput.value = await detectPublicIP()
@@ -437,8 +437,8 @@ function pollJob(jobId: string) {
           message.error(j.error || '证书签发失败')
         }
         await refreshStatus()
-      } else if (rounds >= 60) {
-        // 约 3 分钟仍未完成则停止轮询，任务在后台继续，可稍后刷新查看
+      } else if (rounds >= 240) {
+        // 约 12 分钟仍未完成则停止轮询（覆盖 DNS-01 传播等待），任务在后台继续，可稍后刷新查看
         stopJobPoll()
         message.warning('签发仍在进行中，请稍后点击刷新查看结果')
         await refreshStatus()
@@ -509,6 +509,10 @@ async function startIssue(mode: 'domain' | 'ip') {
   try {
     const r = await issuePanelCert(mode, ip, mode === 'domain' ? panelChallenge.value || undefined : undefined)
     job.value = r.data
+    if (r.data.status === 'awaiting_dns') {
+      message.info('签发任务已创建，请添加 TXT 解析记录后再确认验证')
+      return
+    }
     message.info(r.message || '签发任务已启动')
     pollJob(r.data.id)
   } catch (e: any) {
@@ -732,7 +736,7 @@ onUnmounted(stopJobPoll)
                   <template #icon><NIcon><ShieldCheckmarkOutline /></NIcon></template>
                   为 IP 申请免费证书
                 </NButton>
-                <NButton text size="small" @click="detectIP" :loading="ipDetecting">重新检测 IP</NButton>
+                <NButton text size="small" @click="detectIP(true)" :loading="ipDetecting">重新检测 IP</NButton>
               </NSpace>
               <p class="muted tip-hint" style="margin: 8px 0 0">
                 HTTP-01 验证，签发期间需临时开放 :80；成功后自动绑定并启用 HTTPS，证书有效期较短、自动续期。
@@ -749,7 +753,7 @@ onUnmounted(stopJobPoll)
               <template #header>请手动添加以下 TXT 解析记录</template>
               <div
                 v-for="rec in job.dns_records || []"
-                :key="rec.host"
+                :key="`${rec.host}:${rec.value}`"
                 class="dns-rec-block"
               >
                 <div class="dns-rec-line">

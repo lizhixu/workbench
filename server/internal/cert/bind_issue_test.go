@@ -18,3 +18,24 @@ func TestBindCertIDStable(t *testing.T) {
 		t.Fatalf("unexpected ID shape: %s", a)
 	}
 }
+
+func TestRowActiveOrIssuedProtectsPendingAndRenewing(t *testing.T) {
+	h, err := NewHub(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := bindCertID([]string{"a.example.com"})
+	if h.rowActiveOrIssued(id) {
+		t.Fatal("missing row must not be active or issued")
+	}
+	if err := h.createPendingCert(id, "acc1", []string{"a.example.com"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !h.rowActiveOrIssued(id) {
+		t.Fatal("pending row must be protected by rowActiveOrIssued")
+	}
+	h.markIssueFailed(id, "failed")
+	if h.rowActiveOrIssued(id) {
+		t.Fatal("failed row should be reusable")
+	}
+}

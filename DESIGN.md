@@ -433,7 +433,7 @@ web/
 ### 7.1 `HostHeaderBanner.vue` (主机详情固定顶栏)
 - **Props**: `host: HostDTO`
 - **Emits**: `'power-action': [action: 'reboot' | 'shutdown' | 'disconnect']`
-- **渲染**: 展示主机 Icon、Name、OS Badge、CPU 核心数、内存 GB、内网 IP、外网 IP + 地理归属地、运行天数及电源控制图标按钮。
+- **渲染**: 展示主机 Icon、Name、OS Badge、CPU 核心数、内存 GB、内网 IP、外网 IP + 地理归属地、运行天数及电源控制图标按钮。主机上报了 IPv6 时在「IP 地址」下方增一行「IPv6」：等宽字体、点击复制、`max-width: 190px` 加省略号（完整地址放 `title`）；**多于一个地址**时地址后跟「共 N 个」按钮，点开 `NPopover`（`trigger="click"`, `placement="bottom-start"`）列出全部地址逐条点击复制——浮层内容被 teleport 到 body，其样式（`.ipv6-list` / `.ipv6-list-item`）必须写在 scoped 样式顶层，不能嵌在 `.host-header-banner` 内。无 IPv6 或地址已全部被内网/外网 IP 覆盖时不渲染该行。
 
 ### 7.2 `MetricGrid.vue` (4-宫格资源监控网格)
 - **Props**: `hostId: string`, `mode: 'live' | 'history'`, `timeRange: [Date, Date]`

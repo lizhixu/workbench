@@ -21,17 +21,20 @@ type HostHardwareInfo struct {
 	MemTotal   int64
 	InternalIP string
 	PublicIP   string
+	IPv6Addrs  []string
 	Location   string
 	Uptime     int64
 }
 
 // CollectHostHardwareInfo gathers OS, CPU, memory, network, and location info safely.
 func CollectHostHardwareInfo() HostHardwareInfo {
+	addrs := collectIfaceAddresses()
 	info := HostHardwareInfo{
 		Distro:     getDistro(),
 		CPUCores:   getCPUCores(),
 		MemTotal:   getMemTotal(),
-		InternalIP: getInternalIP(),
+		InternalIP: chooseInternalIP(addrs.private4, addrs.public4, addrs.ula6, addrs.global6),
+		IPv6Addrs:  chooseIPv6(addrs.ula6, addrs.global6),
 	}
 
 	if up, err := host.Uptime(); err == nil {
@@ -123,16 +126,23 @@ func isPrivateLAN(ip string) bool {
 	return strings.HasPrefix(ip, "172.") && is172Private(net.ParseIP(ip))
 }
 
-// getInternalIP reports the host's own IP address, preferring a private LAN
-// address and ignoring container/VPN interfaces. IPv4 is preferred when
-// present; a host without any IPv4 address (e.g. IPv6-only) falls back to
-// its IPv6 address, preferring a ULA over a global unicast address.
-func getInternalIP() string {
+// ifaceAddresses buckets the host's own unicast addresses by kind. IPv4 is
+// split into private/public LAN; IPv6 into ULA (fc00::/7) and global unicast.
+// Loopback, link-local and multicast addresses are dropped during the scan,
+// and container/VPN interfaces are skipped by name.
+type ifaceAddresses struct {
+	private4 []string
+	public4  []string
+	ula6     []string
+	global6  []string
+}
+
+func collectIfaceAddresses() ifaceAddresses {
+	var out ifaceAddresses
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		return ""
+		return out
 	}
-	var privateAddrs, publicAddrs, ulaAddrs, globalAddrs []string
 	for _, ifi := range ifaces {
 		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 {
 			continue
@@ -152,9 +162,9 @@ func getInternalIP() string {
 			if ip4 := ipNet.IP.To4(); ip4 != nil {
 				s := ip4.String()
 				if isPrivateLAN(s) {
-					privateAddrs = append(privateAddrs, s)
+					out.private4 = append(out.private4, s)
 				} else {
-					publicAddrs = append(publicAddrs, s)
+					out.public4 = append(out.public4, s)
 				}
 				continue
 			}
@@ -166,17 +176,18 @@ func getInternalIP() string {
 			}
 			s := ipNet.IP.String()
 			if ipNet.IP.IsPrivate() {
-				ulaAddrs = append(ulaAddrs, s)
+				out.ula6 = append(out.ula6, s)
 			} else if ipNet.IP.IsGlobalUnicast() {
-				globalAddrs = append(globalAddrs, s)
+				out.global6 = append(out.global6, s)
 			}
 		}
 	}
-	return chooseInternalIP(privateAddrs, publicAddrs, ulaAddrs, globalAddrs)
+	return out
 }
 
 // chooseInternalIP picks the reported internal address: private IPv4, then
-// public IPv4, then IPv6 ULA, then global unicast IPv6.
+// public IPv4, then IPv6 ULA, then global unicast IPv6. Addresses are
+// collected by collectIfaceAddresses, which ignores container/VPN interfaces.
 func chooseInternalIP(privateAddrs, publicAddrs, ulaAddrs, globalAddrs []string) string {
 	for _, bucket := range [][]string{privateAddrs, publicAddrs, ulaAddrs, globalAddrs} {
 		if len(bucket) > 0 {
@@ -184,6 +195,31 @@ func chooseInternalIP(privateAddrs, publicAddrs, ulaAddrs, globalAddrs []string)
 		}
 	}
 	return ""
+}
+
+// chooseIPv6 returns every usable IPv6 address of the host, global unicast
+// first, then ULAs. Order inside each bucket is the kernel/system enumeration
+// order, which is the closest portable signal for "the address the OS prefers"
+// — sorting would destroy it. Duplicates are dropped while preserving order.
+//
+// All addresses are reported on purpose: multi-prefix and dual-uplink hosts
+// carry several globals, and privacy extensions add rotating temporary ones.
+// Picking a single one would show an arbitrary address that may not be the
+// reachable one; the panel instead renders the first as primary and keeps the
+// rest one click away.
+func chooseIPv6(ulaAddrs, globalAddrs []string) []string {
+	var out []string
+	seen := make(map[string]bool, len(globalAddrs)+len(ulaAddrs))
+	for _, bucket := range [][]string{globalAddrs, ulaAddrs} {
+		for _, ip := range bucket {
+			if ip == "" || seen[ip] {
+				continue
+			}
+			seen[ip] = true
+			out = append(out, ip)
+		}
+	}
+	return out
 }
 
 func is172Private(ip net.IP) bool {

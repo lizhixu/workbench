@@ -102,6 +102,14 @@ message RegisterRequest {
   // window). Empty means no outstanding redirect failure. The server
   // stores it on the host record so a failed move is visible in the panel.
   string redirect_failed_target = 16;
+  // ipv6_addrs lists every usable IPv6 address of the host, so the panel can
+  // show them all instead of silently picking one (multi-prefix / multi-NIC /
+  // privacy-extension hosts routinely carry several). Global unicast addresses
+  // come first in enumeration order, then ULAs as a fallback; link-local,
+  // loopback and multicast addresses are never included because they are
+  // segment-scoped. Empty when the host has no usable IPv6 address. Old agents
+  // leave it empty; the server then keeps whatever it stored.
+  repeated string ipv6_addrs = 17;
 }
 
 message RegisterResponse {

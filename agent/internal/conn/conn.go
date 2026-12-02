@@ -331,6 +331,7 @@ func (d *Dialer) connectOnce(ctx context.Context) error {
 		MemTotal:        hwInfo.MemTotal,
 		InternalIp:      hwInfo.InternalIP,
 		PublicIp:        hwInfo.PublicIP,
+		Ipv6Addrs:       hwInfo.IPv6Addrs,
 		Location:        hwInfo.Location,
 		ReconnectReason: reconnectReason,
 		// Report the address actually being dialed (after redirect) plus

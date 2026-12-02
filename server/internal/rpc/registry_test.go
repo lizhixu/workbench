@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -367,5 +368,27 @@ func TestLoadAgentsLegacyGroupMigration(t *testing.T) {
 	}
 	if strings.Contains(string(data), `"group":`) {
 		t.Fatalf("re-saved agents.json still carries legacy group key: %s", data)
+	}
+}
+
+// Register may be issued by agents of any vintage: a new agent reports its
+// IPv6 addresses, an old one sends none. The empty value must not wipe the
+// list stored by a previous (newer) registration.
+func TestApplyRegIPv6(t *testing.T) {
+	a := &Agent{}
+	reported := []string{"2408:8207:1234::1", "fd00::1"}
+	applyReg(a, &agentpb.RegisterRequest{Ipv6Addrs: reported})
+	if !slices.Equal(a.IPv6Addrs, reported) {
+		t.Fatalf("IPv6Addrs = %v, want %v", a.IPv6Addrs, reported)
+	}
+	// The registry must own its copy: later mutation of the request slice
+	// (or reuse of the pb message) must not leak into the stored record.
+	reported[0] = "2408:8207:1234::9"
+	if a.IPv6Addrs[0] != "2408:8207:1234::1" {
+		t.Fatalf("IPv6Addrs aliases the request slice: %v", a.IPv6Addrs)
+	}
+	applyReg(a, &agentpb.RegisterRequest{Hostname: "old-agent"})
+	if !slices.Equal(a.IPv6Addrs, []string{"2408:8207:1234::1", "fd00::1"}) {
+		t.Fatalf("IPv6Addrs = %v, an old agent must not clear the stored list", a.IPv6Addrs)
 	}
 }

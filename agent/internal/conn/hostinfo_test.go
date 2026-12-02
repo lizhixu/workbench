@@ -1,6 +1,9 @@
 package conn
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 // docker0's 172.17.0.1 is a valid private address, so the interface filter
 // must drop it. Otherwise installing Docker changes the IP the console shows.
@@ -37,8 +40,9 @@ func TestIsPrivateLAN(t *testing.T) {
 
 // The host must still report an address when its only interface carries a
 // public IP (a common single-NIC cloud VM).
-func TestGetInternalIPReturnsSomething(t *testing.T) {
-	if ip := getInternalIP(); ip == "" {
+func TestCollectIfaceAddressesReturnsSomething(t *testing.T) {
+	addrs := collectIfaceAddresses()
+	if chooseInternalIP(addrs.private4, addrs.public4, addrs.ula6, addrs.global6) == "" {
 		t.Skip("当前环境没有可用的非回环网卡，跳过")
 	}
 }
@@ -58,6 +62,27 @@ func TestChooseInternalIP(t *testing.T) {
 	for _, tc := range cases {
 		if got := chooseInternalIP(tc.private4, tc.public4, tc.ula6, tc.global6); got != tc.want {
 			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// 面板要能看到多 IPv6 主机的全部地址：全局单播排在 ULA 之前，去重且保留
+// 系统枚举顺序（第一条即主地址）。
+func TestChooseIPv6(t *testing.T) {
+	cases := []struct {
+		name    string
+		ula6    []string
+		global6 []string
+		want    []string
+	}{
+		{"globals before ULA", []string{"fd00::1"}, []string{"2408:8207:1234::1", "240e:abcd::2"}, []string{"2408:8207:1234::1", "240e:abcd::2", "fd00::1"}},
+		{"ULA only", []string{"fd00::1"}, nil, []string{"fd00::1"}},
+		{"dedupes while keeping order", []string{"fd00::1", "fd00::1"}, []string{"2408::1", "2408::1"}, []string{"2408::1", "fd00::1"}},
+		{"nothing returns nil", nil, nil, nil},
+	}
+	for _, tc := range cases {
+		if got := chooseIPv6(tc.ula6, tc.global6); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }

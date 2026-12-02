@@ -52,6 +52,9 @@ export interface Host {
   mem_total?: number
   internal_ip?: string
   public_ip?: string
+  // Every usable IPv6 address (global unicast first, then ULA); absent on
+  // hosts without IPv6 and on old agents.
+  ipv6_addrs?: string[]
   location?: string
   // Control-plane address this agent last reported dialing (after any
   // redirect), and the redirect target it last reported failing to

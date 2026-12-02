@@ -82,7 +82,10 @@ type HostDTO struct {
 	MemTotal   int64    `json:"mem_total"`
 	InternalIP string   `json:"internal_ip"`
 	PublicIP   string   `json:"public_ip"`
-	Location   string   `json:"location"`
+	// IPv6Addrs lists every usable IPv6 address (global unicast first, then
+	// ULA). Omitted for hosts without IPv6 and for old agents.
+	IPv6Addrs []string `json:"ipv6_addrs,omitempty"`
+	Location  string   `json:"location"`
 	// Control-plane address this agent last reported dialing, and the
 	// redirect target it last reported failing to reach (migration
 	// visibility; empty for old agents that never reported them).
@@ -3091,6 +3094,7 @@ func (h *handlers) toDTO(a *rpc.Agent) HostDTO {
 		MemTotal:             a.MemTotal,
 		InternalIP:           a.InternalIP,
 		PublicIP:             a.PublicIP,
+		IPv6Addrs:            a.IPv6Addrs,
 		Location:             a.Location,
 		ServerAddr:           a.ServerAddr,
 		RedirectFailedTarget: a.RedirectFailedTarget,
@@ -3208,6 +3212,7 @@ func toDTO(a *rpc.Agent) HostDTO {
 		MemTotal:             a.MemTotal,
 		InternalIP:           a.InternalIP,
 		PublicIP:             a.PublicIP,
+		IPv6Addrs:            a.IPv6Addrs,
 		Location:             a.Location,
 		ServerAddr:           a.ServerAddr,
 		RedirectFailedTarget: a.RedirectFailedTarget,

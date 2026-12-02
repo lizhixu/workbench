@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
-import { NButton, NIcon, NPopconfirm, NSpin, useMessage } from 'naive-ui'
+import { NButton, NIcon, NPopconfirm, NPopover, NSpin, useMessage } from 'naive-ui'
 import {
   PowerOutline,
   ChevronUpOutline,
@@ -8,6 +8,7 @@ import {
   ArrowUpCircleOutline,
   AlertCircleOutline,
   CheckmarkCircleOutline,
+  CopyOutline,
   RefreshOutline,
   CardOutline,
 } from '@vicons/ionicons5'
@@ -21,15 +22,20 @@ import { copyToClipboard } from '../../utils/clipboard'
 import { formatUpgradeStage } from '../../utils/upgrade'
 import { useAuthStore } from '../../stores/auth'
 
-const props = defineProps<{
-  host: Host
-  /**
-   * 规格区默认是否展开；不传则默认展开（主机详情内各页签共用展开态）。
-   * 外部跳转独立 /files/:id 页时传 false 默认收起，为文件列表留出可视空间；
-   * 用户手动点的展开/收起不受同一页签内状态切换影响。
-   */
-  defaultExpanded?: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    host: Host
+    /**
+     * 规格区默认是否展开；不传则默认展开（主机详情内各页签共用展开态）。
+     * 外部跳转独立 /files/:id 页时传 false 默认收起，为文件列表留出可视空间；
+     * 用户手动点的展开/收起不受同一页签内状态切换影响。
+     */
+    defaultExpanded?: boolean
+  }>(),
+  // 必须用 withDefaults 显式给 true：Boolean 类型 prop 缺省时 Vue 会补成
+  // false，`props.defaultExpanded ?? true` 拿到的是 false，横幅会默认收起。
+  { defaultExpanded: true },
+)
 const emit = defineEmits<{
   (e: 'refresh'): void
 }>()
@@ -37,9 +43,9 @@ const emit = defineEmits<{
 const message = useMessage()
 const auth = useAuthStore()
 const isAdmin = computed(() => auth.role === 'admin')
-const expanded = ref(props.defaultExpanded ?? true)
+const expanded = ref(props.defaultExpanded)
 watch(
-  () => props.defaultExpanded ?? true,
+  () => props.defaultExpanded,
   (v) => { expanded.value = v },
 )
 const powering = ref(false)
@@ -180,6 +186,36 @@ async function copyIp() {
   const ok = await copyToClipboard(text)
   if (ok) {
     message.success(`已复制 IP 地址 (${text}) 到剪贴板`)
+  } else {
+    message.error('复制失败，请手动选中复制')
+  }
+}
+
+// 主机上报的全部 IPv6（全局单播在前、ULA 在后）。多前缀 / 多网卡 / 开启隐私
+// 扩展的机器会有多个地址：首条作主地址展示，其余收进「共 N 个」浮层逐条复制，
+// 不再像单地址方案那样把其余地址静默丢掉。IPv6-only 主机的 internal_ip /
+// public_ip 本身就是其中之一，去重后不重复展示。
+const ipv6Addrs = computed(() => {
+  const norm = (v?: string) => (v || '').trim()
+  const internal = norm(props.host.internal_ip)
+  const pub = norm(props.host.public_ip)
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of props.host.ipv6_addrs || []) {
+    const addr = norm(raw)
+    if (!addr || seen.has(addr) || addr === internal || addr === pub) continue
+    seen.add(addr)
+    out.push(addr)
+  }
+  return out
+})
+const ipv6Primary = computed(() => ipv6Addrs.value[0] || '')
+
+async function copyIpv6(addr: string) {
+  if (!addr) return
+  const ok = await copyToClipboard(addr)
+  if (ok) {
+    message.success(`已复制 IPv6 地址 (${addr}) 到剪贴板`)
   } else {
     message.error('复制失败，请手动选中复制')
   }
@@ -342,6 +378,40 @@ const expiryTooltip = computed(() => {
             >
               {{ ipDisplay }}
             </span>
+          </div>
+          <div v-if="ipv6Primary" class="spec-row">
+            <span class="spec-label">IPv6</span>
+            <span
+              class="spec-value mono-font copyable-ip is-clickable ipv6-value"
+              :title="`${ipv6Primary}（点击复制）`"
+              @click="copyIpv6(ipv6Primary)"
+            >
+              {{ ipv6Primary }}
+            </span>
+            <NPopover
+              v-if="ipv6Addrs.length > 1"
+              trigger="click"
+              placement="bottom-start"
+              :show-arrow="false"
+            >
+              <template #trigger>
+                <button class="ipv6-more" :title="`该主机共 ${ipv6Addrs.length} 个 IPv6 地址，点击查看`">
+                  共 {{ ipv6Addrs.length }} 个
+                </button>
+              </template>
+              <div class="ipv6-list">
+                <div
+                  v-for="addr in ipv6Addrs"
+                  :key="addr"
+                  class="ipv6-list-item"
+                  :title="`点击复制 ${addr}`"
+                  @click="copyIpv6(addr)"
+                >
+                  <span class="mono-font">{{ addr }}</span>
+                  <NIcon size="13"><CopyOutline /></NIcon>
+                </div>
+              </div>
+            </NPopover>
           </div>
           <div class="spec-row">
             <span class="spec-label">异地组网</span>
@@ -595,6 +665,10 @@ const expiryTooltip = computed(() => {
     font-size: 13px;
     flex: 1;
     justify-content: center;
+    // 列数较多（IP / IPv6 / 组网 / 回连 / CPU / 内存 / Agent / 分组）且侧栏
+    // 占掉宽度时，按列整体换行，避免把内容压成竖排或挤出横幅右侧按钮。
+    flex-wrap: wrap;
+    row-gap: 6px;
 
     .spec-column {
       display: flex;
@@ -620,6 +694,15 @@ const expiryTooltip = computed(() => {
 
         &.mono-font {
           font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        }
+
+        // IPv6 最长 39 字符，不截断会把规格区顶宽；完整值放 title，点击复制全文。
+        &.ipv6-value {
+          display: inline-block;
+          max-width: 190px;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          vertical-align: bottom;
         }
 
         &.copyable-ip.is-clickable {
@@ -652,6 +735,22 @@ const expiryTooltip = computed(() => {
         }
       }
 
+      // 「共 N 个」入口：多 IPv6 时展开浮层逐条复制
+      .ipv6-more {
+        border: none;
+        background: transparent;
+        color: #6366f1;
+        font-size: 11px;
+        padding: 0;
+        margin-left: -4px;
+        cursor: pointer;
+        white-space: nowrap;
+
+        &:hover {
+          text-decoration: underline;
+        }
+      }
+
       .agent-version-wrap {
         display: flex;
         align-items: center;
@@ -666,6 +765,9 @@ const expiryTooltip = computed(() => {
           color: #6366f1;
           font-size: 11px;
           font-weight: 500;
+          // 窄屏（~1200px）下规格区被压缩时，「已是最新」曾被拆成竖排单字；
+          // 徽标保持单行，宁可让规格区整体收紧/换行，也不要竖排。
+          white-space: nowrap;
 
           &.is-error {
             background: rgba(239, 68, 68, 0.12);
@@ -826,7 +928,53 @@ const expiryTooltip = computed(() => {
   }
 }
 
+/* IPv6 多地址浮层：Popover 内容被 teleport 到 body，样式必须写在顶层，
+   不能嵌在 .host-header-banner 下（后代选择器在浮层里匹配不到）。 */
+.ipv6-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-width: 460px;
+}
+
+.ipv6-list-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 5px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  color: var(--text-primary);
+
+  .mono-font {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    word-break: break-all;
+  }
+
+  &:hover {
+    background-color: var(--bg-hover);
+    color: #6366f1;
+  }
+}
+
 /* ===================== 移动端适配 ===================== */
+/* 1280 及以下：规格区加上 IPv6 行后内容变宽，收紧列间距并提前截断 IPv6，
+   尽量减少规格列换行（换行本身由 .host-specs-grid 的 flex-wrap 兜底）。 */
+@media (max-width: 1280px) {
+  .host-header-banner {
+    .host-specs-grid {
+      gap: 18px;
+
+      .spec-row .spec-value.ipv6-value {
+        max-width: 150px;
+      }
+    }
+  }
+}
+
+
 @media (max-width: 1024px) {
   .host-header-banner {
     .host-specs-grid {

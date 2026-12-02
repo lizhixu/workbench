@@ -44,6 +44,7 @@ type persistedAgent struct {
 	MemTotal   int64    `json:"mem_total"`
 	InternalIP string   `json:"internal_ip"`
 	PublicIP   string   `json:"public_ip"`
+	IPv6Addrs  []string `json:"ipv6_addrs,omitempty"`
 	Location   string   `json:"location"`
 	// Optional billing & traffic quota configurations
 	Price           float64           `json:"price,omitempty"`
@@ -123,7 +124,12 @@ type Agent struct {
 	MemTotal   int64
 	InternalIP string
 	PublicIP   string
-	Location   string
+	// IPv6Addrs lists every usable IPv6 address the host reported (global
+	// unicast first, then ULAs). Kept as a list because multi-prefix and
+	// privacy-extension hosts legitimately carry several; empty for hosts
+	// without IPv6 and for agents older than the field.
+	IPv6Addrs []string
+	Location  string
 	// Optional billing & traffic quota configurations
 	Price           float64
 	Currency        string
@@ -277,36 +283,37 @@ func (r *Registry) loadAgents() error {
 	defer r.mu.Unlock()
 	for id, p := range raw {
 		a := &Agent{
-			ID:              id,
-			Hostname:        p.Hostname,
-			OS:              p.OS,
-			Arch:            p.Arch,
-			Distro:          p.Distro,
-			Version:         p.Version,
-			Status:          "offline",
-			Registered:      p.Registered,
-			Groups:          migratePersistedGroups(p),
-			Tags:            p.Tags,
-			Uptime:          p.Uptime,
-			CPUCores:        p.CPUCores,
-			MemTotal:        p.MemTotal,
-			InternalIP:      p.InternalIP,
-			PublicIP:        p.PublicIP,
-			Location:        p.Location,
-			Price:           p.Price,
-			Currency:        p.Currency,
-			BillingCycle:    p.BillingCycle,
-			ExpiresAt:       p.ExpiresAt,
-			AutoRenewal:     p.AutoRenewal,
-			TrafficLimitGB:  p.TrafficLimitGB,
-			TrafficCalcType: p.TrafficCalcType,
-			TrafficResetDay: p.TrafficResetDay,
-			RenewalURL:      p.RenewalURL,
-			ProbeEnabled:    p.ProbeEnabled,
-			ProbeTargets:    p.ProbeTargets,
-			Notes:           p.Notes,
-			AuthToken:       p.AuthToken,
-			ServerAddr:      p.ServerAddr,
+			ID:                   id,
+			Hostname:             p.Hostname,
+			OS:                   p.OS,
+			Arch:                 p.Arch,
+			Distro:               p.Distro,
+			Version:              p.Version,
+			Status:               "offline",
+			Registered:           p.Registered,
+			Groups:               migratePersistedGroups(p),
+			Tags:                 p.Tags,
+			Uptime:               p.Uptime,
+			CPUCores:             p.CPUCores,
+			MemTotal:             p.MemTotal,
+			InternalIP:           p.InternalIP,
+			PublicIP:             p.PublicIP,
+			IPv6Addrs:            p.IPv6Addrs,
+			Location:             p.Location,
+			Price:                p.Price,
+			Currency:             p.Currency,
+			BillingCycle:         p.BillingCycle,
+			ExpiresAt:            p.ExpiresAt,
+			AutoRenewal:          p.AutoRenewal,
+			TrafficLimitGB:       p.TrafficLimitGB,
+			TrafficCalcType:      p.TrafficCalcType,
+			TrafficResetDay:      p.TrafficResetDay,
+			RenewalURL:           p.RenewalURL,
+			ProbeEnabled:         p.ProbeEnabled,
+			ProbeTargets:         p.ProbeTargets,
+			Notes:                p.Notes,
+			AuthToken:            p.AuthToken,
+			ServerAddr:           p.ServerAddr,
 			RedirectFailedTarget: p.RedirectFailedTarget,
 		}
 		if a.Tags == nil {
@@ -329,34 +336,35 @@ func (r *Registry) persistAgentsLocked() error {
 	raw := make(map[string]persistedAgent, len(r.agents))
 	for id, a := range r.agents {
 		raw[id] = persistedAgent{
-			Hostname:        a.Hostname,
-			OS:              a.OS,
-			Arch:            a.Arch,
-			Distro:          a.Distro,
-			Version:         a.Version,
-			Registered:      a.Registered,
-			Groups:          a.Groups,
-			Tags:            a.Tags,
-			Uptime:          a.Uptime,
-			CPUCores:        a.CPUCores,
-			MemTotal:        a.MemTotal,
-			InternalIP:      a.InternalIP,
-			PublicIP:        a.PublicIP,
-			Location:        a.Location,
-			Price:           a.Price,
-			Currency:        a.Currency,
-			BillingCycle:    a.BillingCycle,
-			ExpiresAt:       a.ExpiresAt,
-			AutoRenewal:     a.AutoRenewal,
-			TrafficLimitGB:  a.TrafficLimitGB,
-			TrafficCalcType: a.TrafficCalcType,
-			TrafficResetDay: a.TrafficResetDay,
-			RenewalURL:      a.RenewalURL,
-			ProbeEnabled:    a.ProbeEnabled,
-			ProbeTargets:    a.ProbeTargets,
-			Notes:           a.Notes,
-			AuthToken:       a.AuthToken,
-			ServerAddr:      a.ServerAddr,
+			Hostname:             a.Hostname,
+			OS:                   a.OS,
+			Arch:                 a.Arch,
+			Distro:               a.Distro,
+			Version:              a.Version,
+			Registered:           a.Registered,
+			Groups:               a.Groups,
+			Tags:                 a.Tags,
+			Uptime:               a.Uptime,
+			CPUCores:             a.CPUCores,
+			MemTotal:             a.MemTotal,
+			InternalIP:           a.InternalIP,
+			PublicIP:             a.PublicIP,
+			IPv6Addrs:            a.IPv6Addrs,
+			Location:             a.Location,
+			Price:                a.Price,
+			Currency:             a.Currency,
+			BillingCycle:         a.BillingCycle,
+			ExpiresAt:            a.ExpiresAt,
+			AutoRenewal:          a.AutoRenewal,
+			TrafficLimitGB:       a.TrafficLimitGB,
+			TrafficCalcType:      a.TrafficCalcType,
+			TrafficResetDay:      a.TrafficResetDay,
+			RenewalURL:           a.RenewalURL,
+			ProbeEnabled:         a.ProbeEnabled,
+			ProbeTargets:         a.ProbeTargets,
+			Notes:                a.Notes,
+			AuthToken:            a.AuthToken,
+			ServerAddr:           a.ServerAddr,
 			RedirectFailedTarget: a.RedirectFailedTarget,
 		}
 	}
@@ -566,6 +574,11 @@ func applyReg(a *Agent, req *agentpb.RegisterRequest) {
 	}
 	if v := req.GetPublicIp(); v != "" {
 		a.PublicIP = v
+	}
+	// Only overwrite when reported: old agents never send ipv6_addrs and must
+	// not wipe the list a newer agent stored before.
+	if v := req.GetIpv6Addrs(); len(v) > 0 {
+		a.IPv6Addrs = append([]string(nil), v...)
 	}
 	if v := req.GetLocation(); v != "" {
 		a.Location = v

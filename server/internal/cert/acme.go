@@ -1050,6 +1050,12 @@ func (a *acmeClient) pollAuthorizationWithTimeout(authzURL string, accountKey cr
 				for _, ch := range st.Challenges {
 					if len(ch.Error) > 0 {
 						chalErr = fmt.Sprintf(" (%s: %s)", ch.Type, string(ch.Error))
+						// 502 从临时 HTTP-01 转发 vhost 回来，说明应用主机的
+						// Nginx 没能从控制端拿到响应，光看 CA 的 problem JSON
+						// 只会看到「No response」+ 502，排查方向无从下手。
+						if ch.Type == "http-01" && strings.Contains(string(ch.Error), "status code 502") {
+							chalErr += "；502 = 应用主机的临时转发 vhost 访问控制端失败：请确认控制端对外地址的协议/端口/证书与面板实际监听一致、应用主机能连通该地址，且安全入口与域名限制放行 /.well-known/acme-challenge/"
+						}
 						break
 					}
 				}

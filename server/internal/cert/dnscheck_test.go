@@ -412,6 +412,15 @@ func stubSystemTXTLookup(t *testing.T, fn func(context.Context, string) ([]strin
 	t.Cleanup(func() { systemTXTLookup = old })
 }
 
+// stubPublicTXTServer replaces the public recursive resolver seam used by the
+// stage-2 external-view cross-check.
+func stubPublicTXTServer(t *testing.T, fn func(context.Context, string, string) ([]string, error)) {
+	t.Helper()
+	old := queryPublicTXTServer
+	queryPublicTXTServer = fn
+	t.Cleanup(func() { queryPublicTXTServer = old })
+}
+
 // TestLookupAuthoritativeTXTQuorum pins the majority rule: a single synced
 // node must not pass the check (the ZeroSSL failure — one of 16 NS had the
 // value after 3 seconds while the rest of the cluster had not converged),
@@ -629,9 +638,11 @@ func TestLookupAuthoritativeTXTResolverFallback(t *testing.T) {
 }
 
 // TestVerifyDNSTXTPropagationPublicCheck pins stage 2: after the
-// authoritative quorum passes, the value must also be visible through the
-// system resolver before success is reported; and when stage 1 already
-// passed via the system resolver, stage 2 is skipped as redundant.
+// authoritative quorum passes, the value must also be visible on a public
+// recursive resolver before success is reported; the host's own stub resolver
+// never substitutes for that external view; and when no public resolver is
+// reachable at all the issuance proceeds with a warning instead of burning the
+// whole budget on an unverifiable check.
 func TestVerifyDNSTXTPropagationPublicCheck(t *testing.T) {
 	fqdn := "_acme-challenge.example.com"
 	want := "want-val"
@@ -660,7 +671,7 @@ func TestVerifyDNSTXTPropagationPublicCheck(t *testing.T) {
 	}
 	joinLines := func(lines *[]string) string { return strings.Join(*lines, "\n") }
 
-	// Quorum passes (one stubbed NS) and the public view sees it: success,
+	// Quorum passes (one stubbed NS) and a public resolver sees it: success,
 	// with the cross-check logged.
 	discoverAuthoritativeNS = func(context.Context, time.Duration, string) ([]string, error) {
 		return []string{"ns1:53"}, nil
@@ -668,33 +679,63 @@ func TestVerifyDNSTXTPropagationPublicCheck(t *testing.T) {
 	stubNSTransport(t, func(context.Context, string, string) ([]string, error) {
 		return []string{want}, nil
 	})
-	stubSystemTXTLookup(t, func(context.Context, string) ([]string, error) {
+	stubPublicTXTServer(t, func(context.Context, string, string) ([]string, error) {
 		return []string{want}, nil
 	})
 	lines, logf := collectLogs()
 	if err := verifyDNSTXTPropagation(context.Background(), logf, fqdn, want); err != nil {
 		t.Fatalf("quorum + public view: unexpected error: %v", err)
 	}
-	if !strings.Contains(joinLines(lines), "公共解析器已见") {
+	if !strings.Contains(joinLines(lines), "公共解析器") || !strings.Contains(joinLines(lines), "已见 TXT 记录") {
 		t.Errorf("logs = %v, want the public cross-check line", *lines)
 	}
 
-	// Quorum passes but the public view never sees it: a timeout naming
-	// the public view, not the authoritative NS.
+	// Quorum passes and the system resolver sees the record, but public
+	// resolvers answer without it: the stub resolver must NOT substitute for
+	// the external view — this is the systemd-resolved NXDOMAIN-cache trap.
+	stubPublicTXTServer(t, func(context.Context, string, string) ([]string, error) {
+		return nil, nil
+	})
 	stubSystemTXTLookup(t, func(context.Context, string) ([]string, error) {
-		return nil, errors.New("resolver down")
+		return []string{want}, nil
 	})
 	lines, logf = collectLogs()
 	err := verifyDNSTXTPropagation(context.Background(), logf, fqdn, want)
 	if err == nil {
-		t.Fatal("public view missing: expected timeout error")
+		t.Fatal("public view missing: expected timeout error even though the stub resolver sees the record")
 	}
 	if !strings.Contains(err.Error(), "公共解析器") || !strings.Contains(err.Error(), "可应答权威 NS") {
 		t.Errorf("error = %q, want the public-view timeout naming the quorum", err.Error())
 	}
 
+	// No public resolver reachable at all: warn and proceed (the CA runs its
+	// own validation; blocking here only turns an egress restriction into a
+	// failed renewal).
+	stubPublicTXTServer(t, func(context.Context, string, string) ([]string, error) {
+		return nil, errors.New("i/o timeout")
+	})
+	lines, logf = collectLogs()
+	if err := verifyDNSTXTPropagation(context.Background(), logf, fqdn, want); err != nil {
+		t.Fatalf("unreachable public resolvers: unexpected error: %v", err)
+	}
+	if !strings.Contains(joinLines(lines), "公共解析器全部不可达") {
+		t.Errorf("logs = %v, want the unreachable-resolver warning", *lines)
+	}
+
+	// A DNS-level NXDOMAIN from every public resolver is an answer, not an
+	// unreachable network: the record is genuinely invisible to the external
+	// view, so the check must still fail (proceeding here would notify the CA
+	// on no evidence at all).
+	stubPublicTXTServer(t, func(context.Context, string, string) ([]string, error) {
+		return nil, &dnsRcodeError{code: 3}
+	})
+	lines, logf = collectLogs()
+	if err := verifyDNSTXTPropagation(context.Background(), logf, fqdn, want); err == nil {
+		t.Fatal("public resolvers NXDOMAIN: expected timeout error, got success")
+	}
+
 	// Stage 1 passed via the system resolver itself (no NS discovered):
-	// stage 2 is the same view, so it is skipped.
+	// stage 2 would be the same view, so it is skipped.
 	discoverAuthoritativeNS = func(context.Context, time.Duration, string) ([]string, error) {
 		return nil, errors.New("no NS discovered")
 	}
@@ -716,9 +757,9 @@ func TestVerifyDNSTXTPropagationPublicCheck(t *testing.T) {
 // freezing on whichever attempt came first.
 func TestBetterAttempt(t *testing.T) {
 	cases := []struct {
-		name                                string
+		name                                 string
 		hits, answered, bestHits, bestAnswer int
-		want                                bool
+		want                                 bool
 	}{
 		{"命中更多则更优", 2, 3, 1, 9, true},
 		{"命中相同但可应答更多", 1, 5, 1, 3, true},

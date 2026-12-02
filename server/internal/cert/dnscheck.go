@@ -19,9 +19,9 @@ import (
 // across nodes for minutes, and the queried NS IP set can include late or
 // filtered nodes — hitting i/o timeouts one poll at a time). The check
 // therefore requires a strict majority of the discovered NS addresses to
-// serve the value, and then cross-checks it through the system resolver
-// (the external recursive view the CA sees), before the CA is notified; a
-// single synced node no longer passes.
+// serve the value, and then cross-checks it against public recursive
+// resolvers (the external view the CA sees; never the host's stub resolver),
+// before the CA is notified; a single synced node no longer passes.
 var dns01PropagationCheckTimeout = 600 * time.Second
 
 // dns01PropagationCheckInterval is the polling interval between propagation checks.
@@ -49,11 +49,13 @@ var dns01QueryTimeout = 3 * time.Second
 // real DNS nameservers.
 var dns01AuthoritativeCheck = verifyDNSTXTPropagation
 
-// systemTXTLookup is the system-resolver TXT lookup behind both the
-// authoritative check's fallback and the public-resolver cross-check. It
-// reads net.DefaultResolver at call time (not a bound method value) so
-// tests that replace the resolver still take effect, and so tests can stub
-// it outright.
+// systemTXTLookup is the system-resolver TXT lookup used only as the
+// authoritative check's fallback (no NS discovered, or the queried NS return
+// no TXT at all — CNAME delegation). Stage 2 does NOT use it: a stub resolver
+// like systemd-resolved serves a cached NXDOMAIN that outlives propagation and
+// would false-fail a converged record. It reads net.DefaultResolver at call
+// time (not a bound method value) so tests that replace the resolver still
+// take effect, and so tests can stub it outright.
 var systemTXTLookup = func(ctx context.Context, fqdn string) ([]string, error) {
 	return net.DefaultResolver.LookupTXT(ctx, fqdn)
 }
@@ -64,6 +66,33 @@ var systemTXTLookup = func(ctx context.Context, fqdn string) ([]string, error) {
 // show up in the public view, and a longer wait would only burn the shared
 // propagation budget on a broken host resolver.
 var dns01PublicCheckTimeout = 3 * time.Minute
+
+// dns01PublicResolvers are the recursive resolvers queried directly for the
+// stage-2 external-view cross-check, in priority order. Google DNS comes first
+// because Google Trust Services (and several other CAs) validate through its
+// own resolvers, so a record visible there is the closest proxy for what the
+// CA will see; AliDNS / DNSPod / 114DNS cover hosts whose egress filters
+// 8.8.8.8.
+//
+// The host's own stub resolver (systemd-resolved's 127.0.0.53, dnsmasq, a
+// provider's internal DNS) is deliberately never used for this stage: it
+// caches the NXDOMAIN it returned before the provider wrote the record, so the
+// negative answer outlives DNS propagation (systemd-resolved keeps it up to
+// the SOA TTL) and made a fully propagated record look missing — a renewal
+// then waited out the whole stage-2 budget and failed while 6/6 authoritative
+// NS already served the value.
+var dns01PublicResolvers = []string{"8.8.8.8:53", "1.1.1.1:53", "223.5.5.5:53", "119.29.29.29:53", "114.114.114.114:53"}
+
+// dns01PublicQueryTimeout bounds one UDP query to a public resolver. Separate
+// from dns01QueryTimeout so the five-resolver sweep in a single attempt stays
+// inside the attempt budget even when several resolvers are filtered.
+var dns01PublicQueryTimeout = 1200 * time.Millisecond
+
+// queryPublicTXTServer queries one public recursive resolver for TXT records
+// (recursion desired). A variable so tests can stub the external view.
+var queryPublicTXTServer = func(ctx context.Context, serverAddr, fqdn string) ([]string, error) {
+	return queryRecursiveTXTServer(ctx, serverAddr, fqdn)
+}
 
 // discoverAuthoritativeNS resolves the authoritative nameserver addresses
 // for a zone. It is a package-level variable so tests can point the
@@ -157,6 +186,15 @@ func readDNSName(msg []byte, offset int) (string, int, error) {
 	return strings.Join(labels, "."), nextOffset, nil
 }
 
+// dnsRcodeError is a DNS-level negative answer: the server replied, but with a
+// non-zero RCODE (3 = NXDOMAIN, 2 = SERVFAIL, 5 = REFUSED). It is a response,
+// not a transport failure — callers must not treat it as "resolver
+// unreachable", or a worldwide NXDOMAIN would look like a blocked network and
+// let the stage-2 cross-check pass without any external evidence.
+type dnsRcodeError struct{ code int }
+
+func (e *dnsRcodeError) Error() string { return fmt.Sprintf("DNS error RCODE %d", e.code) }
+
 // parseDNSTXTResponse parses a raw DNS response and returns all TXT record strings found in the answer section.
 func parseDNSTXTResponse(msg []byte, expectedID uint16) ([]string, error) {
 	if len(msg) < 12 {
@@ -172,7 +210,7 @@ func parseDNSTXTResponse(msg []byte, expectedID uint16) ([]string, error) {
 	}
 	rcode := flags & 0x000F
 	if rcode != 0 {
-		return nil, fmt.Errorf("DNS error RCODE %d", rcode)
+		return nil, &dnsRcodeError{code: int(rcode)}
 	}
 
 	qdCount := int(binary.BigEndian.Uint16(msg[4:6]))
@@ -236,25 +274,37 @@ func parseDNSTXTResponse(msg []byte, expectedID uint16) ([]string, error) {
 	return txts, nil
 }
 
-// queryAuthoritativeServer queries a single DNS server over UDP for the TXT records of fqdn.
+// queryAuthoritativeServer queries a single authoritative nameserver over UDP
+// for the TXT records of fqdn (recursion not desired).
 func queryAuthoritativeServer(ctx context.Context, serverAddr, fqdn string) ([]string, error) {
-	req, id, err := buildDNSQuery(fqdn, false)
+	return queryTXTServer(ctx, serverAddr, fqdn, false, dns01QueryTimeout)
+}
+
+// queryRecursiveTXTServer queries a single recursive resolver over UDP with the
+// recursion-desired bit set (the public-resolver stage-2 check).
+func queryRecursiveTXTServer(ctx context.Context, serverAddr, fqdn string) ([]string, error) {
+	return queryTXTServer(ctx, serverAddr, fqdn, true, dns01PublicQueryTimeout)
+}
+
+// queryTXTServer is the shared RFC 1035 TXT query transport.
+func queryTXTServer(ctx context.Context, serverAddr, fqdn string, recursionDesired bool, queryTimeout time.Duration) ([]string, error) {
+	req, id, err := buildDNSQuery(fqdn, recursionDesired)
 	if err != nil {
 		return nil, err
 	}
 
-	d := net.Dialer{Timeout: dns01QueryTimeout}
+	d := net.Dialer{Timeout: queryTimeout}
 	conn, err := d.DialContext(ctx, "udp", serverAddr)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
 
-	// One query costs at most dns01QueryTimeout — never the caller's whole
+	// One query costs at most queryTimeout — never the caller's whole
 	// remaining budget. Setting the connection deadline straight to the
 	// context deadline let a single dropped UDP reply stall the entire
 	// propagation window with no polling in between.
-	readDeadline := time.Now().Add(dns01QueryTimeout)
+	readDeadline := time.Now().Add(queryTimeout)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(readDeadline) {
 		readDeadline = ctxDeadline
 	}
@@ -700,12 +750,18 @@ func verifyDNSTXTPropagation(ctx context.Context, logf func(format string, args 
 }
 
 // verifyPublicTXTPropagation is the second stage of the propagation check:
-// after the authoritative quorum passes, the TXT value must also be visible
-// through the system resolver (the external, recursive view the CA sees)
-// before the CA is notified. It polls within the shared propagation
-// deadline, capped by dns01PublicCheckTimeout, and returns a diagnostic
-// that names the public view explicitly so it is never confused with an
-// authoritative-NS timeout.
+// after the authoritative quorum passes, the TXT value must also be visible on
+// at least one public recursive resolver (the external view the CA sees)
+// before the CA is notified. Resolvers are queried directly over UDP
+// (dns01PublicResolvers); the host's stub resolver is never used, because it
+// serves a cached NXDOMAIN that outlives the provider's write (see the
+// dns01PublicResolvers comment).
+//
+// When no public resolver is reachable at all (egress filtered, offline
+// resolver ports), the check logs a warning and lets the issuance proceed:
+// the authoritative quorum is already proven, the CA performs its own
+// validation, and blocking for three minutes on an unverifiable external view
+// only turned a network restriction into a failed renewal.
 func verifyPublicTXTPropagation(ctx context.Context, logf func(format string, args ...any), fqdn, want string, deadline time.Time, quorumHits, quorumTotal int) error {
 	start := time.Now()
 	stageDeadline := deadline
@@ -713,6 +769,7 @@ func verifyPublicTXTPropagation(ctx context.Context, logf func(format string, ar
 		stageDeadline = cap
 	}
 	detail := "尚未探测"
+	anyAnswered := false
 	timeoutErr := func() error {
 		quorumClause := "已在系统解析器生效"
 		if quorumTotal > 0 {
@@ -724,26 +781,26 @@ func verifyPublicTXTPropagation(ctx context.Context, logf func(format string, ar
 	elapsed := time.Duration(0)
 	for {
 		if !time.Now().Before(stageDeadline) {
-			return timeoutErr()
-		}
-		lookupCtx, cancel := context.WithTimeout(ctx, dns01AttemptTimeout)
-		txts, err := systemTXTLookup(lookupCtx, fqdn)
-		cancel()
-		if err == nil {
-			seen := false
-			for _, t := range txts {
-				if t == want {
-					seen = true
-					break
-				}
-			}
-			if seen {
-				logf("公共解析器已见 TXT 记录，外部视角确认")
+			if !anyAnswered {
+				logf("公共解析器全部不可达（最后一次: %s），跳过外部视角复核，直接通知 CA", detail)
 				return nil
 			}
-			detail = "公共解析器已应答但尚未返回该 TXT 记录"
+			return timeoutErr()
+		}
+		answered, seenBy, lastErr := queryPublicResolvers(ctx, fqdn, want)
+		if answered > 0 {
+			anyAnswered = true
+		}
+		if seenBy != "" {
+			logf("公共解析器 %s 已见 TXT 记录（%d/%d 个可达解析器应答），外部视角确认", seenBy, answered, len(dns01PublicResolvers))
+			return nil
+		}
+		if answered > 0 {
+			detail = fmt.Sprintf("公共解析器已应答（%d/%d 个可达）但尚未返回该 TXT 记录", answered, len(dns01PublicResolvers))
+		} else if lastErr != nil {
+			detail = fmt.Sprintf("公共解析器查询失败: %v", lastErr)
 		} else {
-			detail = fmt.Sprintf("公共解析器查询失败: %v", err)
+			detail = "公共解析器不可达"
 		}
 		logf("公共解析器未见记录（%s），继续等待...", detail)
 
@@ -761,4 +818,33 @@ func verifyPublicTXTPropagation(ctx context.Context, logf func(format string, ar
 		}
 		elapsed = time.Since(start)
 	}
+}
+
+// queryPublicResolvers asks every configured public resolver for the TXT
+// records of fqdn and reports how many answered, which one served want (empty
+// when none did), and the last transport error. It stops at the first
+// resolver that serves want. A DNS-level error RCODE counts as an answer (the
+// resolver is reachable, the record simply is not there).
+func queryPublicResolvers(ctx context.Context, fqdn, want string) (answered int, seenBy string, lastErr error) {
+	for _, server := range dns01PublicResolvers {
+		if ctx.Err() != nil {
+			break
+		}
+		txts, err := queryPublicTXTServer(ctx, server, fqdn)
+		if err != nil {
+			var rcodeErr *dnsRcodeError
+			if errors.As(err, &rcodeErr) {
+				answered++
+			}
+			lastErr = err
+			continue
+		}
+		answered++
+		for _, t := range txts {
+			if t == want {
+				return answered, server, nil
+			}
+		}
+	}
+	return answered, "", lastErr
 }

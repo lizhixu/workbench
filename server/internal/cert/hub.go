@@ -895,7 +895,11 @@ func (h *Hub) markIssueFailed(id, msg string) {
 func (h *Hub) issueACME(acc *ACMEAccount, identifiers []string, ch ChallengePreference, clog *certLogger, fwd *HTTP01ForwardSpec) (certPEM, keyPEM []byte, notBefore, notAfter time.Time, issuer string, err error) {
 	if clog != nil {
 		clog.Logf("准备账户", "使用 ACME 账户 %q (%s), 目标标识符: %s", acc.Name, acc.Email, strings.Join(identifiers, ", "))
-		clog.Logf("挑战选择", "首选验证机制: %s", string(ch))
+		prefLabel := ch.Label()
+		if !ch.Valid() {
+			prefLabel = fmt.Sprintf("未知(%q)", string(ch))
+		}
+		clog.Logf("挑战选择", "首选验证机制: %s", prefLabel)
 		if fwd != nil {
 			clog.Logf("挑战选择", "HTTP-01 将经域名服务主机（反代 Nginx）转发回控制端验证，签发期间临时下发转发 vhost")
 		}

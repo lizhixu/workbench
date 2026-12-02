@@ -1158,10 +1158,14 @@ func TestBuildAcmeForwardVhost(t *testing.T) {
 		"server_name api.example.com www.example.com;",
 		"location ^~ /.well-known/acme-challenge/",
 		"proxy_pass https://panel.example.com;",
+		"proxy_set_header Host $proxy_host;",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("vhost missing %q:\n%s", want, got)
 		}
+	}
+	if strings.Contains(got, "proxy_set_header Host $host;") {
+		t.Error("challenge location must forward $proxy_host instead of $host to avoid SNI/Host mismatch")
 	}
 	if strings.Contains(got, "proxy_pass https://panel.example.com/;") {
 		t.Error("proxy_pass must not carry a URI part, or the challenge path would be rewritten")
@@ -1416,5 +1420,47 @@ func TestValidatePendingIssueBeforeApply(t *testing.T) {
 	}
 	if perr := ph.validatePendingIssue(proxyBindReq{}); perr != nil {
 		t.Errorf("empty challenge means auto and must not be rejected: %+v", perr)
+	}
+}
+
+func TestServingHostsForDomainsMultiHostAndWildcardSkip(t *testing.T) {
+	store := newTestStore(t)
+	for _, a := range []*Application{
+		{ID: "a1", Name: "one", HostID: "h_app1", ProxyMode: "local", ProxyDomains: []DomainBinding{{Domain: "a.example.com"}}},
+		{ID: "a2", Name: "two", HostID: "h_app2", ProxyMode: "gateway", ProxyGatewayHostID: "h_gw", ProxyDomains: []DomainBinding{{Domain: "b.example.com"}}},
+	} {
+		if err := store.PutApp(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ph := NewProxyHandler(nil, store, nil)
+	got := ph.ServingHostsForDomains([]string{"*.example.com", "a.example.com", "b.example.com"})
+	if len(got) != 2 {
+		t.Fatalf("ServingHostsForDomains len = %d, want 2 (%v)", len(got), got)
+	}
+	if len(got["h_app1"]) != 1 || got["h_app1"][0] != "a.example.com" {
+		t.Errorf("h_app1 domains = %v", got["h_app1"])
+	}
+	if len(got["h_gw"]) != 1 || got["h_gw"][0] != "b.example.com" {
+		t.Errorf("h_gw domains = %v", got["h_gw"])
+	}
+	// Wildcard-only input yields nothing for HTTP-01 forwarding.
+	if gotWild := ph.ServingHostsForDomains([]string{"*.example.com"}); len(gotWild) != 0 {
+		t.Errorf("wildcard-only must yield empty map, got %v", gotWild)
+	}
+	phWithReg := NewProxyHandler(rpc.NewRegistry(t.TempDir(), nil), store, nil)
+	// InstallHTTP01Forward rejects wildcard-only after filtering.
+	if _, err := phWithReg.InstallHTTP01Forward("h_app1", "https://panel.example.com", []string{"*.example.com"}); err == nil || !strings.Contains(err.Error(), "非通配符") {
+		t.Errorf("InstallHTTP01Forward(wildcard-only) err = %v", err)
+	}
+}
+
+func TestRepushAppCertsKicksPending(t *testing.T) {
+	ph := NewProxyHandler(nil, nil, nil)
+	ph.RepushAppCerts(&cert.Certificate{ID: "c1", CertPEM: "cert", KeyPEM: "key"})
+	select {
+	case <-ph.pendingWake:
+	default:
+		t.Fatal("RepushAppCerts must signal pendingWake so pending binds upgrade immediately")
 	}
 }

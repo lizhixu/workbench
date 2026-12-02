@@ -342,6 +342,10 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 				base, _ := settingsStore.BaseURL("", "")
 				return base
 			})
+			ph.SetRequestBaseURLProvider(func(c *gin.Context) string {
+				base, _ := settings.RequestBaseURL(c, settingsStore)
+				return base
+			})
 			ph.Register(appWrite)
 			proxyHandler = ph
 			// Reconciler for pending async binds (202 responses): applies the
@@ -436,8 +440,8 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 				},
 			)
 			certHub.SetHTTP01ForwardFactory(func(domains []string) (func() (func(), error), bool) {
-				host, found := proxyHandler.ServingHostForDomains(domains)
-				if !found {
+				hostDomains := proxyHandler.ServingHostsForDomains(domains)
+				if len(hostDomains) == 0 {
 					return nil, false
 				}
 				// Background renewals carry no request: only a bound panel
@@ -449,7 +453,7 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 					return nil, false
 				}
 				return func() (func(), error) {
-					return proxyHandler.InstallHTTP01Forward(host, base, domains)
+					return proxyHandler.InstallHTTP01ForwardMulti(base, hostDomains)
 				}, true
 			})
 			// Auto mode's http-01 preference is only workable when the CA's

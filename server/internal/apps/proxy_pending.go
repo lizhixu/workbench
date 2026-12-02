@@ -64,7 +64,7 @@ func (h *ProxyHandler) kickPending() {
 // pending intent and kicks off one detached issuance for the missing domains.
 // The live binding already landed over HTTP by the time this runs; completion
 // only upgrades it to :443.
-func (h *ProxyHandler) startPendingBind(plan *proxyBindPlan, req proxyBindReq, missing []string, intent []DomainBinding) (*ProxyPending, *proxyBindError) {
+func (h *ProxyHandler) startPendingBind(plan *proxyBindPlan, req proxyBindReq, missing []string, intent []DomainBinding, reqBase string) (*ProxyPending, *proxyBindError) {
 	ch := cert.ChallengePreference(strings.TrimSpace(req.Challenge))
 	if !ch.Valid() {
 		return nil, &proxyBindError{status: 400, msg: fmt.Sprintf("未知的验证方式: %q", req.Challenge)}
@@ -121,7 +121,7 @@ func (h *ProxyHandler) startPendingBind(plan *proxyBindPlan, req proxyBindReq, m
 
 	// 后台签发仍要在证书中心留下记录（失败必须可见），但证书 ID 由域名集合
 	// 派生：同一批域名重试反复覆盖同一条记录，不会一次失败多一条。
-	task, err := h.hub.StartBindIssueTask(missing, accountID, ch, h.pendingForwardSpec(plan.targetHost, missing, ch))
+	task, err := h.hub.StartBindIssueTask(missing, accountID, ch, h.pendingForwardSpec(plan.targetHost, missing, ch, reqBase))
 	if err != nil {
 		h.failPendingBind(plan.app.ID, pp.CreatedAt, "证书签发任务启动失败："+err.Error())
 		return nil, &proxyBindError{status: 400, msg: "证书签发任务启动失败: " + err.Error()}
@@ -137,14 +137,17 @@ func (h *ProxyHandler) startPendingBind(plan *proxyBindPlan, req proxyBindReq, m
 // pendingForwardSpec builds the serving-host http-01 forward for a background
 // issuance. The domains are not bound yet, so the hub's binding-based
 // resolution cannot find the host — the caller knows it from the request.
-func (h *ProxyHandler) pendingForwardSpec(hostID string, domains []string, ch cert.ChallengePreference) *cert.HTTP01ForwardSpec {
+func (h *ProxyHandler) pendingForwardSpec(hostID string, domains []string, ch cert.ChallengePreference, reqBase string) *cert.HTTP01ForwardSpec {
 	if ch != cert.ChallengeAuto && ch != cert.ChallengeHTTP01 {
 		return nil
 	}
-	if hostID == "" || h.panelBaseURL == nil {
+	if hostID == "" {
 		return nil
 	}
-	base := strings.TrimSpace(h.panelBaseURL())
+	base := strings.TrimSpace(reqBase)
+	if base == "" && h.panelBaseURL != nil {
+		base = strings.TrimSpace(h.panelBaseURL())
+	}
 	if base == "" {
 		return nil
 	}

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -81,6 +82,9 @@ type ProxyHandler struct {
 	// (see settings.BaseURL) for the http-01 serving-host forward. Nil keeps
 	// forwarded http-01 disabled, matching the certificate hub's default.
 	panelBaseURL func() string
+	// requestBaseURL resolves the panel address from an inbound HTTP request
+	// (fallback when no panel domain is bound) for bind-triggered background issuance.
+	requestBaseURL func(*gin.Context) string
 }
 
 // NewProxyHandler creates the reverse-proxy binding handlers.
@@ -100,6 +104,12 @@ func NewProxyHandler(reg *rpc.Registry, store *Store, hub *cert.Hub) *ProxyHandl
 // resolver the certificate hub's renewal path uses.
 func (h *ProxyHandler) SetPanelBaseURLProvider(fn func() string) {
 	h.panelBaseURL = fn
+}
+
+// SetRequestBaseURLProvider injects the per-request panel base URL resolver
+// used by bindProxy when launching background certificate issuance.
+func (h *ProxyHandler) SetRequestBaseURLProvider(fn func(*gin.Context) string) {
+	h.requestBaseURL = fn
 }
 
 // SetLogger overrides the structured logger (defaults to slog.Default()).
@@ -305,7 +315,11 @@ func (h *ProxyHandler) bindProxy(c *gin.Context) {
 	missingNote := ""
 	if len(missing) > 0 {
 		if req.AutoIssue && auth.RoleOf(c) == auth.RoleAdmin {
-			pp, serr := h.startPendingBind(plan, req, missing, intent)
+			reqBase := ""
+			if h.requestBaseURL != nil {
+				reqBase = strings.TrimSpace(h.requestBaseURL(c))
+			}
+			pp, serr := h.startPendingBind(plan, req, missing, intent, reqBase)
 			if serr != nil {
 				warnings = append(warnings, "证书自动签发未能启动："+serr.msg)
 			} else {
@@ -1549,6 +1563,9 @@ func (h *ProxyHandler) RepushAppCerts(crt *cert.Certificate) {
 	if crt == nil || crt.CertPEM == "" || crt.KeyPEM == "" {
 		return
 	}
+	if h.pendingWake != nil {
+		h.kickPending()
+	}
 	// Wired through the router with both deps set; the nil guards keep the
 	// hub callback safe in any other wiring (tests, future callers).
 	if h.store == nil || h.reg == nil {
@@ -1880,7 +1897,7 @@ func writeAcmeForwardLocation(b *strings.Builder, panelBase string) {
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(panelBase)), "https://") {
 		fmt.Fprintf(b, "        proxy_ssl_server_name on;\n")
 	}
-	fmt.Fprintf(b, "        proxy_set_header Host $host;\n")
+	fmt.Fprintf(b, "        proxy_set_header Host $proxy_host;\n")
 	fmt.Fprintf(b, "        proxy_set_header X-Real-IP $remote_addr;\n")
 	fmt.Fprintf(b, "        proxy_read_timeout 30s;\n")
 	fmt.Fprintf(b, "    }\n")
@@ -1906,29 +1923,62 @@ func validPanelBase(base string) bool {
 // when no bound app matches (or the store is absent) — the caller then keeps
 // panel-local http-01 semantics.
 func (h *ProxyHandler) ServingHostForDomains(domains []string) (string, bool) {
-	if h.store == nil {
+	hostDomains := h.ServingHostsForDomains(domains)
+	if len(hostDomains) == 0 {
 		return "", false
+	}
+	hosts := make([]string, 0, len(hostDomains))
+	for hostID := range hostDomains {
+		hosts = append(hosts, hostID)
+	}
+	sort.Strings(hosts)
+	return hosts[0], true
+}
+
+// ServingHostsForDomains groups non-wildcard identifiers by the host that
+// terminates their HTTP traffic (app host in local mode, gateway host in
+// gateway mode). Returns an empty map when no domain is bound to an app.
+func (h *ProxyHandler) ServingHostsForDomains(domains []string) map[string][]string {
+	if h.store == nil {
+		return nil
 	}
 	want := make(map[string]bool, len(domains))
 	for _, d := range domains {
-		if d = strings.TrimSpace(strings.ToLower(d)); d != "" {
-			want[d] = true
+		d = strings.TrimSpace(strings.ToLower(d))
+		if d == "" || strings.HasPrefix(d, "*.") {
+			continue
 		}
+		want[d] = true
 	}
 	if len(want) == 0 {
-		return "", false
+		return nil
 	}
+	out := make(map[string][]string)
+	seenPerHost := make(map[string]map[string]bool)
 	for _, a := range h.store.ListApps() {
+		hosts := proxyTargetHosts(a)
+		if len(hosts) == 0 || hosts[0] == "" {
+			continue
+		}
+		targetHost := hosts[0]
 		for _, b := range a.ProxyDomains {
-			if b.Domain == "" || !want[strings.ToLower(b.Domain)] {
+			domain := strings.ToLower(strings.TrimSpace(b.Domain))
+			if domain == "" || !want[domain] {
 				continue
 			}
-			if hosts := proxyTargetHosts(a); len(hosts) > 0 && hosts[0] != "" {
-				return hosts[0], true
+			if seenPerHost[targetHost] == nil {
+				seenPerHost[targetHost] = make(map[string]bool)
+			}
+			if !seenPerHost[targetHost][domain] {
+				seenPerHost[targetHost][domain] = true
+				out[targetHost] = append(out[targetHost], domain)
 			}
 		}
 	}
-	return "", false
+	for _, list := range out {
+		sort.Strings(list)
+	}
+	return out
 }
 
 // forwardUpstreamFor resolves the upstream (and websocket choice) of the single
@@ -1994,7 +2044,10 @@ func (h *ProxyHandler) InstallHTTP01Forward(hostID, panelBase string, domains []
 	seen := make(map[string]bool, len(domains))
 	for _, d := range domains {
 		d = strings.TrimSpace(strings.ToLower(d))
-		if d == "" || seen[d] {
+		// Wildcard identifiers never use HTTP-01 (RFC 8555 §8.4); skip them so
+		// mixed SAN sets (e.g. ["*.example.com", "example.com"]) do not fail
+		// the hostname check for the plain domain's HTTP-01 forward vhost.
+		if d == "" || strings.HasPrefix(d, "*.") || seen[d] {
 			continue
 		}
 		if !validProxyDomain(d) {
@@ -2004,7 +2057,7 @@ func (h *ProxyHandler) InstallHTTP01Forward(hostID, panelBase string, domains []
 		clean = append(clean, d)
 	}
 	if len(clean) == 0 {
-		return nil, fmt.Errorf("HTTP-01 转发缺少有效域名")
+		return nil, fmt.Errorf("HTTP-01 转发缺少有效非通配符域名")
 	}
 	agentHub := h.reg.Hub(hostID)
 	if agentHub == nil {
@@ -2046,18 +2099,56 @@ func (h *ProxyHandler) InstallHTTP01Forward(hostID, panelBase string, domains []
 			"host", hostID, "panel_base", panelBase, "domains", clean, "path", confPath)
 	}
 	cleanup := func() {
+		liveHub := h.reg.Hub(hostID)
+		if liveHub == nil {
+			h.log.Warn("ACME 转发 vhost 清理跳过：服务主机已离线（下次下发会覆盖）",
+				"host", hostID, "path", confPath)
+			return
+		}
 		h.pushMu.Lock()
 		defer h.pushMu.Unlock()
-		res, err := execOnAgent(nil, agentHub, "acme-fwd-clean-"+randomToken(4),
+		res, err := execOnAgent(nil, liveHub, "acme-fwd-clean-"+randomToken(4),
 			"rm -f "+shellQuote(confPath), 30, 0, nil)
 		if err != nil || res.GetExitCode() != 0 {
 			h.log.Warn("ACME 转发 vhost 清理失败（不影响后续签发，下次安装会覆盖）",
 				"host", hostID, "path", confPath, "err", err)
 			return
 		}
-		if err := h.reloadNginx(agentHub); err != nil {
+		if err := h.reloadNginx(liveHub); err != nil {
 			h.log.Warn("ACME 转发 vhost 清理后 nginx 重载失败", "host", hostID, "err", err)
 		}
 	}
 	return cleanup, nil
+}
+
+// InstallHTTP01ForwardMulti provisions temporary ACME forward vhosts across
+// multiple serving hosts (e.g. a multi-SAN certificate spanning apps on
+// different hosts), rolling back already-installed hosts if any host fails.
+func (h *ProxyHandler) InstallHTTP01ForwardMulti(panelBase string, hostDomains map[string][]string) (func(), error) {
+	if len(hostDomains) == 0 {
+		return nil, fmt.Errorf("HTTP-01 转发缺少服务主机")
+	}
+	hosts := make([]string, 0, len(hostDomains))
+	for hostID := range hostDomains {
+		hosts = append(hosts, hostID)
+	}
+	sort.Strings(hosts)
+
+	var cleanups []func()
+	rollback := func() {
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			cleanups[i]()
+		}
+	}
+	for _, hostID := range hosts {
+		cl, err := h.InstallHTTP01Forward(hostID, panelBase, hostDomains[hostID])
+		if err != nil {
+			rollback()
+			return nil, err
+		}
+		if cl != nil {
+			cleanups = append(cleanups, cl)
+		}
+	}
+	return rollback, nil
 }

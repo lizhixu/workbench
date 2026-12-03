@@ -1,6 +1,11 @@
 package apps
 
-import "fmt"
+import (
+	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
+)
 
 // splitLines splits a byte slice into lines, preserving empty lines.
 func splitLines(raw []byte) [][]byte {
@@ -28,19 +33,41 @@ type EnvField struct {
 	IsSecret    bool   `json:"is_secret"`
 }
 
+// TemplateFile is a file a template materializes on the target host before
+// the container starts (e.g. Headscale's config.yaml). Path is an absolute
+// host path; Content may contain {{KEY}} placeholders substituted from the
+// template's merged parameters (defaults + user-provided values).
+type TemplateFile struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
 // AppTemplate defines a one-click installable application.
 type AppTemplate struct {
-	ID            string     `json:"id"`
-	Name          string     `json:"name"`
-	Category      string     `json:"category"`
-	Icon          string     `json:"icon"` // icon identifier
-	Version       string     `json:"version"`
-	Description   string     `json:"description"`
-	Image         string     `json:"image"`
-	DefaultPort   int        `json:"default_port"`
-	ContainerPort int        `json:"container_port"`
-	DefaultVolume string     `json:"default_volume"`
-	EnvFields     []EnvField `json:"env_fields"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Category      string   `json:"category"`
+	Icon          string   `json:"icon"` // icon identifier
+	Version       string   `json:"version"`
+	Description   string   `json:"description"`
+	Image         string   `json:"image"`
+	Command       []string `json:"command,omitempty"` // extra args appended after the image (e.g. ["serve"])
+	DefaultPort   int      `json:"default_port"`
+	ContainerPort int      `json:"container_port"`
+	DefaultVolume string   `json:"default_volume"`
+	// DefaultVolumes is preferred over DefaultVolume when set: some templates
+	// need more than one mount (Headscale: config + data).
+	DefaultVolumes []string   `json:"default_volumes,omitempty"`
+	EnvFields      []EnvField `json:"env_fields"`
+	// ConfigParams are template parameters that do NOT become environment
+	// variables: they feed ConfigFiles rendering (e.g. Headscale's
+	// server_url inside config.yaml). Same shape as EnvFields so the create
+	// form renders both lists with one component.
+	ConfigParams []EnvField     `json:"config_params,omitempty"`
+	ConfigFiles  []TemplateFile `json:"config_files,omitempty"`
+	// HealthcheckPath, when set, makes ResolveTemplate build HealthcheckURL
+	// from the resolved first host port (e.g. "/key" -> http://127.0.0.1:18090/key).
+	HealthcheckPath string `json:"healthcheck_path,omitempty"`
 }
 
 // Catalog contains standard templates for one-click installation.
@@ -148,6 +175,74 @@ var Catalog = []AppTemplate{
 		DefaultVolume: "/opt/apps/safeline/data:/app/data",
 		EnvFields:     []EnvField{},
 	},
+	{
+		ID:            "headscale",
+		Name:          "Headscale",
+		Category:      "network",
+		Icon:          "GitNetworkOutline",
+		Version:       "0.29.3",
+		Description:   "开源 Tailscale 控制面（Headscale），自建异地组网服务端：部署后在「异地组网 → 控制面设置」把登录服务器地址改成这里填的地址，主机即可加入该组网。config.yaml 由模板自动生成，重新部署会覆盖手改内容。",
+		Image:         "headscale/headscale:0.29.3",
+		Command:       []string{"serve"},
+		DefaultPort:   18090,
+		ContainerPort: 8080,
+		DefaultVolumes: []string{
+			"/opt/apps/headscale/config:/etc/headscale",
+			"/opt/apps/headscale/data:/var/lib/headscale",
+		},
+		HealthcheckPath: "/key",
+		ConfigParams: []EnvField{
+			{
+				Key:         "SERVER_URL",
+				Label:       "登录服务器地址 (server_url)",
+				Description: "客户端连接 Headscale 的地址：部署主机的公网 IP + 18090 端口，如 http://35.212.206.45:18090；选了有公网 IP 的主机时自动预填",
+				Required:    true,
+			},
+		},
+		ConfigFiles: []TemplateFile{
+			{
+				Path: "/opt/apps/headscale/config/config.yaml",
+				Content: `# 由 Watchman 应用中心 Headscale 模板自动生成。
+# server_url 请改模板参数后重新部署；重新部署会覆盖本文件，手改内容会被还原。
+server_url: "{{SERVER_URL}}"
+listen_addr: 0.0.0.0:8080
+metrics_listen_addr: 127.0.0.1:9090
+grpc_listen_addr: 127.0.0.1:50443
+grpc_allow_insecure: false
+noise:
+  private_key_path: /var/lib/headscale/noise_private.key
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+derp:
+  urls:
+    - https://controlplane.tailscale.com/derpmap/default
+  auto_update_enabled: true
+  update_frequency: 3h
+disable_check_updates: true
+database:
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+    write_ahead_log: true
+log:
+  level: info
+  format: text
+policy:
+  mode: file
+  path: ""
+dns:
+  magic_dns: false
+  base_domain: watchman.mesh
+  nameservers:
+    global:
+      - 1.1.1.1
+      - 8.8.8.8
+`,
+			},
+		},
+	},
 }
 
 // GetTemplate returns the AppTemplate by ID.
@@ -158,6 +253,77 @@ func GetTemplate(id string) (*AppTemplate, bool) {
 		}
 	}
 	return nil, false
+}
+
+// mergedTemplateParams merges a template's declared parameters (env fields
+// plus config params) with defaults and user-provided values from
+// app.TemplateParams. A provided empty string falls back to the field
+// default; required fields must end up non-empty.
+func mergedTemplateParams(tpl *AppTemplate, app *Application) (map[string]string, error) {
+	fields := append(append([]EnvField{}, tpl.EnvFields...), tpl.ConfigParams...)
+	merged := make(map[string]string, len(fields))
+	for _, field := range fields {
+		val := field.Default
+		if provided, exists := app.TemplateParams[field.Key]; exists && provided != "" {
+			val = provided
+		}
+		if field.Required && val == "" {
+			return nil, fmt.Errorf("模板 %s 缺少必填参数: %s", tpl.Name, field.Label)
+		}
+		if val != "" {
+			merged[field.Key] = val
+		}
+	}
+	return merged, nil
+}
+
+// validateHeadscaleServerURL checks the login-server URL clients will dial:
+// an http(s) URL with a host and, when present, a port in range. It runs at
+// ResolveTemplate so a bad value fails the deploy fast instead of producing
+// a config the container chokes on.
+func validateHeadscaleServerURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return fmt.Errorf("Headscale 登录服务器地址非法，应为 http(s)://host[:port]，如 http://35.212.206.45:18090")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("Headscale 登录服务器地址端口非法: %s", port)
+		}
+	}
+	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("Headscale 登录服务器地址不应包含路径、查询参数或用户信息")
+	}
+	return nil
+}
+
+// TemplateFiles renders a template's ConfigFiles for an application,
+// substituting {{KEY}} placeholders from the merged parameters in a single
+// pass (values are never re-scanned, so a value containing {{...}} cannot
+// trigger a second substitution).
+func TemplateFiles(app *Application) ([]TemplateFile, error) {
+	tpl, ok := GetTemplate(app.TemplateID)
+	if !ok {
+		return nil, fmt.Errorf("未知的应用模板: %s", app.TemplateID)
+	}
+	if len(tpl.ConfigFiles) == 0 {
+		return nil, nil
+	}
+	params, err := mergedTemplateParams(tpl, app)
+	if err != nil {
+		return nil, err
+	}
+	pairs := make([]string, 0, len(params)*2)
+	for k, v := range params {
+		pairs = append(pairs, "{{"+k+"}}", v)
+	}
+	replacer := strings.NewReplacer(pairs...)
+	out := make([]TemplateFile, 0, len(tpl.ConfigFiles))
+	for _, f := range tpl.ConfigFiles {
+		out = append(out, TemplateFile{Path: f.Path, Content: replacer.Replace(f.Content)})
+	}
+	return out, nil
 }
 
 // ResolveTemplate populates the Application's runtime fields based on its TemplateID and TemplateParams.
@@ -172,30 +338,47 @@ func ResolveTemplate(app *Application) error {
 		return fmt.Errorf("模板 %s 缺少镜像配置", tpl.ID)
 	}
 
-	// Merge environment variables: template defaults + user provided params
+	params, err := mergedTemplateParams(tpl, app)
+	if err != nil {
+		return err
+	}
+
+	// Merge environment variables: only EnvFields become env vars;
+	// ConfigParams feed ConfigFiles rendering instead (see TemplateFiles).
 	if app.EnvVars == nil {
 		app.EnvVars = make(map[string]string)
 	}
 	for _, field := range tpl.EnvFields {
-		val := field.Default
-		if provided, exists := app.TemplateParams[field.Key]; exists && provided != "" {
-			val = provided
-		}
-		if field.Required && val == "" {
-			return fmt.Errorf("模板 %s 缺少必填参数: %s", tpl.Name, field.Label)
-		}
-		if val != "" {
+		if val, ok := params[field.Key]; ok {
 			app.EnvVars[field.Key] = val
 		}
 	}
 
-	// Special handling for Redis password (legacy logic from handlers.go)
+	// Headscale's server_url lands in config.yaml, not in env: validate it
+	// here so a bad value fails the deploy fast.
+	if tpl.ID == "headscale" {
+		if err := validateHeadscaleServerURL(params["SERVER_URL"]); err != nil {
+			return err
+		}
+	}
+
+	// Container command: the engine appends it after the image.
+	// headscale/headscale ships Entrypoint /ko-app/headscale with no default
+	// Cmd, so a bare `docker run` would exit printing usage; the template
+	// must pass ["serve"].
+	if len(tpl.Command) > 0 {
+		app.Command = append([]string{}, tpl.Command...)
+	}
+
+	// Redis password: the redis image does not honor a PASSWORD env var, so
+	// a filled password must reach the server as a command argument
+	// (docker-entrypoint.sh execs its args, replacing the default
+	// `redis-server`). Empty password keeps the image default (no auth).
+	// The env var is inert for this image; don't pass it along.
 	if tpl.ID == "redis" {
-		if pwd, hasPwd := app.EnvVars["PASSWORD"]; hasPwd && pwd != "" {
-			// In a real scenario, the command needs to be appended.
-			// Since Engine currently doesn't support overriding command easily for templates,
-			// we rely on the image's env var support or add it to a Command field if we had one.
-			// For now, let's just ensure the env is there.
+		if pwd, ok := params["PASSWORD"]; ok {
+			app.Command = []string{"redis-server", "--requirepass", pwd}
+			delete(app.EnvVars, "PASSWORD")
 		}
 	}
 
@@ -204,9 +387,18 @@ func ResolveTemplate(app *Application) error {
 		app.Ports = []PortMapping{{Host: tpl.DefaultPort, Container: tpl.ContainerPort}}
 	}
 
-	// Default volume
-	if len(app.Volumes) == 0 && tpl.DefaultVolume != "" {
-		app.Volumes = []string{tpl.DefaultVolume}
+	// Default volumes (multi-volume preferred; single-volume kept for old templates).
+	if len(app.Volumes) == 0 {
+		if len(tpl.DefaultVolumes) > 0 {
+			app.Volumes = append([]string{}, tpl.DefaultVolumes...)
+		} else if tpl.DefaultVolume != "" {
+			app.Volumes = []string{tpl.DefaultVolume}
+		}
+	}
+
+	// Healthcheck URL from the resolved first host port.
+	if app.HealthcheckURL == "" && tpl.HealthcheckPath != "" && len(app.Ports) > 0 {
+		app.HealthcheckURL = fmt.Sprintf("http://127.0.0.1:%d%s", app.Ports[0].Host, tpl.HealthcheckPath)
 	}
 
 	return nil

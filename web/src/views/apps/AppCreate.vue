@@ -444,10 +444,17 @@ function domainCertHint(row: CreateDomainItem): { tone: 'ok' | 'warn'; text: str
   return { tone: 'warn', text: '暂无覆盖证书：保存时先以 HTTP 绑定，证书在后台签发，成功后自动启用 HTTPS' }
 }
 
-// 选模板后预填端口与卷，参数控件读模板 EnvFields
+// 选模板后预填端口与卷，参数控件读模板 EnvFields + ConfigParams
 const selectedTemplate = computed(() =>
   templates.value.find((t) => t.id === form.template_id),
 )
+
+// 模板参数表单同时渲染两类参数：环境变量（进容器 env）与配置参数
+//（不进 env，只用于渲染模板配置文件，如 Headscale 的 server_url）。
+const templateParamFields = computed(() => [
+  ...(selectedTemplate.value?.env_fields ?? []),
+  ...(selectedTemplate.value?.config_params ?? []),
+])
 
 function selectTemplate(id: string) {
   form.template_id = id
@@ -459,8 +466,13 @@ function selectTemplate(id: string) {
     container: tpl.container_port,
     bind_scope: tpl.id === 'redis' || tpl.id === 'mysql' || tpl.id === 'postgres' ? 'mesh' : 'public',
   }]
-  form.volumes_text = tpl.default_volume || ''
+  form.volumes_text = (tpl.default_volumes ?? []).join('\n') || tpl.default_volume || ''
   form.template_params = {}
+  // Headscale 的 server_url 就是部署主机自身：选了有公网 IP 的主机时直接预填，
+  // 用户仍可在参数框里改（内网/域名部署时必填自己的可达地址）。
+  if (tpl.id === 'headscale' && selectedHost.value?.public_ip) {
+    form.template_params['SERVER_URL'] = `http://${selectedHost.value.public_ip}:18090`
+  }
 }
 
 function isEmptyPortRow(p: { host: number; container: number }): boolean {
@@ -1485,7 +1497,7 @@ function validate(): string | null {
   switch (sourceMode.value) {
     case 'template':
       if (!form.template_id) return '请选择应用模板'
-      for (const f of selectedTemplate.value?.env_fields ?? []) {
+      for (const f of templateParamFields.value) {
         const v = (form.template_params[f.key] ?? '').trim()
         if (f.required && !v) return `模板参数「${f.label}」为必填项`
       }
@@ -1826,7 +1838,7 @@ onMounted(loadData)
 
             <NFormItem v-if="selectedTemplate" :label="`模板参数（${selectedTemplate.name}）`">
               <div class="param-list">
-                <div v-for="f in selectedTemplate.env_fields" :key="f.key" class="param-row">
+                <div v-for="f in templateParamFields" :key="f.key" class="param-row">
                   <div class="param-label">
                     {{ f.label }}
                     <NTag v-if="f.required" size="tiny" type="error" :bordered="false">必填</NTag>
@@ -1839,7 +1851,7 @@ onMounted(loadData)
                   />
                   <div v-if="f.description" class="field-hint tip-hint">{{ f.description }}</div>
                 </div>
-                <NAlert v-if="!selectedTemplate.env_fields.length" type="default" :show-icon="false">
+                <NAlert v-if="!templateParamFields.length" type="default" :show-icon="false">
                   该模板无必填参数，直接部署即可
                 </NAlert>
               </div>

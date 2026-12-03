@@ -124,7 +124,7 @@ Agent 回连控制面的地址，新装机与已纳管共用同一入口；主�
 > 原主机级「应用市场」Tab 与 Docker「创建容器」表单已废弃删除：所有应用部署（模板/单镜像/Compose/Git）统一收敛到全局应用中心，主机详情不再有应用市场页签。模板目录接口（见 API.md「应用中心」）保留，作为应用中心「应用模板」来源的数据。
 
 - **四种部署来源**（`Application.source_type`）：
-  - `template`：内置模板一键部署（Nginx、Redis、MySQL、PostgreSQL、雷池 WAF 等），只填模板参数即可拉起；模板经 `ResolveTemplate` 解析为镜像 + 环境变量 + 默认端口/卷，走与应用中心一致的引擎部署流（持久化、健康检查、滚动替换）。
+  - `template`：内置模板一键部署（Nginx、Redis、MySQL、PostgreSQL、雷池 WAF、Headscale 等），只填模板参数即可拉起；模板经 `ResolveTemplate` 解析为镜像 + 启动命令 + 环境变量 + 默认端口/卷 + 健康检查路径，走与应用中心一致的引擎部署流（持久化、健康检查、滚动替换）。模板参数分两类：环境变量（进容器 env）与配置参数（只用于渲染模板配置文件，如 Headscale 的 server_url）；带配置文件的模板在 `docker run` 前把渲染后的文件写到目标主机（base64 落盘，与 raw_compose 写 compose.yaml 同款），模板是文件的唯一事实源、重新部署会覆盖手改内容。
   - `image`：直接输入镜像引用（`nginx:alpine`、`registry.example.com/app:1.0`）部署单容器；同时承载 **GitHub Actions 远程构建联动模式（低配主机零编译部署）**：
     - `Application` 新增可选字段 `registry_vault_id`（引用 Vault 中的 `Username + Secret` 认证，如 GHCR / Docker Hub / 私有 Registry）与 `ci_repo`（关联源仓库名或地址，用于前端生成 `.github/workflows/watchman-deploy.yml` 模板并识别来源），并开放 `auto_deploy`；
     - 拉取私有镜像前（`pullImage` / `ensureImagePresent`），若配置了 `registry_vault_id`，Agent 使用一次性临时 `DOCKER_CONFIG` 目录（`mktemp -d` + `docker --config "$TMP" login ... --password-stdin` + `docker --config "$TMP" pull` + `trap` 清理），凭据不写入宿主机全局 `~/.docker/config.json`，且从部署日志中脱敏；

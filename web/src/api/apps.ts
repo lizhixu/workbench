@@ -163,7 +163,9 @@ export interface AppTemplate {
   default_port: number
   container_port: number
   default_volume: string
+  default_volumes?: string[]
   env_fields: EnvField[]
+  config_params?: EnvField[]
 }
 
 export function listAppCatalog() {

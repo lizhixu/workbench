@@ -739,6 +739,43 @@ func (e *Engine) runWithPin(ctx context.Context, app *Application, dep *Deployme
 	e.deploySingleContainer(ctx, hub, app, dep, logBuf, imageRef)
 }
 
+// buildRunCommand assembles the `docker run` line for a replacement
+// container, with the template-resolved command (if any) appended after the
+// image. Every interpolated value is shell-quoted by the caller.
+func buildRunCommand(nextName string, envArgs, runArgs []string, imageRef string, command []string) string {
+	cmd := ""
+	if len(command) > 0 {
+		quoted := make([]string, 0, len(command))
+		for _, arg := range command {
+			quoted = append(quoted, shellQuote(arg))
+		}
+		cmd = " " + strings.Join(quoted, " ")
+	}
+	return fmt.Sprintf("docker rm -f %s 2>/dev/null; docker run -d --name %s --restart unless-stopped %s %s %s%s",
+		shellQuote(nextName), shellQuote(nextName), strings.Join(envArgs, " "), strings.Join(runArgs, " "), shellQuote(imageRef), cmd)
+}
+
+// writeTemplateFiles renders a template's ConfigFiles and writes them to the
+// target host via base64 (same pattern as raw_compose's compose.yaml).
+// Values are base64-encoded, so template parameters cannot inject shell.
+func (e *Engine) writeTemplateFiles(ctx context.Context, hub *rpc.Hub, app *Application, logBuf *logBuffer) error {
+	files, err := TemplateFiles(app)
+	if err != nil {
+		return err
+	}
+	for _, f := range files {
+		b64 := base64.StdEncoding.EncodeToString([]byte(f.Content))
+		script := fmt.Sprintf(`mkdir -p %s && echo %s | base64 -d > %s`,
+			shellQuote(path.Dir(f.Path)), shellQuote(b64), shellQuote(f.Path))
+		logBuf.WriteString("$ write " + f.Path + "\n")
+		res, err := execOnAgent(ctx, hub, "write-template-"+randomToken(4), script, 30, deployStallSec, nil)
+		if err != nil || res.GetExitCode() != 0 {
+			return fmt.Errorf("写入 %s 失败: %v", f.Path, firstErr(err, res))
+		}
+	}
+	return nil
+}
+
 // deploySingleContainer handles the generic run-probe-swap pipeline for both
 // pre-built images (source_type=image/template) and built images (source_type=git).
 // ctx is the run's cancellation context: it is checked before every step so an
@@ -818,6 +855,21 @@ func (e *Engine) deploySingleContainer(ctx context.Context, hub *rpc.Hub, app *A
 		return
 	}
 
+	// Template-owned files (e.g. Headscale's config.yaml) are materialized
+	// on the host before anything is stopped: the container cannot start
+	// without them, and a write failure here leaves the live container
+	// untouched. The template is their source of truth — a redeploy restores
+	// the rendered content, same as raw_compose overwrites compose.yaml.
+	if app.SourceType == "template" {
+		if cancelled() {
+			return
+		}
+		if err := e.writeTemplateFiles(ctx, hub, app, logBuf); err != nil {
+			fail("写入模板配置文件失败: %v", err)
+			return
+		}
+	}
+
 	// Stop-first: when the live (or adopted) container still holds a required
 	// host port (or is the source container being taken over), stop it first
 	// (brief downtime), then start the replacement.
@@ -867,8 +919,7 @@ func (e *Engine) deploySingleContainer(ctx context.Context, hub *rpc.Hub, app *A
 	// and image refs all originate from user input (spaces would otherwise
 	// break `docker run`, metacharacters would inject commands — and the
 	// audit log would not reflect what actually ran).
-	runCmd := fmt.Sprintf("docker rm -f %s 2>/dev/null; docker run -d --name %s --restart unless-stopped %s %s %s",
-		shellQuote(nextName), shellQuote(nextName), strings.Join(envArgs, " "), strings.Join(runArgs, " "), shellQuote(imageRef))
+	runCmd := buildRunCommand(nextName, envArgs, runArgs, imageRef, app.Command)
 	logBuf.WriteString("$ start replacement container\n")
 	if cancelled() {
 		return

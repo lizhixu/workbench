@@ -47,14 +47,20 @@ type Application struct {
 	ComposeContent string `json:"compose_content,omitempty"` // raw compose.yaml for source_type == "raw_compose"
 
 	// Runtime configuration.
-	Image           string            `json:"image,omitempty"`             // resolved image for source_type=image / after build
-	RegistryVaultID string            `json:"registry_vault_id,omitempty"` // vault credential for private container registries
-	CIRepo          string            `json:"ci_repo,omitempty"`           // optional linked GitHub repo for GitHub Actions workflow generation
-	EnvVars         map[string]string `json:"env_vars,omitempty"`          // supports "{{ vault:<id>:<key> }}" references
-	Ports           []PortMapping     `json:"ports,omitempty"`
-	Volumes         []string          `json:"volumes,omitempty"`         // "host:container" docker -v specs
-	HealthcheckURL  string            `json:"healthcheck_url,omitempty"` // e.g. "http://127.0.0.1:8080/healthz"
-	ContainerName   string            `json:"container_name,omitempty"`
+	Image           string `json:"image,omitempty"`             // resolved image for source_type=image / after build
+	RegistryVaultID string `json:"registry_vault_id,omitempty"` // vault credential for private container registries
+	CIRepo          string `json:"ci_repo,omitempty"`           // optional linked GitHub repo for GitHub Actions workflow generation
+	// Command is the container command appended after the image at deploy
+	// time. It is resolved from the template by ResolveTemplate and never
+	// persisted: the template catalog is the only source (e.g. Headscale's
+	// image ships Entrypoint /ko-app/headscale with no default Cmd, so a
+	// bare `docker run` would exit printing usage).
+	Command        []string          `json:"-"`
+	EnvVars        map[string]string `json:"env_vars,omitempty"` // supports "{{ vault:<id>:<key> }}" references
+	Ports          []PortMapping     `json:"ports,omitempty"`
+	Volumes        []string          `json:"volumes,omitempty"`         // "host:container" docker -v specs
+	HealthcheckURL string            `json:"healthcheck_url,omitempty"` // e.g. "http://127.0.0.1:8080/healthz"
+	ContainerName  string            `json:"container_name,omitempty"`
 	// Takeover tracking: non-empty only when adopted from an unmanaged host
 	// container or external Compose stack. Honored exclusively before the
 	// first successful deployment (LastDeployAt.IsZero()).

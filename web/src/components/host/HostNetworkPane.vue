@@ -346,12 +346,13 @@ onMounted(loadData)
       title="加入异地虚拟局域网"
       style="width: 520px; max-width: 90vw"
     >
-      <NForm label-placement="top">
+      <NForm label-placement="top" autocomplete="off">
         <NFormItem label="Auth Key (预授权入网密钥)" required>
           <NInput
             v-model:value="joinForm.auth_key"
             type="password"
             show-password-on="click"
+            :input-props="{ autocomplete: 'new-password' }"
             placeholder="留空则使用全局预设密钥"
           />
         </NFormItem>
@@ -359,6 +360,7 @@ onMounted(loadData)
         <NFormItem label="Login Server (控制端接入地址)">
           <NInput
             v-model:value="joinForm.server_url"
+            :input-props="{ autocomplete: 'off' }"
             placeholder="留空默认使用全局预设地址"
           />
         </NFormItem>
@@ -370,6 +372,7 @@ onMounted(loadData)
         <NFormItem label="广播本机局域网子网 (可选，例如: 192.168.1.0/24)">
           <NInput
             v-model:value="joinForm.advertise_routes"
+            :input-props="{ autocomplete: 'off' }"
             placeholder="留空表示不广播子网路由"
           />
         </NFormItem>

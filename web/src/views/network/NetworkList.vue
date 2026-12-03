@@ -811,12 +811,13 @@ onMounted(loadData)
               <NButton
                 size="small"
                 quaternary
+                title="探测状态"
+                aria-label="探测状态"
                 :loading="checkingIds[row.host_id]"
                 :disabled="!row.agent_online"
                 @click="handleCheck(row)"
               >
                 <template #icon><NIcon :component="RefreshOutline" /></template>
-                探测
               </NButton>
             </template>
 
@@ -907,7 +908,7 @@ onMounted(loadData)
       title="组网控制面配置 (Headscale / Tailscale)"
       style="width: 540px; max-width: 90vw"
     >
-      <NForm label-placement="top">
+      <NForm label-placement="top" autocomplete="off">
         <NFormItem label="控制面类型" required>
           <NSelect
             v-model:value="config.control_plane"
@@ -925,6 +926,7 @@ onMounted(loadData)
         >
           <NInput
             v-model:value="config.server_url"
+            :input-props="{ autocomplete: 'off' }"
             placeholder="例如: http://192.255.178.173:18090"
           />
         </NFormItem>
@@ -934,6 +936,7 @@ onMounted(loadData)
             v-model:value="config.auth_key"
             type="password"
             show-password-on="click"
+            :input-props="{ autocomplete: 'new-password' }"
             :placeholder="authKeySet ? '已设置，留空保持不变，输入新值则替换' : '例如: hskey-auth-xxxxxxx'"
           />
         </NFormItem>
@@ -968,12 +971,13 @@ onMounted(loadData)
       :title="`加入异地组网: ${targetNode?.hostname || ''}`"
       style="width: 520px; max-width: 90vw"
     >
-      <NForm v-if="targetNode" label-placement="top">
+      <NForm v-if="targetNode" label-placement="top" autocomplete="off">
         <NFormItem label="Auth Key (入网预授权密钥)">
           <NInput
             v-model:value="joinForm.auth_key"
             type="password"
             show-password-on="click"
+            :input-props="{ autocomplete: 'new-password' }"
             placeholder="留空则使用全局预设密钥"
           />
         </NFormItem>
@@ -984,6 +988,7 @@ onMounted(loadData)
         >
           <NInput
             v-model:value="joinForm.server_url"
+            :input-props="{ autocomplete: 'off' }"
             placeholder="留空则复用全局配置地址"
           />
         </NFormItem>
@@ -995,6 +1000,7 @@ onMounted(loadData)
         <NFormItem label="广播本机局域网子网 (可选，例如: 192.168.1.0/24)">
           <NInput
             v-model:value="joinForm.advertise_routes"
+            :input-props="{ autocomplete: 'off' }"
             placeholder="留空表示不广播子网，多段用逗号分隔"
           />
         </NFormItem>
@@ -1442,6 +1448,7 @@ onMounted(loadData)
 
       .col-ip {
         flex: 0 0 200px;
+        min-width: 0;
         display: flex;
         flex-direction: column;
         gap: 3px;
@@ -1515,6 +1522,7 @@ onMounted(loadData)
 
       .col-derp {
         flex: 0 0 130px;
+        min-width: 0;
         display: flex;
         flex-direction: column;
         gap: 3px;
@@ -1527,11 +1535,13 @@ onMounted(loadData)
       }
 
       .col-actions {
-        flex: 0 0 210px;
+        flex: 0 0 272px;
+        min-width: 0;
         display: flex;
         align-items: center;
         justify-content: flex-end;
         gap: 8px;
+        white-space: nowrap;
       }
     }
   }

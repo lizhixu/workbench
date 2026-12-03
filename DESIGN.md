@@ -308,7 +308,7 @@ web/
 - **面包屑路径导航**：顶栏包含 `返回` 按钮、`上级目录` 按钮及可编辑的路径面包屑 (`/ > root >` 或 `/ > tmp >`)。
 - **操作工具栏**：`刷新`、`新建目录`、`上传文件`。
 - **文件表单**：列出名称 (文件夹/文件图标)、大小 (`34.0 MB`)、用户 (`root`)、属性 (`drwxr-xr-x`, `-rw-r--r--`)、修改时间、操作 (`...` 下拉菜单: 预览/编辑、编辑权限、压缩、重命名、移动、复制、复制路径、删除)。点文件名直接打开文件（点目录名进目录），与菜单的「预览 / 编辑」同一入口。
-- **独立文件管理页上方主机信息默认折叠**：从外部直达独立 `/files/:id` 页（`FileManager.vue`）时，上方横幅（`HostHeaderBanner`）默认收起规格区（只留主机名、系统、在线状态与操作按钮，点右上角展开按钮可展开）；而在主机详情 `/hosts/:id` 内的「文件管理」页签，横幅**不默认折叠**，与其余页签保持一致（默认展开并跟随用户在详情页内的展开/收起状态）。
+- **主机顶部信息横幅折叠策略**：从外部直达独立 `/files/:id` 页（`FileManager.vue`）时，上方横幅（`HostHeaderBanner` 传 `:default-expanded="false"`）全端默认收起规格区（只留主机名、系统、在线状态与操作按钮，点展开按钮可展开）；在主机详情 `/hosts/:id` 内的「文件管理」与其他页签共用同一默认策略——**桌面端（>768px）默认展开**、**移动端（≤768px，经 `useIsMobile` 判定）自动默认收起**以保留首屏工作区高度，用户手动切换展开/收起后在同一页签会话内保持其选择。
 - **编辑权限**：弹窗按所有者/所属组/其他用户/特殊权限（SetUID/SetGID/粘滞位）勾选读写执行，或直接填八进制值（0–7777），提交后刷新列表属性列；Windows 主机服务端明确拒绝。
 - **压缩**：确认后把文件或目录压成同目录下的 `<名>.tar.gz`（纯 Go tar+gzip，符号链接存为链接、不跟随；同名自动加 `-1`/`-2` 序号；拒绝压缩根目录；大目录服务端等 120 秒，超时后后台继续压、刷新后可见）。
 - **CodeMirror 6 在线编辑器**：任意 ≤2MB 的文件都可点「预览 / 编辑」，打开前先读前 8KB 按文件内容判定文本还是二进制（UTF-8 BOM 认文本；UTF-16 BOM、含 NUL 字节或非 UTF-8 内容判二进制并拒绝打开），扩展名只决定高亮语言、不决定能否编辑；编辑器行号、查找替换、Tab 缩进、Ctrl+S 保存。
@@ -431,9 +431,13 @@ web/
 ## 7. 关键组件接口设计 (Vue Components Specs)
 
 ### 7.1 `HostHeaderBanner.vue` (主机详情固定顶栏)
-- **Props**: `host: HostDTO`
-- **Emits**: `'power-action': [action: 'reboot' | 'shutdown' | 'disconnect']`
-- **渲染**: 展示主机 Icon、Name、OS Badge、CPU 核心数、内存 GB、内网 IP、外网 IP + 地理归属地、运行天数及电源控制图标按钮。主机上报了 IPv6 时在「IP 地址」下方增一行「IPv6」：等宽字体、点击复制、`max-width: 190px` 加省略号（完整地址放 `title`）；**多于一个地址**时地址后跟「共 N 个」按钮，点开 `NPopover`（`trigger="click"`, `placement="bottom-start"`）列出全部地址逐条点击复制——浮层内容被 teleport 到 body，其样式（`.ipv6-list` / `.ipv6-list-item`）必须写在 scoped 样式顶层，不能嵌在 `.host-header-banner` 内。无 IPv6 或地址已全部被内网/外网 IP 覆盖时不渲染该行。
+- **Props**: `host: Host`, `defaultExpanded?: boolean`（默认 `true`）
+- **Emits**: `'refresh': []`
+- **渲染与响应式**:
+  - 头部展示主机 Icon、Name、OS、地域标签、在线/开机时长、负载及操作按钮（财务/流量配置 `HostBillingModal`、电源控制、展开/收起切换）；移动端（`≤768px`，经 `useIsMobile` 判定）自动默认收起，主行分上下两段（身份区占满首行、状态与控制栏占第二行且 `status-actions` 靠右），长主机名以单行省略号截断并由 `title` 给全称。
+  - 展开后基于自身容器宽度（`container-name: host-banner`）自适应排布：横幅内容区 `>1380px` 时采用左身份、中 4 组规格、右状态的单行三区布局；`≤1380px`（覆盖主流笔记本及侧栏展开后的窗口）将头部与规格拆成上下两带——顶部横向对齐完整身份与状态操作栏，下方全宽单行铺开 4 组规格列并用细竖线分隔；`≤880px` 切为规整 2 列对齐网格；移动端视口（`≤768px`）切换为单列结构化清单（组间虚线分隔、长值安全断行）。展示 IP、异地组网、回连地址、CPU、内存、Agent 版本与升级操作、所属分组及已配置的财务/流量条目。
+  - 主机上报了 IPv6 时在「IP 地址」下方增一行「IPv6」：等宽字体、点击复制、`max-width: 190px`（横幅内容区 `≤1380px` 收紧至 `150px`，移动端按行宽自适应）加省略号（完整地址放 `title`）；**多于一个地址**时地址后跟「共 N 个」按钮，点开 `NPopover`（`trigger="click"`, `placement="bottom-start"`）列出全部地址逐条点击复制——浮层内容被 teleport 到 body，其样式（`.ipv6-list` / `.ipv6-list-item`）必须写在 scoped 样式顶层，不能嵌在 `.host-header-banner` 内。无 IPv6 或地址已全部被内网/外网 IP 覆盖时不渲染该行。
+  - **资费严格按有效配置渲染**（与 `HostList.vue` 共用 `web/src/utils/billing.ts`）：仅当 `price > 0`（或显式设为「按量计费」）时展示「资费」行，`HostBillingModal` 在未输入价格时使用 `null` 作为空值而不预填默认货币/周期，杜绝展示孤立的 ` / 年付` 或空财务列。
 
 ### 7.2 `MetricGrid.vue` (4-宫格资源监控网格)
 - **Props**: `hostId: string`, `mode: 'live' | 'history'`, `timeRange: [Date, Date]`
@@ -586,6 +590,8 @@ web/
 - **长列表滚动优化**：所有滚动容器统一带有 `-webkit-overflow-scrolling: touch` 与 `overscroll-behavior: contain`（`global.scss` 中针对 `.scroll-container`, `.sub-view-pane`, `.host-list-container` 等集中声明），防止滚动链路冒泡到视口外部。
 - **页签内滚动容器高度约束**：
   页签内的自定义滚动容器**必须显式声明 `height: 100%` 并搭配 `min-height: 0`**；单独写 `overflow-y: auto` 不成立。`NTabPane` 虽然内部撑满，但子容器若默认为 `height: auto` 会跟随内容无界长高并溢出页签底边，导致外层 `overflow: hidden` 将超出内容静默截断（用户看不见也无法滚动）。验收口径：容器在 `scrollHeight > clientHeight` 时必须能够产生大于 0 的有效 `scrollTop` 滚动位移。
+- **路由与页签切换滚动记忆（`useRouteScrollMemory` / `useScopedContainerScroll`）**：
+  `<KeepAlive>` 切走路由会将失活组件 DOM 移出文档流并由浏览器清零其 `scrollTop`/`scrollLeft`。`AppShell.vue` 通过 `useRouteScrollMemory` 在 `router.beforeEach` 离场前快照 `.app-body` 内已滚动容器并在回切渲染稳定（`nextTick` + 下一帧）后按原元素恢复，关闭页签时经 `prune()` 清理缓存；同一页面内共享外层滚动容器的子页签切换（`HostDetail` 的 `.sub-view-pane`、`SettingsLayout` 的 `.settings-content`）由 `useScopedContainerScroll` 按子键隔离记忆。终端（`.xterm`）、代码编辑器（`.cm-editor`）及带 `data-scroll-ignore` 属性的容器不参与自动恢复。
 
 ### 9.8 表单控件设计规范：NSelect 空值约定、暗色可见边框与自动填充抑制
 #### 1. NSelect 空值约定

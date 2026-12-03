@@ -6,6 +6,7 @@ import {
 } from 'naive-ui'
 import { updateHostBilling } from '../../api/hosts'
 import type { Host, HostBillingConfig } from '../../api/types'
+import { hasNumericPrice, hasTrafficLimit, PAY_AS_YOU_GO_CYCLE } from '../../utils/billing'
 
 const props = defineProps<{
   show: boolean
@@ -47,13 +48,28 @@ const calcTypeOptions = [
   { label: '仅下行 (入向流量)', value: 'in' },
 ]
 
-const form = ref<HostBillingConfig & { probe_targets: Record<string, string> }>({
-  price: undefined,
-  currency: 'CNY',
-  billing_cycle: '年付',
+interface BillingFormState {
+  price: number | null
+  currency: string | null
+  billing_cycle: string | null
+  expires_at: string
+  auto_renewal: boolean
+  traffic_limit_gb: number | null
+  traffic_calc_type: string
+  traffic_reset_day: number | null
+  renewal_url: string
+  probe_enabled: boolean
+  probe_targets: Record<string, string>
+  notes: string
+}
+
+const form = ref<BillingFormState>({
+  price: null,
+  currency: null,
+  billing_cycle: null,
   expires_at: '',
   auto_renewal: false,
-  traffic_limit_gb: undefined,
+  traffic_limit_gb: null,
   traffic_calc_type: 'both',
   traffic_reset_day: 1,
   renewal_url: '',
@@ -68,26 +84,32 @@ watch(
   () => props.show,
   (val) => {
     if (val && props.host) {
+      const h = props.host
+      const priced = hasNumericPrice(h)
+      const rawCycle = (h.billing_cycle || '').trim()
       form.value = {
-        price: props.host.price,
-        currency: props.host.currency || 'CNY',
-        billing_cycle: props.host.billing_cycle || '年付',
-        expires_at: props.host.expires_at || '',
-        auto_renewal: !!props.host.auto_renewal,
-        traffic_limit_gb: props.host.traffic_limit_gb,
-        traffic_calc_type: props.host.traffic_calc_type || 'both',
-        traffic_reset_day: props.host.traffic_reset_day || 1,
-        renewal_url: props.host.renewal_url || '',
-        probe_enabled: !!props.host.probe_enabled,
+        price: priced ? Number(h.price) : null,
+        // 未配置正数价格时不强行回填 "CNY" / "年付"，防止仅保存探测开关或备注时污染资费字段
+        currency: priced ? ((h.currency || '').trim() || 'CNY') : null,
+        billing_cycle: priced
+          ? (rawCycle || '年付')
+          : (rawCycle === PAY_AS_YOU_GO_CYCLE ? PAY_AS_YOU_GO_CYCLE : null),
+        expires_at: h.expires_at || '',
+        auto_renewal: !!h.auto_renewal,
+        traffic_limit_gb: hasTrafficLimit(h) ? Number(h.traffic_limit_gb) : null,
+        traffic_calc_type: h.traffic_calc_type || 'both',
+        traffic_reset_day: h.traffic_reset_day || 1,
+        renewal_url: h.renewal_url || '',
+        probe_enabled: !!h.probe_enabled,
         probe_targets: {
-          telecom: props.host.probe_targets?.telecom || '',
-          unicom: props.host.probe_targets?.unicom || '',
-          mobile: props.host.probe_targets?.mobile || '',
+          telecom: h.probe_targets?.telecom || '',
+          unicom: h.probe_targets?.unicom || '',
+          mobile: h.probe_targets?.mobile || '',
         },
-        notes: props.host.notes || '',
+        notes: h.notes || '',
       }
-      if (props.host.expires_at) {
-        const d = new Date(props.host.expires_at)
+      if (h.expires_at) {
+        const d = new Date(h.expires_at)
         expiresTimestamp.value = isNaN(d.getTime()) ? null : d.getTime()
       } else {
         expiresTimestamp.value = null
@@ -96,6 +118,14 @@ watch(
   },
   { immediate: true },
 )
+
+function handlePriceChange(val: number | null) {
+  form.value.price = val
+  if (val !== null && Number.isFinite(val) && val > 0) {
+    if (!form.value.currency) form.value.currency = 'CNY'
+    if (!form.value.billing_cycle) form.value.billing_cycle = '年付'
+  }
+}
 
 function handleDateChange(ts: number | null) {
   if (!ts) {
@@ -113,7 +143,36 @@ async function handleSave() {
   if (!props.host) return
   saving.value = true
   try {
-    await updateHostBilling(props.host.id, form.value)
+    const numericPrice =
+      form.value.price !== null && Number.isFinite(form.value.price) && form.value.price > 0
+        ? form.value.price
+        : 0
+    const cycle = (form.value.billing_cycle || '').trim()
+    const currency = (form.value.currency || '').trim()
+    const payload: HostBillingConfig = {
+      price: numericPrice,
+      currency: numericPrice > 0 ? currency : '',
+      billing_cycle: numericPrice > 0 || cycle === PAY_AS_YOU_GO_CYCLE ? cycle : '',
+      expires_at: form.value.expires_at.trim(),
+      auto_renewal: form.value.auto_renewal,
+      traffic_limit_gb:
+        form.value.traffic_limit_gb !== null &&
+        Number.isFinite(form.value.traffic_limit_gb) &&
+        form.value.traffic_limit_gb > 0
+          ? form.value.traffic_limit_gb
+          : 0,
+      traffic_calc_type: form.value.traffic_calc_type || 'both',
+      traffic_reset_day: form.value.traffic_reset_day || 1,
+      renewal_url: form.value.renewal_url.trim(),
+      probe_enabled: form.value.probe_enabled,
+      probe_targets: {
+        telecom: form.value.probe_targets.telecom.trim(),
+        unicom: form.value.probe_targets.unicom.trim(),
+        mobile: form.value.probe_targets.mobile.trim(),
+      },
+      notes: form.value.notes.trim(),
+    }
+    await updateHostBilling(props.host.id, payload)
     message.success('主机财务与流量配置已保存')
     emit('update:show', false)
     emit('saved')
@@ -139,11 +198,13 @@ async function handleSave() {
         <NGridItem>
           <NFormItem label="价格">
             <NInputNumber
-              v-model:value="form.price"
+              :value="form.price"
               :min="0"
               :precision="2"
+              clearable
               placeholder="例如: 111.11"
               style="width: 100%"
+              @update:value="handlePriceChange"
             />
           </NFormItem>
         </NGridItem>
@@ -152,9 +213,10 @@ async function handleSave() {
             <NSelect
               v-model:value="form.currency"
               :options="currencyOptions"
+              clearable
               filterable
               tag
-              placeholder="选择或输入"
+              placeholder="选择或输入币种"
             />
           </NFormItem>
         </NGridItem>
@@ -163,9 +225,10 @@ async function handleSave() {
             <NSelect
               v-model:value="form.billing_cycle"
               :options="cycleOptions"
+              clearable
               filterable
               tag
-              placeholder="选择周期"
+              placeholder="选择计费周期"
             />
           </NFormItem>
         </NGridItem>
@@ -203,6 +266,7 @@ async function handleSave() {
             <NInputNumber
               v-model:value="form.traffic_limit_gb"
               :min="0"
+              clearable
               placeholder="e.g. 1000"
               style="width: 100%"
             />

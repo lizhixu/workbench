@@ -8,6 +8,7 @@ import { useWorkspaceStore } from '../../stores/workspace'
 import { useSettingsStore } from '../../stores/settings'
 import { SETTING_KEYS } from '../../api/settings'
 import HostHeaderBanner from '../../components/host/HostHeaderBanner.vue'
+import { useScopedContainerScroll } from '../../composables/useRouteScrollMemory'
 import { subNavItems, validHostTabs } from './hostTabs'
 
 // KeepAlive 按组件名缓存页签视图，名字必须与 AppShell 里登记的一致
@@ -51,6 +52,8 @@ const activeSubTab = ref(resolveTab(route.query.tab))
 // 系统状态子页签由本页持有（DESIGN.md §9.5：Tab 在卡片外渲染），
 // SysInfoPane 只按传入的页签取数。
 const sysinfoTab = ref('process')
+const subViewPaneRef = ref<HTMLElement | null>(null)
+const { restoreNow: restoreSubTabScroll } = useScopedContainerScroll(subViewPaneRef, activeSubTab)
 
 // 系统状态子页签横向滚动：窄屏下页签放不下时，纵向滚轮转为横向滚动。
 function onTabWheel(e: WheelEvent) {
@@ -181,7 +184,7 @@ onMounted(load)
   <div class="host-detail-layout">
     <NSpin v-if="loading" class="spin-center" />
     <template v-else-if="host">
-      <!-- 顶部固定主机 Header 横幅：文件页签与其余页签保持一致，不默认折叠 -->
+      <!-- 顶部固定主机 Header 横幅：桌面端默认展开，移动端（<=768px）自动默认收起以留出工作区高度 -->
       <HostHeaderBanner :host="host" @refresh="load" />
 
       <!-- 下部主内容区：左侧窄版二级 Icon 导航 + 右侧模块面板 -->
@@ -228,9 +231,9 @@ onMounted(load)
             </div>
           </div>
 
-          <div class="sub-view-pane" :class="{ 'is-terminal': activeSubTab === 'terminal' }">
+          <div ref="subViewPaneRef" class="sub-view-pane" :class="{ 'is-terminal': activeSubTab === 'terminal' }">
             <!-- 面板按需加载，首次切换时显示等待态而不是空白 -->
-            <Suspense>
+            <Suspense @resolve="restoreSubTabScroll">
               <template #default>
                 <!-- 文件管理 -->
                 <FileManagerPane
@@ -300,6 +303,7 @@ onMounted(load)
   display: flex;
   flex-direction: column;
   height: 100%;
+  min-width: 0;
   box-sizing: border-box;
 
   .spin-center {

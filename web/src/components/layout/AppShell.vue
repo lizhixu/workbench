@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch, onMounted, onUnmounted, type Component } from 'vue'
-import { useRouter, useRoute, RouterView, type RouteLocationNormalizedLoaded } from 'vue-router'
+import { useRouter, useRoute, RouterView } from 'vue-router'
 import {
   NLayout,
   NLayoutHeader,
@@ -22,6 +22,7 @@ import { useWorkspaceStore, type WorkspaceTab } from '../../stores/workspace'
 import { useSettingsStore } from '../../stores/settings'
 import { useNotificationStore } from '../../stores/notifications'
 import { useSystemUpdateStore } from '../../stores/systemUpdate'
+import { useRouteScrollMemory } from '../../composables/useRouteScrollMemory'
 import { updatePassword } from '../../api/users'
 import {
   PersonOutline,
@@ -380,14 +381,39 @@ const keepAliveInclude = computed(() => {
   return Array.from(names)
 })
 
+interface CacheKeyRouteLike {
+  name?: string | symbol | null
+  path: string
+  params: Record<string, unknown>
+}
+
 /**
  * KeepAlive 的缓存键。同一个组件在不同参数下必须各自缓存，否则从主机 A 的
  * 详情切到主机 B，B 会复用 A 的缓存实例，看到的是上一台主机的数据。
  */
-function cacheKeyOf(r: RouteLocationNormalizedLoaded): string {
+function cacheKeyOf(r: CacheKeyRouteLike): string {
   const id = r.params.id
-  return typeof id === 'string' && id ? `${r.name as string}:${id}` : (r.name as string) || r.path
+  return typeof id === 'string' && id ? `${String(r.name)}:${id}` : String(r.name || r.path)
 }
+
+const routeRootRef = ref<HTMLElement | null>(null)
+const { prune: pruneRouteScroll } = useRouteScrollMemory({
+  router,
+  containerRef: routeRootRef,
+  getKey: cacheKeyOf,
+})
+
+watch(
+  () => workspace.tabs.map((t) => t.path),
+  () => {
+    const alive = new Set<string>([cacheKeyOf(route)])
+    for (const tab of workspace.tabs) {
+      alive.add(cacheKeyOf(router.resolve(tab.path)))
+    }
+    pruneRouteScroll(alive)
+  },
+  { flush: 'post' },
+)
 
 const userOptions = computed(() => [
   {
@@ -589,14 +615,16 @@ function handleUser(key: string) {
       </aside>
 
       <NLayoutContent class="app-body">
-        <!-- 页签是工作区，切走再切回不能丢状态（终端会话、已填的表单、
-             翻到的页码）。用 KeepAlive 缓存仍在页签里的视图；页签关闭后
-             对应 key 从 cachedViews 移除，组件随之卸载，不会一直占内存。 -->
-        <RouterView v-slot="{ Component, route: r }">
-          <KeepAlive :include="keepAliveInclude">
-            <component :is="Component" :key="cacheKeyOf(r)" />
-          </KeepAlive>
-        </RouterView>
+        <div ref="routeRootRef" class="app-route-root">
+          <!-- 页签是工作区，切走再切回不能丢状态（终端会话、已填的表单、
+               翻到的页码）。用 KeepAlive 缓存仍在页签里的视图；页签关闭后
+               对应 key 从 cachedViews 移除，组件随之卸载，不会一直占内存。 -->
+          <RouterView v-slot="{ Component, route: r }">
+            <KeepAlive :include="keepAliveInclude">
+              <component :is="Component" :key="cacheKeyOf(r)" />
+            </KeepAlive>
+          </RouterView>
+        </div>
       </NLayoutContent>
     </div>
   </NLayout>
@@ -988,6 +1016,11 @@ function handleUser(key: string) {
   /* 所有路由页面的统一内边距。页面组件自身不再设置外层 padding，
      由这一处决定留白，保证各页面对齐一致。 */
   padding: var(--page-padding);
+
+  .app-route-root {
+    height: 100%;
+    min-width: 0;
+  }
 }
 
 /* ===================== 移动端适配 ===================== */

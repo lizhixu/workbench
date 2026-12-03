@@ -6,6 +6,7 @@ import { SearchOutline } from '@vicons/ionicons5'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { useAuthStore } from '../../stores/auth'
 import { useSystemUpdateStore } from '../../stores/systemUpdate'
+import { useScopedContainerScroll } from '../../composables/useRouteScrollMemory'
 import {
   settingsSections,
   resolveSectionKey,
@@ -31,6 +32,8 @@ const visibleSections = computed(() =>
   settingsSections.filter((s) => !s.adminOnly || auth.role === 'admin'),
 )
 const activeKey = ref(resolveSectionKey(route.query.s, visibleSections.value))
+const settingsContentRef = ref<HTMLElement | null>(null)
+useScopedContainerScroll(settingsContentRef, activeKey)
 
 function selectSection(key: string) {
   if (activeKey.value === key) return
@@ -151,7 +154,7 @@ onMounted(() => {
     </aside>
 
     <!-- 右侧内容：分区组件 KeepAlive 缓存，切分区不丢已填表单 -->
-    <main class="settings-content">
+    <main ref="settingsContentRef" class="settings-content">
       <KeepAlive>
         <component :is="activeSection.component" :key="activeSection.key" />
       </KeepAlive>

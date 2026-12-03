@@ -273,7 +273,7 @@ async function handleAiGenerate() {
 </script>
 
 <template>
-  <div class="terminal-pane">
+  <div class="terminal-pane" data-scroll-ignore>
     <!-- 顶栏 Shell Tabs + 主题选择 + 远程协助 Modal -->
     <div class="terminal-top-toolbar">
       <div class="shell-tabs">

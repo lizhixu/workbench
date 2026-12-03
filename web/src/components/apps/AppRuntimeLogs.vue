@@ -338,7 +338,11 @@ watch([tail, since, timestamps], () => {
 })
 watch(autoRefresh, () => startPolling())
 onActivated(() => {
-  if (props.active) initOrRefresh()
+  if (props.active) {
+    void initOrRefresh().then(() => {
+      if (follow.value) void scrollToBottom()
+    })
+  }
 })
 onDeactivated(() => stopPolling(true))
 onUnmounted(() => stopPolling(true))

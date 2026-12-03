@@ -52,6 +52,16 @@ import { listNetworkNodes } from '../../api/network'
 import { listGroups, type HostGroup } from '../../api/groups'
 import { copyToClipboard } from '../../utils/clipboard'
 import { formatUpgradeStage } from '../../utils/upgrade'
+import {
+  hasNumericPrice,
+  hasBillingPrice as hasPrice,
+  formatBillingPrice as formatPrice,
+  hasTrafficLimit,
+  hasExpiresAt,
+  hasBillingNotes,
+  hasRenewalUrl,
+  hasHostBillingSummary as hasBilling,
+} from '../../utils/billing'
 import { useIsMobile } from '../../composables/useIsMobile'
 import { FALLBACK_RATES, getCnyRates, toCny, formatMoney, formatCny, type CnyRates } from '../../utils/exchangeRate'
 import type { Host } from '../../api/types'
@@ -523,36 +533,15 @@ function goDetail(host: Host, tab = 'metrics') {
   router.push({ path: `/hosts/${host.id}`, query: { tab } })
 }
 
-function hasPrice(h: Host): boolean {
-  return h.price !== undefined && h.price !== null && !isNaN(Number(h.price))
-}
-
-function hasBilling(h: Host): boolean {
-  return (
-    hasPrice(h) ||
-    (h.traffic_limit_gb !== undefined && h.traffic_limit_gb !== null && Number(h.traffic_limit_gb) > 0) ||
-    !!h.expires_at ||
-    (!!h.notes && h.notes.trim() !== '')
-  )
-}
-
-function formatPrice(h: Host): string {
-  if (!hasPrice(h)) return '-'
-  const curMap: Record<string, string> = { CNY: '¥', USD: '$', EUR: '€', HKD: 'HK$', JPY: '¥', GBP: '£', USDT: 'USDT ' }
-  const cur = curMap[h.currency || 'CNY'] || `${h.currency || ''} `
-  const p = `${cur}${h.price}`
-  const c = h.billing_cycle ? ` / ${h.billing_cycle}` : ''
-  return `${p}${c}`.trim()
-}
-
 function formatHostTraffic(h: Host): string {
-  if (!h.traffic_limit_gb) return '-'
+  if (!hasTrafficLimit(h)) return '-'
+  const limitGb = Number(h.traffic_limit_gb)
   let used = (h.month_rx || 0) + (h.month_tx || 0)
   if (h.traffic_calc_type === 'out') used = h.month_tx || 0
   else if (h.traffic_calc_type === 'in') used = h.month_rx || 0
   const usedGB = used / (1 << 30)
-  const pct = Math.round((usedGB / h.traffic_limit_gb) * 100)
-  return `${usedGB.toFixed(1)}G/${h.traffic_limit_gb}G (${pct}%)`
+  const pct = Math.round((usedGB / limitGb) * 100)
+  return `${usedGB.toFixed(1)}G/${limitGb}G (${pct}%)`
 }
 
 function getTrafficTooltip(h: Host): string {
@@ -601,7 +590,7 @@ const costSummary = computed(() => {
   const annualByCur: Record<string, number> = {}
   const remainingByCur: Record<string, number> = {}
   for (const h of store.hosts) {
-    if (!hasPrice(h)) continue
+    if (!hasNumericPrice(h)) continue
     const priceCny = toCny(Number(h.price), h.currency, cnyRates.value)
     if (priceCny === null) { excluded++; continue }
     const cur = (h.currency || 'CNY').toUpperCase()
@@ -1314,18 +1303,18 @@ onUnmounted(() => {
                 <span class="billing-label">资费</span>
                 <span class="billing-value" :title="formatPrice(host)">{{ formatPrice(host) }}</span>
               </div>
-              <div v-if="host.traffic_limit_gb" class="billing-line" :title="getTrafficTooltip(host)">
+              <div v-if="hasTrafficLimit(host)" class="billing-line" :title="getTrafficTooltip(host)">
                 <span class="billing-label">流量</span>
                 <span class="billing-value">{{ formatHostTraffic(host) }}</span>
               </div>
-              <div v-if="host.expires_at" class="billing-line">
+              <div v-if="hasExpiresAt(host)" class="billing-line">
                 <span class="billing-label">到期</span>
                 <div class="expiry-group" :class="getExpiryClass(host.expires_at)" :title="`${host.expires_at} (${getExpiryDaysText(host.expires_at)})`">
                   <span class="expiry-date">{{ host.expires_at }}</span>
                   <span class="expiry-badge">{{ getExpiryDaysText(host.expires_at) }}</span>
                   <span v-if="host.auto_renewal" class="auto-renew-badge">自续</span>
                   <a
-                    v-if="host.renewal_url"
+                    v-if="hasRenewalUrl(host)"
                     :href="host.renewal_url"
                     target="_blank"
                     class="renewal-link-icon"
@@ -1337,9 +1326,9 @@ onUnmounted(() => {
                 </div>
               </div>
               <!-- 备注行：配了就展示，没配隐藏 -->
-              <div v-if="host.notes && host.notes.trim()" class="billing-line" :title="`备注: ${host.notes}`">
+              <div v-if="hasBillingNotes(host)" class="billing-line" :title="`备注: ${host.notes}`">
                 <span class="billing-label">备注</span>
-                <span class="billing-value muted-notes">{{ host.notes }}</span>
+                <span class="billing-value muted-notes">{{ host.notes?.trim() }}</span>
               </div>
             </div>
 

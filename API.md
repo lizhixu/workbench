@@ -226,6 +226,7 @@
 | PUT | `/apps/:id/proxy` | 绑定域名（全量替换；缺证书的域名先按 HTTP 生效，管理员可后台签发并自动升级 HTTPS，见下） |
 | DELETE | `/apps/:id/proxy` | 解绑（同时清理应用主机与网关主机配置） |
 | GET/POST | `/apps/webhook/:token` | 应用级通用 Webhook 触发器（token-in-path 或 `Authorization: Bearer <token>` 鉴权，安全入口豁免）：`git` 来源校验分支与 `watch_paths` 后触发构建（`trigger=webhook`）；`image` / `raw_compose` 来源支持 CI 触发镜像升级（免 `branch` 校验，可传 `{tag?, image?, actor?}` 仅允许同镜像仓库切换 tag，`trigger=ci` 或 `webhook`），全部结果写入应用触发动态 |
+| POST | `/apps/:id/actions/setup` | 通过 GitHub App 一键写入 Actions Secrets（`WATCHMAN_WEBHOOK_URL` / `WATCHMAN_WEBHOOK_TOKEN`，admin 可选 `include_registry_secrets` 附带 `REGISTRY_USERNAME` / `REGISTRY_PASSWORD`）并提交 `.github/workflows/watchman-deploy.yml` `{repo?, branch?, write_secrets?, write_workflow?, overwrite_workflow?, include_registry_secrets?}`；缺失 App 写权限返回 403 并附 `needs_permission_upgrade` / `missing_permissions` / `settings_url`；目标文件已存在且未传 `overwrite_workflow` 返回 409；高危审计 `app_actions_setup` |
 | POST | `/apps/inspect-image` | 镜像元数据免拉取只读探测 `{image, registry_vault_id?}` → Registry V2 / OCI 真实端口 / 环境变量 / 卷 / 启动命令；支持选填私有仓库 Vault 凭据（Basic / Bearer 令牌交换），探测失败返回 HTTP 200 `{data: null, error}` 防止代理网关拦截 502 |
 | POST | `/apps/inspect-repo` | GitHub 仓库探测 `{repo_url, branch?, auth_vault_id?, build_context?}` → 目标/默认分支、Dockerfile / Compose / `.env.example` 解析（只读，按 `Vault > GitHub App 安装令牌 > 公开匿名` 取数，探测失败返回 HTTP 200 `{data: null, error}`） |
 | POST | `/apps/inspect-container` | 主机既有 Docker 容器只读探测 `{host_id, container}`（仅 admin/operator，受频控，免审计，失败返回 HTTP 200 `{data: null, error}`）→ 联合 `docker inspect` + 本地 `docker image inspect` 对比剔除镜像固有 ENV 与默认 `Cmd`/`Entrypoint`/`WorkingDir`，识别内部挂载与外部 Compose 栈，按需推荐 `image` 或自动合成自包含 `compose_content`（绝对挂载路径 + `external: true` 命名卷/外部网络），并检测重复纳管 |
@@ -270,10 +271,10 @@ Body `{domains: [{domain, cert_id?, https?, force_https?}], mode: local|gateway,
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/github-app/status` | App 配置与安装概览（`configured` / `app_id` / `slug` / `webhook_url` / `installations`） |
+| GET | `/github-app/status` | App 配置与安装概览（`configured` / `app_id` / `slug` / `webhook_url` / `installations`（含 `permissions`） / `actions_permissions_required`） |
 | GET | `/github-app/installations/repos` | 全部未暂停安装的仓库清单（App 令牌取数，按最新推送倒序，包含 `installation_id` / `account` / `account_type` / `full_name` / `private` / `description` / `default_branch` / `language` / `pushed_at`） |
 | GET | `/github-app/repos/:owner/:repo/branches` | 仓库分支（App 令牌取数；不在安装范围 404） |
-| POST | `/github-app/manifest` | 生成 Manifest（`name` 可空 → 自动生成唯一名；`state` 内存 15 分钟过期） |
+| POST | `/github-app/manifest` | 生成 Manifest（`name` 可空 → 自动生成唯一名；`state` 内存 15 分钟过期；申请 `contents:write`、`metadata:read`、`workflows:write`、`secrets:write`） |
 | POST | `/github-app/manifest/exchange` | 验 `state` 后换 code 落盘（私钥可用性校验） |
 | POST | `/github-app/config` | 手动填写 App ID / 私钥 / Webhook Secret（私钥可用性校验） |
 | POST | `/github-app/installations/sync` | 同步安装与仓库清单 |

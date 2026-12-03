@@ -17,8 +17,8 @@ import {
 } from '@vicons/ionicons5'
 import {
   cancelDeployment, deployApp, diagnoseDeployment, getApp, getAppStatus, getDeployment, listDeployments, restartApp,
-  rollbackApp, startApp, stopApp, updateApp, upgradeApp, listAppTriggers,
-  type AppEntity, type AppStatus, type Deployment, type TriggerEvent, type AIDiagnosis,
+  rollbackApp, startApp, stopApp, updateApp, upgradeApp, listAppTriggers, setupAppActions,
+  type AppEntity, type AppStatus, type Deployment, type TriggerEvent, type AIDiagnosis, type ActionsSetupResponse,
   backupAppVolumes, listVolumeBackups, restoreVolumeArchive, deleteVolumeArchive,
   scanVolumeUploads, commitVolumeUploadRestore,
   volumeArchiveDownloadUrl, type VolumeArchive, type DiscoveredVolume,
@@ -36,7 +36,15 @@ import {
 import { dockerAll, installDocker, listHosts } from '../../api/hosts'
 import { listNetworkNodes } from '../../api/network'
 import {
-  getGitHubAppStatus, listGitHubAppBranches, type GitHubAppStatus,
+  getGitHubAppStatus,
+  listGitHubAppBranches,
+  syncGitHubAppInstallations,
+  GITHUB_APP_PERM_LABELS,
+  hasInstallationPermissionsSnapshot,
+  getMissingActionsPermissions,
+  githubAppPermissionsUrl,
+  githubAppInstallSettingsUrl,
+  type GitHubAppStatus,
 } from '../../api/git'
 import { bothMeshed } from '../../utils/mesh'
 import { fmtDateTime } from '../../utils/time'
@@ -774,6 +782,7 @@ async function doUnbindProxy() {
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
 const canWrite = computed(() => auth.role === 'admin' || auth.role === 'operator')
+const isAdmin = computed(() => auth.role === 'admin')
 const deploying = computed(() => status.value?.deploying ?? false)
 
 const webhookURL = computed(() => {
@@ -2631,6 +2640,186 @@ async function dismissLegacyNotice() {
 }
 
 const showWorkflowModal = ref(false)
+const actionsPushRepo = ref<string | null>(null)
+const actionsPushBranch = ref<string | null>('main')
+const actionsWriteSecrets = ref(true)
+const actionsWriteWorkflow = ref(true)
+const actionsOverwriteWorkflow = ref(false)
+const actionsIncludeRegistrySecrets = ref(false)
+const actionsBranchList = ref<string[]>([])
+const actionsBranchesLoading = ref(false)
+const pushingActions = ref(false)
+const syncingActionsApp = ref(false)
+const actionsPushResult = ref<ActionsSetupResponse | null>(null)
+const actionsPushError = ref<{
+  message: string
+  needsPermissionUpgrade?: boolean
+  missingPermissions?: string[]
+  settingsUrl?: string
+  installSettingsUrl?: string
+} | null>(null)
+
+const ghAppRepoOptions = computed(() => {
+  const seen = new Set<string>()
+  const opts: Array<{ label: string; value: string; default_branch?: string }> = []
+  for (const inst of githubAppStatus.value?.installations || []) {
+    if (inst.suspended) continue
+    for (const r of inst.repos || []) {
+      const key = r.full_name.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      opts.push({
+        label: r.private ? `${r.full_name} (私有)` : r.full_name,
+        value: r.full_name,
+        default_branch: r.default_branch || 'main',
+      })
+    }
+  }
+  return opts
+})
+
+const actionsBranchOptions = computed(() => {
+  const list = actionsBranchList.value.length > 0
+    ? actionsBranchList.value
+    : [actionsPushBranch.value || 'main']
+  return Array.from(new Set(list)).map((b) => ({ label: b, value: b }))
+})
+
+const matchedActionsInstallation = computed(() => {
+  const norm = normalizeRepoUrl(actionsPushRepo.value || '')
+  if (!norm || !githubAppStatus.value?.configured) return null
+  return (githubAppStatus.value.installations || []).find(
+    (inst) => !inst.suspended && (inst.repos || []).some((r) => r.full_name.toLowerCase() === norm),
+  ) || null
+})
+
+const actionsKnownMissingPerms = computed(() => {
+  const inst = matchedActionsInstallation.value
+  if (!inst || !hasInstallationPermissionsSnapshot(inst)) return []
+  return getMissingActionsPermissions(
+    inst.permissions,
+    githubAppStatus.value?.actions_permissions_required || ['contents', 'workflows', 'secrets'],
+  )
+})
+
+let actionsBranchReqSeq = 0
+async function refreshActionsBranches(repoInput: string | null) {
+  const norm = normalizeRepoUrl(repoInput || '')
+  actionsBranchList.value = []
+  if (!norm || !githubAppStatus.value?.configured) return
+  const inst = matchedActionsInstallation.value
+  if (!inst) return
+  const matchedRepo = (inst.repos || []).find((r) => r.full_name.toLowerCase() === norm)
+  if (matchedRepo?.default_branch) {
+    actionsPushBranch.value = matchedRepo.default_branch
+  }
+  const [owner, repo] = norm.split('/')
+  if (!owner || !repo) return
+  const seq = ++actionsBranchReqSeq
+  actionsBranchesLoading.value = true
+  try {
+    const list = await listGitHubAppBranches(owner, repo)
+    if (seq !== actionsBranchReqSeq) return
+    actionsBranchList.value = list
+    if (matchedRepo?.default_branch && list.includes(matchedRepo.default_branch)) {
+      actionsPushBranch.value = matchedRepo.default_branch
+    } else if (list.length > 0 && (!actionsPushBranch.value || !list.includes(actionsPushBranch.value))) {
+      actionsPushBranch.value = list[0]
+    }
+  } catch {
+    // 分支加载失败不阻断手工输入
+  } finally {
+    if (seq === actionsBranchReqSeq) actionsBranchesLoading.value = false
+  }
+}
+
+function openWorkflowModal() {
+  actionsPushResult.value = null
+  actionsPushError.value = null
+  const curRepo = (app.value?.ci_repo || '').trim()
+  actionsPushRepo.value = normalizeRepoUrl(curRepo) || curRepo || null
+  actionsPushBranch.value = 'main'
+  actionsWriteSecrets.value = true
+  actionsWriteWorkflow.value = true
+  actionsOverwriteWorkflow.value = false
+  actionsIncludeRegistrySecrets.value = isAdmin.value && !actionsImageInfo.value.isGHCR && !!app.value?.registry_vault_id
+  showWorkflowModal.value = true
+  if (!githubAppStatus.value) {
+    loadGitHubAppStatus().then(() => {
+      if (showWorkflowModal.value) refreshActionsBranches(actionsPushRepo.value)
+    })
+  } else {
+    refreshActionsBranches(actionsPushRepo.value)
+  }
+}
+
+function handleActionsRepoChange(next: string | null) {
+  actionsPushError.value = null
+  actionsPushResult.value = null
+  refreshActionsBranches(next)
+}
+
+async function pushActionsToRepo() {
+  if (!app.value?.id || !canWrite.value) return
+  const repoVal = (actionsPushRepo.value || '').trim()
+  if (!repoVal) {
+    message.warning('请填写或选择目标 GitHub 仓库')
+    return
+  }
+  pushingActions.value = true
+  actionsPushResult.value = null
+  actionsPushError.value = null
+  try {
+    const res = await setupAppActions(app.value.id, {
+      repo: repoVal,
+      branch: (actionsPushBranch.value || '').trim() || undefined,
+      write_secrets: actionsWriteSecrets.value,
+      write_workflow: actionsWriteWorkflow.value,
+      overwrite_workflow: actionsOverwriteWorkflow.value,
+      include_registry_secrets: actionsIncludeRegistrySecrets.value,
+    })
+    actionsPushResult.value = res
+    if (res.data?.branch) {
+      actionsPushBranch.value = res.data.branch
+    }
+    // 推送过程中服务端可能刚刚用最新 token 刷新了该安装的权限缓存，同步刷一次状态让标签即时对齐。
+    await loadGitHubAppStatus()
+    message.success('已成功推送到 GitHub 仓库')
+  } catch (e: any) {
+    actionsPushError.value = {
+      message: e?.message || '推送失败',
+      needsPermissionUpgrade: e?.needsPermissionUpgrade,
+      missingPermissions: e?.missingPermissions,
+      settingsUrl: e?.settingsUrl,
+      installSettingsUrl: e?.installSettingsUrl,
+    }
+    message.error(e?.message || '推送失败')
+  } finally {
+    pushingActions.value = false
+  }
+}
+
+async function syncAndRetryActionsPush() {
+  syncingActionsApp.value = true
+  try {
+    const installations = await syncGitHubAppInstallations()
+    if (githubAppStatus.value) {
+      githubAppStatus.value.installations = installations
+    } else {
+      await loadGitHubAppStatus()
+    }
+    await pushActionsToRepo()
+  } catch (e: any) {
+    message.error(e?.message || '同步安装失败')
+  } finally {
+    syncingActionsApp.value = false
+  }
+}
+
+function openExternalUrl(url?: string) {
+  if (!url) return
+  window.open(url, '_blank')
+}
 const actionsImageInfo = computed(() => {
   let rawImg = (app.value?.image || '').trim()
   if (!rawImg && app.value?.compose_content) {
@@ -2667,13 +2856,14 @@ const actionsWorkflowYAML = computed(() => {
           registry: ${registry}
           username: \${{ secrets.REGISTRY_USERNAME }}
           password: \${{ secrets.REGISTRY_PASSWORD }}`
+  const triggerBranch = (actionsPushBranch.value || '').trim() || 'main'
   const webhookBody = app.value?.source_type === 'raw_compose'
     ? `"{\\"actor\\":\\"\${{ github.actor }}\\"}"`
     : `"{\\"tag\\":\\"sha-\${{ github.sha }}\\",\\"actor\\":\\"\${{ github.actor }}\\"}"`
   return `name: Build & Deploy to Watchman
 on:
   push:
-    branches: [main]
+    branches: [${triggerBranch}]
 
 ${permissionsBlock}
 
@@ -3356,7 +3546,7 @@ onUnmounted(() => {
                   <NCode :code="bearerWebhookURL" />
                   <NButton size="tiny" @click="copyBearerWebhook">复制地址</NButton>
                   <NButton size="tiny" @click="copyWebhookToken">复制 Token</NButton>
-                  <NButton size="tiny" type="primary" secondary @click="showWorkflowModal = true">
+                  <NButton size="tiny" type="primary" secondary @click="openWorkflowModal">
                     查看 Actions 工作流模板
                   </NButton>
                 </div>
@@ -4777,11 +4967,167 @@ onUnmounted(() => {
       v-model:show="showWorkflowModal"
       preset="card"
       title="GitHub Actions 自动构建与部署工作流"
-      style="width: 720px; max-width: 94vw"
+      style="width: 740px; max-width: 94vw"
     >
       <NSpace vertical :size="12">
+        <div
+          v-if="canWrite"
+          style="padding:12px 14px;border-radius:8px;border:1px solid var(--border-color);background:var(--bg-card-subtle)"
+        >
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+            <span style="font-size:13px;font-weight:600">一键自动配置到 GitHub 仓库（通过 GitHub App）</span>
+            <NTag v-if="!githubAppStatus?.configured" size="tiny" type="default">未配置 GitHub App</NTag>
+            <NTag v-else-if="matchedActionsInstallation && actionsKnownMissingPerms.length === 0" size="tiny" type="success">
+              已授权仓库
+            </NTag>
+            <NTag v-else-if="matchedActionsInstallation && actionsKnownMissingPerms.length > 0" size="tiny" type="warning">
+              App 权限待升级
+            </NTag>
+            <NTag v-else size="tiny" type="default">请确认仓库授权范围</NTag>
+          </div>
+
+          <NSpace vertical :size="10">
+            <div style="display:grid;grid-template-columns:1fr 200px;gap:10px">
+              <div>
+                <div style="font-size:12px;color:var(--text-secondary);margin-bottom:4px">目标 GitHub 仓库</div>
+                <NSelect
+                  v-model:value="actionsPushRepo"
+                  size="small"
+                  :options="ghAppRepoOptions"
+                  filterable
+                  tag
+                  clearable
+                  placeholder="选择已授权仓库或输入 owner/repo"
+                  @update:value="handleActionsRepoChange"
+                />
+              </div>
+              <div>
+                <div style="font-size:12px;color:var(--text-secondary);margin-bottom:4px">触发分支</div>
+                <NSelect
+                  v-model:value="actionsPushBranch"
+                  size="small"
+                  :options="actionsBranchOptions"
+                  :loading="actionsBranchesLoading"
+                  filterable
+                  tag
+                  clearable
+                  placeholder="默认主分支"
+                />
+              </div>
+            </div>
+
+            <NSpace wrap :size="14">
+              <NCheckbox v-model:checked="actionsWriteSecrets">
+                写入 Actions Secrets（WEBHOOK_URL / TOKEN）
+              </NCheckbox>
+              <NCheckbox v-model:checked="actionsWriteWorkflow">
+                提交工作流文件（.github/workflows/watchman-deploy.yml）
+              </NCheckbox>
+              <NCheckbox v-if="actionsWriteWorkflow" v-model:checked="actionsOverwriteWorkflow">
+                覆盖已有工作流文件
+              </NCheckbox>
+              <NCheckbox
+                v-if="actionsWriteSecrets && !actionsImageInfo.isGHCR && app?.registry_vault_id && isAdmin"
+                v-model:checked="actionsIncludeRegistrySecrets"
+              >
+                同步私有镜像仓库凭据（REGISTRY_USERNAME / PASSWORD）
+              </NCheckbox>
+            </NSpace>
+
+            <NAlert v-if="!githubAppStatus?.configured" type="info" :show-icon="true">
+              尚未配置 GitHub App，可先在「<a href="/settings?s=git" @click.prevent="router.push('/settings?s=git'); showWorkflowModal = false">系统设置 → Git 集成</a>」一键创建并安装 GitHub App，或复制下方配置手动添加到 GitHub。
+            </NAlert>
+            <NAlert v-else-if="actionsKnownMissingPerms.length > 0 && !actionsPushError?.needsPermissionUpgrade" type="warning" :show-icon="true">
+              <div>
+                当前 GitHub App 安装缺少所需写权限：<b>{{ actionsKnownMissingPerms.map((k) => GITHUB_APP_PERM_LABELS[k] || k).join('、') }}</b>。
+              </div>
+              <NSpace style="margin-top:6px" :size="8">
+                <NButton size="tiny" type="primary" @click="openExternalUrl(githubAppPermissionsUrl(githubAppStatus?.slug))">
+                  前往 GitHub 升级 App 权限
+                </NButton>
+                <NButton
+                  v-if="matchedActionsInstallation"
+                  size="tiny"
+                  secondary
+                  @click="openExternalUrl(githubAppInstallSettingsUrl(matchedActionsInstallation))"
+                >
+                  去安装页确认授权
+                </NButton>
+                <NButton size="tiny" :loading="syncingActionsApp" @click="syncAndRetryActionsPush">
+                  同步安装并重试
+                </NButton>
+              </NSpace>
+            </NAlert>
+
+            <NAlert v-if="actionsPushError" :type="actionsPushError.needsPermissionUpgrade ? 'warning' : 'error'" :show-icon="true">
+              <div>{{ actionsPushError.message }}</div>
+              <NSpace v-if="actionsPushError.needsPermissionUpgrade || actionsPushError.installSettingsUrl" style="margin-top:6px" :size="8">
+                <NButton
+                  v-if="actionsPushError.settingsUrl"
+                  size="tiny"
+                  type="primary"
+                  @click="openExternalUrl(actionsPushError.settingsUrl)"
+                >
+                  前往 GitHub App 权限设置
+                </NButton>
+                <NButton
+                  v-if="actionsPushError.installSettingsUrl"
+                  size="tiny"
+                  secondary
+                  @click="openExternalUrl(actionsPushError.installSettingsUrl)"
+                >
+                  去安装页确认授权
+                </NButton>
+                <NButton
+                  v-if="actionsPushError.needsPermissionUpgrade"
+                  size="tiny"
+                  :loading="syncingActionsApp"
+                  @click="syncAndRetryActionsPush"
+                >
+                  同步安装并重试
+                </NButton>
+              </NSpace>
+            </NAlert>
+
+            <NAlert v-if="actionsPushResult" type="success" :show-icon="true">
+              <div>
+                已推送至 <b>{{ actionsPushResult.data.repo }}</b>（分支 <code>{{ actionsPushResult.data.branch }}</code>）：
+                <template v-if="actionsPushResult.data.secrets?.length">
+                  Secrets：{{ actionsPushResult.data.secrets.map((s) => `${s.name}(${s.status === 'created' ? '新建' : '已更新'})`).join('、') }}；
+                </template>
+                <template v-if="actionsPushResult.data.workflow_path">
+                  工作流文件{{ actionsPushResult.data.workflow_action === 'updated' ? '已更新' : '已创建' }}。
+                </template>
+                <span v-if="!actionsPushResult.public_url_configured" style="color:var(--n-warning-color)">
+                  （提醒：面板尚未绑定公网域名，请确认 GitHub Actions 可访问 {{ actionsPushResult.webhook_url }}）
+                </span>
+              </div>
+              <NSpace v-if="actionsPushResult.data.commit_url || actionsPushResult.data.workflow_url" style="margin-top:6px" :size="8">
+                <NButton v-if="actionsPushResult.data.commit_url" size="tiny" secondary @click="openExternalUrl(actionsPushResult.data.commit_url)">
+                  查看 Commit
+                </NButton>
+                <NButton v-if="actionsPushResult.data.workflow_url" size="tiny" secondary @click="openExternalUrl(actionsPushResult.data.workflow_url)">
+                  查看工作流文件
+                </NButton>
+              </NSpace>
+            </NAlert>
+
+            <div style="display:flex;justify-content:flex-end">
+              <NButton
+                size="small"
+                type="primary"
+                :loading="pushingActions"
+                :disabled="!githubAppStatus?.configured || !actionsPushRepo || (!actionsWriteSecrets && !actionsWriteWorkflow)"
+                @click="pushActionsToRepo"
+              >
+                一键推送到 GitHub 仓库
+              </NButton>
+            </div>
+          </NSpace>
+        </div>
+
         <NAlert type="info" :show-icon="true">
-          在 GitHub 仓库的 <b>Settings → Secrets and variables → Actions</b> 添加以下 Repository secrets<span v-if="!actionsImageInfo.isGHCR">（非 GHCR 镜像源需额外配置 <code>REGISTRY_USERNAME</code> 与 <code>REGISTRY_PASSWORD</code>）</span>，然后将下方 YAML 保存到仓库的 <code>.github/workflows/watchman-deploy.yml</code>。
+          如需手动配置，请在 GitHub 仓库的 <b>Settings → Secrets and variables → Actions</b> 添加以下 Repository secrets<span v-if="!actionsImageInfo.isGHCR">（非 GHCR 镜像源需额外配置 <code>REGISTRY_USERNAME</code> 与 <code>REGISTRY_PASSWORD</code>）</span>，然后将下方 YAML 保存到仓库的 <code>.github/workflows/watchman-deploy.yml</code>。
         </NAlert>
         <NDescriptions :column="1" bordered size="small" label-placement="left">
           <NDescriptionsItem label="WATCHMAN_WEBHOOK_URL">

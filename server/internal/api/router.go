@@ -319,6 +319,9 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 			}
 		}
 		appHandlers.SetImageAuthProber(registry.InspectWithOptions, imgVaultFn)
+		if githubAppStore != nil {
+			appHandlers.SetActionsSetup(githubapp.NewActionsSetupService(githubAppStore, ghClient, ghProvider))
+		}
 		if aiAssistant != nil {
 			appHandlers.SetAI(func(ctx context.Context, command, stdout, stderr string, exitCode int32) (any, error) {
 				return aiAssistant.AnalyzeExecResult(ctx, command, stdout, stderr, exitCode)
@@ -2632,6 +2635,7 @@ func deriveAllMutationRules() []mutationRule {
 		{http.MethodPost, "/api/v1/github-app/config", "github_app_config", "system", "", audit.RiskHigh, "保存 GitHub App 配置"},
 		{http.MethodDelete, "/api/v1/github-app", "github_app_disconnect", "system", "", audit.RiskHigh, "断开 GitHub App"},
 		{http.MethodPost, "/api/v1/github-app/installations/sync", "github_app_install_sync", "system", "", "", "同步 GitHub App 安装"},
+		{http.MethodPost, "/api/v1/apps/:id/actions/setup", "app_actions_setup", "app", "id", audit.RiskHigh, "推送 GitHub Actions 工作流与密钥到仓库"},
 		// Cross-host service migration: moves the app (and optionally its
 		// volumes, via S3) to another host and reroutes traffic — high-risk.
 		{http.MethodPost, "/api/v1/apps/:id/migrate", "app_migrate", "app", "id", audit.RiskHigh, "迁移应用"},

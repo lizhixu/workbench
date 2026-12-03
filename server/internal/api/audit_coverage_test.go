@@ -66,6 +66,7 @@ func TestDeriveMutationActionCoverage(t *testing.T) {
 		{http.MethodPost, "/api/v1/github-app/config", "github_app_config", "system", audit.RiskHigh},
 		{http.MethodDelete, "/api/v1/github-app", "github_app_disconnect", "system", audit.RiskHigh},
 		{http.MethodPost, "/api/v1/github-app/installations/sync", "github_app_install_sync", "system", ""},
+		{http.MethodPost, "/api/v1/apps/:id/actions/setup", "app_actions_setup", "app", audit.RiskHigh},
 		// Groups.
 		{http.MethodPost, "/api/v1/groups/:id/users", "group_grant", "group", audit.RiskHigh},
 		// Commands.

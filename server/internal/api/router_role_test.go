@@ -137,6 +137,7 @@ func TestRoleGates(t *testing.T) {
 		{"结束进程", "POST", "/api/v1/hosts/" + host + "/processes/1/kill", false, true},
 		{"Docker 操作", "POST", "/api/v1/hosts/" + host + "/docker/start", false, true},
 		{"触发安全扫描", "POST", "/api/v1/hosts/" + host + "/scans", false, true},
+		{"推送 Actions 工作流", "POST", "/api/v1/apps/no-such-app/actions/setup", false, true},
 
 		{"解绑主机", "DELETE", "/api/v1/hosts/" + host, false, false},
 		{"改主机分组", "PUT", "/api/v1/hosts/" + host + "/group", false, false},

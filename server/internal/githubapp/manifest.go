@@ -7,15 +7,21 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 )
+
+// ActionsRequiredPermissions lists the repository permission keys (each
+// needing "write") required by a GitHub App installation token to push
+// workflow files and Actions repository secrets via the REST API.
+var ActionsRequiredPermissions = []string{"contents", "workflows", "secrets"}
 
 // BuildManifest renders the GitHub App manifest for the create flow. The
 // manifest is submitted by the browser (form POST) to GitHub, which creates
 // the App and redirects back with a one-hour code for the exchange step.
-// Permissions stay minimal for v1: read repository contents and metadata,
-// subscribe to push events only. Pull-request/checks permissions (needed for
-// PR preview deployments) are deliberately left out of v1.
+// Permissions cover git fetch / repo inspect (contents, metadata) plus
+// one-click GitHub Actions CI setup (contents:write, workflows:write,
+// secrets:write). Push events only; PR/checks permissions remain out of scope.
 //
 // The CSRF state is embedded in redirect_url's query string, NOT in the
 // submit URL: GitHub does not promise to carry arbitrary query parameters
@@ -38,11 +44,59 @@ func BuildManifest(panelURL, appName, state string) map[string]any {
 		"redirect_url": redirect,
 		"public":       true,
 		"default_permissions": map[string]string{
-			"contents": "read",
-			"metadata": "read",
+			"contents":  "write",
+			"metadata":  "read",
+			"workflows": "write",
+			"secrets":   "write",
 		},
 		"default_events": []string{"push"},
 	}
+}
+
+// MissingActionsPermissions returns the subset of ActionsRequiredPermissions
+// that do not currently have "write" access in perms.
+func MissingActionsPermissions(perms map[string]string) []string {
+	return MissingActionsPermissionsFor(perms, true, true)
+}
+
+// MissingActionsPermissionsFor returns missing write permissions for the
+// requested Actions setup operations.
+func MissingActionsPermissionsFor(perms map[string]string, needWorkflow, needSecrets bool) []string {
+	var missing []string
+	if needWorkflow {
+		if perms["contents"] != "write" {
+			missing = append(missing, "contents")
+		}
+		if perms["workflows"] != "write" {
+			missing = append(missing, "workflows")
+		}
+	}
+	if needSecrets && perms["secrets"] != "write" {
+		missing = append(missing, "secrets")
+	}
+	return missing
+}
+
+// AppPermissionsURL returns the GitHub web URL where the App owner can upgrade
+// the App's repository permissions.
+func AppPermissionsURL(slug string) string {
+	s := strings.TrimSpace(slug)
+	if s == "" {
+		return "https://github.com/settings/apps"
+	}
+	return "https://github.com/settings/apps/" + url.PathEscape(s) + "/permissions"
+}
+
+// InstallationSettingsURL returns the GitHub web URL for managing one App
+// installation (repository scope & approving pending permission updates).
+func InstallationSettingsURL(inst Installation) string {
+	if inst.ID <= 0 {
+		return ""
+	}
+	if inst.AccountType == "Organization" && inst.AccountLogin != "" {
+		return fmt.Sprintf("https://github.com/organizations/%s/settings/installations/%d", url.PathEscape(inst.AccountLogin), inst.ID)
+	}
+	return fmt.Sprintf("https://github.com/settings/installations/%d", inst.ID)
 }
 
 // DefaultAppName generates a name for the manifest flow when the operator

@@ -80,9 +80,10 @@ func (h *Handlers) webhookURL(c *gin.Context) string {
 func (h *Handlers) status(c *gin.Context) {
 	cfg, ok := h.store.GetConfig()
 	resp := gin.H{
-		"configured":    ok,
-		"webhook_url":   h.webhookURL(c),
-		"installations": h.store.Installations(),
+		"configured":                   ok,
+		"webhook_url":                  h.webhookURL(c),
+		"installations":                h.store.Installations(),
+		"actions_permissions_required": ActionsRequiredPermissions,
 	}
 	if ok {
 		resp["app_id"] = cfg.AppID
@@ -438,7 +439,8 @@ func (h *Handlers) webhookInstallation(c *gin.Context, body []byte) {
 				Login string `json:"login"`
 				Type  string `json:"type"`
 			} `json:"account"`
-			TargetType string `json:"target_type"`
+			TargetType  string            `json:"target_type"`
+			Permissions map[string]string `json:"permissions,omitempty"`
 		} `json:"installation"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil || payload.Installation == nil {
@@ -454,11 +456,15 @@ func (h *Handlers) webhookInstallation(c *gin.Context, body []byte) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "删除安装记录失败: " + err.Error()})
 			return
 		}
+		if h.provider != nil {
+			h.provider.ResetCache()
+		}
 	case "suspend", "unsuspend", "created", "new_permissions_accepted":
 		rec := Installation{
-			ID:         inst.ID,
-			TargetType: inst.TargetType,
-			Suspended:  payload.Action == "suspend",
+			ID:          inst.ID,
+			TargetType:  inst.TargetType,
+			Permissions: clonePerms(inst.Permissions),
+			Suspended:   payload.Action == "suspend",
 		}
 		if inst.Account != nil {
 			rec.AccountLogin = inst.Account.Login
@@ -468,12 +474,13 @@ func (h *Handlers) webhookInstallation(c *gin.Context, body []byte) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "保存安装记录失败: " + err.Error()})
 			return
 		}
-		// Refresh the repo list for this installation so push routing
-		// works without waiting for a manual sync. Async: the upsert
-		// above is already persisted, and GitHub deliveries time out
-		// long before a full multi-installation refresh would finish.
-		if h.provider != nil && payload.Action != "suspend" {
-			go h.provider.RefreshRepos()
+		// Refresh cached tokens and repos when permissions or suspension state
+		// change so stale installation tokens cannot outlive an upgrade/suspend.
+		if h.provider != nil {
+			h.provider.ResetCache()
+			if payload.Action != "suspend" {
+				go h.provider.RefreshRepos()
+			}
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})

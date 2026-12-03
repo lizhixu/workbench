@@ -642,3 +642,35 @@ export function inspectContainer(hostId: string, container: string) {
     return r.data
   })
 }
+
+export interface ActionsSetupReq {
+  repo?: string
+  branch?: string
+  write_secrets?: boolean
+  write_workflow?: boolean
+  overwrite_workflow?: boolean
+  include_registry_secrets?: boolean
+}
+
+export interface ActionsSetupResult {
+  repo: string
+  branch: string
+  workflow_path?: string
+  workflow_action?: 'created' | 'updated'
+  workflow_url?: string
+  commit_url?: string
+  secrets?: Array<{ name: string; status: 'created' | 'updated' }>
+}
+
+export interface ActionsSetupResponse {
+  ok: boolean
+  data: ActionsSetupResult
+  webhook_url: string
+  public_url_configured: boolean
+}
+
+export function setupAppActions(id: string, req: ActionsSetupReq) {
+  return unwrap<ActionsSetupResponse>(
+    http.post(`/apps/${id}/actions/setup`, req, { timeout: 45000 }),
+  )
+}

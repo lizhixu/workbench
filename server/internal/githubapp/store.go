@@ -52,9 +52,21 @@ type Installation struct {
 	AccountLogin string             `json:"account_login"`
 	AccountType  string             `json:"account_type"` // User | Organization
 	TargetType   string             `json:"target_type"`  // all | selected
+	Permissions  map[string]string  `json:"permissions,omitempty"`
 	Repos        []InstallationRepo `json:"repos,omitempty"`
 	Suspended    bool               `json:"suspended,omitempty"`
 	UpdatedAt    time.Time          `json:"updated_at"`
+}
+
+func clonePerms(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
 }
 
 // Config is the GitHub App identity. PrivateKeyPEM and WebhookSecret are
@@ -181,7 +193,10 @@ func (s *Store) Installations() []Installation {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]Installation, len(s.installations))
-	copy(out, s.installations)
+	for i, inst := range s.installations {
+		inst.Permissions = clonePerms(inst.Permissions)
+		out[i] = inst
+	}
 	return out
 }
 
@@ -193,15 +208,37 @@ func (s *Store) SetInstallations(list []Installation) error {
 	return s.saveLocked()
 }
 
+// UpdateInstallationPermissions updates the cached permission map for an
+// existing installation without dropping its repositories.
+func (s *Store) UpdateInstallationPermissions(id int64, perms map[string]string) error {
+	if len(perms) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.installations {
+		if s.installations[i].ID == id {
+			s.installations[i].Permissions = clonePerms(perms)
+			s.installations[i].UpdatedAt = time.Now()
+			return s.saveLocked()
+		}
+	}
+	return nil
+}
+
 // UpsertInstallation inserts or replaces one installation record.
 func (s *Store) UpsertInstallation(inst Installation) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	inst.UpdatedAt = time.Now()
+	inst.Permissions = clonePerms(inst.Permissions)
 	for i := range s.installations {
 		if s.installations[i].ID == inst.ID {
 			if len(inst.Repos) == 0 {
 				inst.Repos = s.installations[i].Repos
+			}
+			if len(inst.Permissions) == 0 {
+				inst.Permissions = clonePerms(s.installations[i].Permissions)
 			}
 			s.installations[i] = inst
 			return s.saveLocked()

@@ -137,6 +137,7 @@ func (p *TokenProvider) RefreshRepos() error {
 				AccountLogin: info.Account.Login,
 				AccountType:  info.Account.Type,
 				TargetType:   info.TargetType,
+				Permissions:  clonePerms(info.Permissions),
 				Suspended:    info.Suspended(),
 				UpdatedAt:    time.Now(),
 			}

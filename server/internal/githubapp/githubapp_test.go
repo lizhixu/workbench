@@ -11,8 +11,14 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/gin-gonic/gin"
+	"golang.org/x/crypto/nacl/box"
 )
 
 func hmacHex(secret string, body []byte) string {
@@ -217,18 +223,19 @@ func TestExtractChangedPaths(t *testing.T) {
 	}
 }
 
-func TestBuildManifestMinimalPermissions(t *testing.T) {
+func TestBuildManifestPermissions(t *testing.T) {
 	m := BuildManifest("https://panel.example.com:18789", "Watchman-Test-App", "state123")
 	perms, ok := m["default_permissions"].(map[string]string)
 	if !ok {
 		t.Fatal("default_permissions missing")
 	}
-	if len(perms) != 2 || perms["contents"] != "read" || perms["metadata"] != "read" {
-		t.Fatalf("v1 permissions must be exactly contents:read + metadata:read, got %v", perms)
+	if len(perms) != 4 || perms["contents"] != "write" || perms["metadata"] != "read" ||
+		perms["workflows"] != "write" || perms["secrets"] != "write" {
+		t.Fatalf("permissions must include contents:write, metadata:read, workflows:write, secrets:write; got %v", perms)
 	}
 	events, ok := m["default_events"].([]string)
 	if !ok || len(events) != 1 || events[0] != "push" {
-		t.Fatalf("v1 must subscribe to push only, got %v", m["default_events"])
+		t.Fatalf("must subscribe to push only, got %v", m["default_events"])
 	}
 	hook, ok := m["hook_attributes"].(map[string]any)
 	if !ok || hook["url"] != "https://panel.example.com:18789/api/v1/github-app/webhook" {
@@ -299,5 +306,104 @@ func TestInstallationRepoLegacyJSONCompat(t *testing.T) {
 	}
 	if len(rich.Repos) != 1 || !rich.Repos[0].Private || rich.Repos[0].DefaultBranch != "develop" || rich.Repos[0].Language != "Go" {
 		t.Fatalf("unexpected rich repo metadata: %+v", rich.Repos)
+	}
+}
+
+func TestMissingActionsPermissionsAndURLs(t *testing.T) {
+	missing := MissingActionsPermissions(map[string]string{
+		"contents": "read",
+		"metadata": "read",
+	})
+	if strings.Join(missing, ",") != "contents,workflows,secrets" {
+		t.Fatalf("missing = %v, want contents,workflows,secrets", missing)
+	}
+	ready := MissingActionsPermissions(map[string]string{
+		"contents":  "write",
+		"metadata":  "read",
+		"workflows": "write",
+		"secrets":   "write",
+	})
+	if len(ready) != 0 {
+		t.Fatalf("expected no missing perms, got %v", ready)
+	}
+	if got := AppPermissionsURL("my-watchman"); got != "https://github.com/settings/apps/my-watchman/permissions" {
+		t.Fatalf("AppPermissionsURL = %q", got)
+	}
+	orgURL := InstallationSettingsURL(Installation{ID: 77, AccountType: "Organization", AccountLogin: "acme"})
+	if orgURL != "https://github.com/organizations/acme/settings/installations/77" {
+		t.Fatalf("org InstallationSettingsURL = %q", orgURL)
+	}
+	userURL := InstallationSettingsURL(Installation{ID: 88, AccountType: "User", AccountLogin: "alice"})
+	if userURL != "https://github.com/settings/installations/88" {
+		t.Fatalf("user InstallationSettingsURL = %q", userURL)
+	}
+}
+
+func TestEncryptActionSecretRoundTrip(t *testing.T) {
+	pub, priv, err := box.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64 := base64.StdEncoding.EncodeToString(pub[:])
+	secret := "super-secret-webhook-token-12345"
+	encB64, err := EncryptActionSecret(pubB64, secret)
+	if err != nil {
+		t.Fatalf("EncryptActionSecret failed: %v", err)
+	}
+	encRaw, err := base64.StdEncoding.DecodeString(encB64)
+	if err != nil {
+		t.Fatalf("decode sealed box: %v", err)
+	}
+	opened, ok := box.OpenAnonymous(nil, encRaw, pub, priv)
+	if !ok {
+		t.Fatal("box.OpenAnonymous failed to decrypt sealed secret")
+	}
+	if string(opened) != secret {
+		t.Fatalf("decrypted = %q, want %q", string(opened), secret)
+	}
+}
+
+func TestWebhookNewPermissionsAcceptedUpdatesStore(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store, err := NewStore(t.TempDir(), slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "hook-sec"
+	if err := store.SetConfig(&Config{
+		AppID: 1, Slug: "watchman-dev", PrivateKeyPEM: testPrivateKey(t), WebhookSecret: secret,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetInstallations([]Installation{{
+		ID:           42,
+		AccountLogin: "acme",
+		AccountType:  "Organization",
+		TargetType:   "selected",
+		Permissions:  map[string]string{"contents": "read", "metadata": "read"},
+		Repos:        []InstallationRepo{{FullName: "acme/app"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandlers(store, NewClient(), nil, nil, nil)
+	r := gin.New()
+	r.POST("/webhook", h.webhook)
+
+	payload := []byte(`{"action":"new_permissions_accepted","installation":{"id":42,"target_type":"selected","account":{"login":"acme","type":"Organization"},"permissions":{"contents":"write","metadata":"read","workflows":"write","secrets":"write"}}}`)
+	req := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(string(payload)))
+	req.Header.Set("X-GitHub-Event", "installation")
+	req.Header.Set("X-Hub-Signature-256", "sha256="+hmacHex(secret, payload))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("webhook status = %d, body = %s", w.Code, w.Body.String())
+	}
+	insts := store.Installations()
+	if len(insts) != 1 || insts[0].Permissions["workflows"] != "write" || insts[0].Permissions["secrets"] != "write" {
+		t.Fatalf("permissions not updated in store: %+v", insts)
+	}
+	if len(insts[0].Repos) != 1 || insts[0].Repos[0].FullName != "acme/app" {
+		t.Fatalf("existing repos must be preserved across permission update: %+v", insts[0].Repos)
 	}
 }

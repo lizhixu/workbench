@@ -16,6 +16,7 @@ export interface GitHubAppInstallation {
   account_login: string
   account_type: string
   target_type: string
+  permissions?: Record<string, string>
   repos?: GitHubAppRepoMeta[]
   suspended?: boolean
   updated_at: string
@@ -27,6 +28,36 @@ export interface GitHubAppStatus {
   slug?: string
   webhook_url: string
   installations: GitHubAppInstallation[]
+  actions_permissions_required?: string[]
+}
+
+export const GITHUB_APP_PERM_LABELS: Record<string, string> = {
+  contents: 'Contents (读写)',
+  workflows: 'Workflows (读写)',
+  secrets: 'Secrets (读写)',
+}
+
+export function hasInstallationPermissionsSnapshot(inst?: GitHubAppInstallation): boolean {
+  return !!(inst?.permissions && Object.keys(inst.permissions).length > 0)
+}
+
+export function getMissingActionsPermissions(
+  perms: Record<string, string> | undefined,
+  required: string[] = ['contents', 'workflows', 'secrets'],
+): string[] {
+  if (!perms || Object.keys(perms).length === 0) return []
+  return required.filter((k) => perms[k] !== 'write')
+}
+
+export function githubAppPermissionsUrl(slug?: string): string {
+  const s = (slug || '').trim()
+  return s ? `https://github.com/settings/apps/${encodeURIComponent(s)}/permissions` : 'https://github.com/settings/apps'
+}
+
+export function githubAppInstallSettingsUrl(inst: Pick<GitHubAppInstallation, 'id' | 'account_type' | 'account_login'>): string {
+  return inst.account_type === 'Organization' && inst.account_login
+    ? `https://github.com/organizations/${encodeURIComponent(inst.account_login)}/settings/installations/${inst.id}`
+    : `https://github.com/settings/installations/${inst.id}`
 }
 
 export interface GitHubAppInstalledRepo {

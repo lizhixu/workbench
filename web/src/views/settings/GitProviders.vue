@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { computed, ref, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   NCard,
@@ -24,6 +24,12 @@ import {
   saveGitHubAppConfig,
   disconnectGitHubApp,
   syncGitHubAppInstallations,
+  GITHUB_APP_PERM_LABELS,
+  hasInstallationPermissionsSnapshot,
+  getMissingActionsPermissions,
+  githubAppPermissionsUrl,
+  githubAppInstallSettingsUrl,
+  type GitHubAppInstallation,
   type GitHubAppStatus,
 } from '../../api/git'
 
@@ -147,12 +153,36 @@ function openAppInstallPage() {
   window.open(`https://github.com/apps/${appStatus.value.slug}/installations/new`, '_blank')
 }
 
-function openInstallSettings(instId: number, accountType: string, accountLogin: string) {
-  const url = accountType === 'Organization' && accountLogin
-    ? `https://github.com/organizations/${encodeURIComponent(accountLogin)}/settings/installations/${instId}`
-    : `https://github.com/settings/installations/${instId}`
-  window.open(url, '_blank')
+function openInstallSettings(inst: GitHubAppInstallation) {
+  window.open(githubAppInstallSettingsUrl(inst), '_blank')
 }
+
+function openAppPermissionsPage() {
+  window.open(githubAppPermissionsUrl(appStatus.value?.slug), '_blank')
+}
+
+function missingPermsOf(inst: GitHubAppInstallation): string[] {
+  return getMissingActionsPermissions(
+    inst.permissions,
+    appStatus.value?.actions_permissions_required || ['contents', 'workflows', 'secrets'],
+  )
+}
+
+function formatPermLabels(keys: string[]): string {
+  return keys.map((k) => GITHUB_APP_PERM_LABELS[k] || k).join('、')
+}
+
+const firstUpgradeInst = computed(() =>
+  (appStatus.value?.installations || []).find(
+    (inst) => !inst.suspended && hasInstallationPermissionsSnapshot(inst) && missingPermsOf(inst).length > 0,
+  ) || null,
+)
+
+const hasUnsyncedPerms = computed(() =>
+  (appStatus.value?.installations || []).some(
+    (inst) => !inst.suspended && !hasInstallationPermissionsSnapshot(inst),
+  ),
+)
 
 function copyAppWebhook() {
   if (!appStatus.value?.webhook_url) return
@@ -233,13 +263,49 @@ onMounted(() => {
                     <NTag size="small" type="default">
                       {{ inst.target_type === 'all' ? '全部仓库' : `选定仓库 ${(inst.repos || []).length} 个` }}
                     </NTag>
+                    <NTag
+                      v-if="!inst.suspended && hasInstallationPermissionsSnapshot(inst) && missingPermsOf(inst).length === 0"
+                      size="small"
+                      type="success"
+                    >
+                      Actions 推送就绪
+                    </NTag>
+                    <NTag
+                      v-else-if="!inst.suspended && hasInstallationPermissionsSnapshot(inst)"
+                      size="small"
+                      type="warning"
+                    >
+                      需升级 Actions 权限
+                    </NTag>
+                    <NTag v-else-if="!inst.suspended" size="small" type="default">
+                      权限待同步
+                    </NTag>
                     <NTag v-if="inst.suspended" size="small" type="warning">已暂停</NTag>
-                    <NButton size="tiny" text type="primary" @click="openInstallSettings(inst.id, inst.account_type, inst.account_login)">
+                    <NButton size="tiny" text type="primary" @click="openInstallSettings(inst)">
                       管理授权仓库
                     </NButton>
                   </NSpace>
                 </div>
               </NSpace>
+              <NAlert v-if="firstUpgradeInst" type="warning" :show-icon="true" style="margin-top: 10px">
+                <div>
+                  现有授权缺少一键推送 GitHub Actions 所需的仓库写权限：<b>{{ formatPermLabels(missingPermsOf(firstUpgradeInst)) }}</b>。请按两步完成升级：① 在 GitHub App「Permissions」开启 Repository 的 <code>Contents</code>、<code>Workflows</code>、<code>Secrets</code> 为 <b>Read and write</b>；② 到对应安装页确认接受新权限（Approve &amp; install），然后回面板点「同步安装」。
+                </div>
+                <NSpace style="margin-top: 8px" :size="8">
+                  <NButton size="tiny" type="primary" @click="openAppPermissionsPage">
+                    前往 GitHub App 权限设置
+                  </NButton>
+                  <NButton size="tiny" secondary @click="openInstallSettings(firstUpgradeInst)">
+                    去安装页确认权限
+                  </NButton>
+                  <NButton size="tiny" :loading="syncingApp" @click="doSyncAppInstallations">
+                    同步安装
+                  </NButton>
+                </NSpace>
+              </NAlert>
+              <NAlert v-else-if="hasUnsyncedPerms" type="info" :show-icon="true" style="margin-top: 10px">
+                <div>当前安装记录尚未包含权限快照，点击下方「同步安装」即可检测是否已具备一键推送 GitHub Actions 工作流权限。</div>
+              </NAlert>
             </div>
             <NAlert v-else type="info" :show-icon="true" style="margin-top: 4px">
               App 已创建但尚未安装。点击下方「安装到账号或组织」选好仓库范围并授权，回到面板点击「同步安装」即可。
@@ -286,7 +352,7 @@ onMounted(() => {
             <NButton secondary @click="showAppManualModal = true">手动填写已有 App</NButton>
           </NSpace>
           <p class="muted tip-hint" style="font-size: 12px">
-            名称留空会自动生成全局唯一名称（<code>watchman-随机后缀</code>）。点击「一键创建」会跳转到 GitHub 确认创建（仅申请 Contents 只读、Metadata 只读及 push 事件），完成后自动跳回面板；随后点「安装到账号或组织」选择授权仓库范围即可。注意：面板需可被 GitHub 访问以接收推送事件。
+            名称留空会自动生成全局唯一名称（<code>watchman-随机后缀</code>）。点击「一键创建」会跳转到 GitHub 确认创建（申请 Contents 读写、Metadata 只读、Workflows 读写、Secrets 读写及 push 事件，同时支持源码构建与一键推送 Actions 工作流），完成后自动跳回面板；随后点「安装到账号或组织」选择授权仓库范围即可。注意：面板需可被 GitHub 访问以接收推送事件。
           </p>
         </NSpace>
       </template>

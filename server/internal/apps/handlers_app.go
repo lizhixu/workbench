@@ -34,11 +34,17 @@ type AppHandlers struct {
 	imageVault         ImageVaultFunc
 	repoInspector      RepoInspectFunc
 	containerInspector ContainerInspectFunc
+	actionsSetup       ActionsSetupProvider
 }
 
 // NewAppHandlers creates the application management handlers.
 func NewAppHandlers(reg *rpc.Registry, store *Store, engine *Engine) *AppHandlers {
 	return &AppHandlers{reg: reg, store: store, engine: engine}
+}
+
+// SetActionsSetup injects the GitHub App Actions workflow/secrets setup service.
+func (h *AppHandlers) SetActionsSetup(p ActionsSetupProvider) {
+	h.actionsSetup = p
 }
 
 // SetSettings supplies the trusted public URL used for upload restore callbacks.
@@ -88,6 +94,7 @@ func (h *AppHandlers) RegisterAppRoutes(readRG, writeRG, public *gin.RouterGroup
 	writeRG.POST("/apps/:id/stop", h.stopApp)
 	writeRG.POST("/apps/:id/start", h.startApp)
 	writeRG.POST("/apps/:id/restart", h.restartApp)
+	writeRG.POST("/apps/:id/actions/setup", h.setupActions)
 	// Service migration: moving an app across hosts (optionally with its
 	// volumes) is a high-risk mutation, so it rides the audited write group.
 	// The precheck only probes readiness and stays on the read group.

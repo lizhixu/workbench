@@ -1,0 +1,192 @@
+package apps
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"watchman/server/internal/githubapp"
+	"watchman/server/internal/rpc"
+	"watchman/server/internal/settings"
+)
+
+type fakeActionsSetupProvider struct {
+	gotReq githubapp.ActionsSetupRequest
+	res    *githubapp.ActionsSetupResult
+	err    error
+}
+
+func (f *fakeActionsSetupProvider) SetupActions(_ context.Context, req githubapp.ActionsSetupRequest) (*githubapp.ActionsSetupResult, error) {
+	f.gotReq = req
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.res, nil
+}
+
+func setupAppsActionsRouter(t *testing.T, role string, vaultFn ImageVaultFunc, runner ActionsSetupProvider) (*gin.Engine, *Store, *settings.Store) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	store, err := NewStore(dir, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sett, err := settings.NewStore(dir, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewAppHandlers(rpc.NewRegistry(dir, log), store, nil)
+	h.SetSettings(sett)
+	h.SetImageAuthProber(nil, vaultFn)
+	h.SetActionsSetup(runner)
+
+	r := gin.New()
+	authed := r.Group("", func(c *gin.Context) {
+		c.Set("role", role)
+		c.Set("username", "tester")
+		c.Next()
+	})
+	h.RegisterAppRoutes(authed, authed, r.Group(""))
+	return r, store, sett
+}
+
+func TestBuildActionsWorkflowYAML(t *testing.T) {
+	ghcrApp := &Application{SourceType: "image", Image: "ghcr.io/acme/web:latest"}
+	y1 := buildActionsWorkflowYAML(ghcrApp, "master")
+	if !strings.Contains(y1, "branches: [master]") || !strings.Contains(y1, "packages: write") ||
+		!strings.Contains(y1, "secrets.GITHUB_TOKEN") || !strings.Contains(y1, "ghcr.io/acme/web:sha-${{ github.sha }}") {
+		t.Fatalf("unexpected GHCR workflow YAML:\n%s", y1)
+	}
+
+	privApp := &Application{SourceType: "image", Image: "registry.example.com:5000/team/api:v1"}
+	y2 := buildActionsWorkflowYAML(privApp, "main")
+	if strings.Contains(y2, "packages: write") || !strings.Contains(y2, "registry: registry.example.com:5000") ||
+		!strings.Contains(y2, "secrets.REGISTRY_USERNAME") || !strings.Contains(y2, "secrets.REGISTRY_PASSWORD") {
+		t.Fatalf("unexpected custom registry workflow YAML:\n%s", y2)
+	}
+
+	cmpApp := &Application{SourceType: "raw_compose", ComposeContent: "services:\n  app:\n    image: docker.io/acme/svc:1.0\n"}
+	y3 := buildActionsWorkflowYAML(cmpApp, "")
+	if !strings.Contains(y3, `{\"actor\":\"${{ github.actor }}\"}`) || strings.Contains(y3, `"tag"`) {
+		t.Fatalf("raw_compose workflow must not override tag:\n%s", y3)
+	}
+}
+
+func TestSetupActionsHandler_ValidationAndSecrets(t *testing.T) {
+	fake := &fakeActionsSetupProvider{
+		res: &githubapp.ActionsSetupResult{
+			Repo:           "acme/web",
+			Branch:         "main",
+			WorkflowPath:   ".github/workflows/watchman-deploy.yml",
+			WorkflowAction: "created",
+			Secrets:        []githubapp.SecretWriteResult{{Name: "WATCHMAN_WEBHOOK_TOKEN", Status: "created"}},
+		},
+	}
+	vaultFn := func(id string) (string, string, bool) {
+		if id == "v_reg" {
+			return "reguser", "regpass", true
+		}
+		return "", "", false
+	}
+
+	rOp, store, sett := setupAppsActionsRouter(t, "operator", vaultFn, fake)
+	_ = sett.SetMany(settings.ScopeSystem, "", map[string]json.RawMessage{
+		"security.panel_domain": json.RawMessage(`"panel.example.com"`),
+	})
+	_ = store.PutApp(&Application{
+		ID:              "app_ci",
+		Name:            "demo",
+		HostID:          "h1",
+		SourceType:      "image",
+		Image:           "registry.example.com/acme/web:latest",
+		RegistryVaultID: "v_reg",
+		CIRepo:          "acme/web",
+		AutoDeploy:      true,
+		WebhookToken:    "tok_abc",
+		CreatedAt:       time.Now(),
+	})
+
+	// 1. Loopback URL (when domain not bound & request is localhost) is rejected cleanly.
+	_ = sett.SetMany(settings.ScopeSystem, "", map[string]json.RawMessage{
+		"security.panel_domain": json.RawMessage(`""`),
+	})
+	reqLoop := httptest.NewRequest(http.MethodPost, "/apps/app_ci/actions/setup", strings.NewReader(`{}`))
+	reqLoop.Host = "127.0.0.1:18789"
+	wLoop := httptest.NewRecorder()
+	rOp.ServeHTTP(wLoop, reqLoop)
+	if wLoop.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on loopback URL, got %d %s", wLoop.Code, wLoop.Body.String())
+	}
+
+	// Restore bound public domain.
+	_ = sett.SetMany(settings.ScopeSystem, "", map[string]json.RawMessage{
+		"security.panel_domain": json.RawMessage(`"panel.example.com"`),
+	})
+
+	// 2. Operator requesting include_registry_secrets=true is forbidden (403).
+	reqPriv := httptest.NewRequest(http.MethodPost, "/apps/app_ci/actions/setup", strings.NewReader(`{"include_registry_secrets":true}`))
+	reqPriv.Host = "panel.example.com"
+	wPriv := httptest.NewRecorder()
+	rOp.ServeHTTP(wPriv, reqPriv)
+	if wPriv.Code != http.StatusForbidden {
+		t.Fatalf("operator should not export Vault secrets, got %d %s", wPriv.Code, wPriv.Body.String())
+	}
+
+	// 3. Operator without include_registry_secrets succeeds for webhook URL + token.
+	reqOk := httptest.NewRequest(http.MethodPost, "/apps/app_ci/actions/setup", strings.NewReader(`{}`))
+	reqOk.Host = "panel.example.com"
+	wOk := httptest.NewRecorder()
+	rOp.ServeHTTP(wOk, reqOk)
+	if wOk.Code != http.StatusOK {
+		t.Fatalf("expected 200 for operator webhook setup, got %d %s", wOk.Code, wOk.Body.String())
+	}
+	if _, hasReg := fake.gotReq.Secrets["REGISTRY_PASSWORD"]; hasReg {
+		t.Fatalf("REGISTRY_PASSWORD must not be included when include_registry_secrets is false")
+	}
+	if fake.gotReq.Secrets["WATCHMAN_WEBHOOK_TOKEN"] != "tok_abc" || !strings.HasSuffix(fake.gotReq.Secrets["WATCHMAN_WEBHOOK_URL"], "/api/v1/apps/webhook/_") {
+		t.Fatalf("missing webhook secrets in request: %+v", fake.gotReq.Secrets)
+	}
+
+	// 4. Admin with include_registry_secrets=true includes REGISTRY_USERNAME/PASSWORD.
+	rAdmin, storeAdmin, settAdmin := setupAppsActionsRouter(t, "admin", vaultFn, fake)
+	_ = settAdmin.SetMany(settings.ScopeSystem, "", map[string]json.RawMessage{
+		"security.panel_domain": json.RawMessage(`"panel.example.com"`),
+	})
+	_ = storeAdmin.PutApp(&Application{
+		ID:              "app_ci",
+		Name:            "demo",
+		HostID:          "h1",
+		SourceType:      "image",
+		Image:           "registry.example.com/acme/web:latest",
+		RegistryVaultID: "v_reg",
+		CIRepo:          "acme/web",
+		AutoDeploy:      true,
+		WebhookToken:    "tok_abc",
+		CreatedAt:       time.Now(),
+	})
+	reqAdmin := httptest.NewRequest(http.MethodPost, "/apps/app_ci/actions/setup", strings.NewReader(`{"include_registry_secrets":true}`))
+	reqAdmin.Host = "panel.example.com"
+	wAdmin := httptest.NewRecorder()
+	rAdmin.ServeHTTP(wAdmin, reqAdmin)
+	if wAdmin.Code != http.StatusOK {
+		t.Fatalf("admin setup failed: %d %s", wAdmin.Code, wAdmin.Body.String())
+	}
+	if fake.gotReq.Secrets["REGISTRY_USERNAME"] != "reguser" || fake.gotReq.Secrets["REGISTRY_PASSWORD"] != "regpass" {
+		t.Fatalf("admin registry secrets missing: %+v", fake.gotReq.Secrets)
+	}
+	var resp struct {
+		OK bool `json:"ok"`
+	}
+	if err := json.Unmarshal(wAdmin.Body.Bytes(), &resp); err != nil || !resp.OK {
+		t.Fatalf("unexpected response: %s", wAdmin.Body.String())
+	}
+}

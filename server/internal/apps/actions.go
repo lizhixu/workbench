@@ -1,0 +1,265 @@
+package apps
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"watchman/server/internal/githubapp"
+	"watchman/server/internal/settings"
+)
+
+// ActionsSetupProvider pushes CI Secrets and workflow YAML to a GitHub repo.
+type ActionsSetupProvider interface {
+	SetupActions(ctx context.Context, req githubapp.ActionsSetupRequest) (*githubapp.ActionsSetupResult, error)
+}
+
+var composeImageLineRe = regexp.MustCompile(`(?m)^\s*image:\s*['"]?([^\s'"#]+)`)
+
+type actionsImageMeta struct {
+	ImgRepo  string
+	Registry string
+	IsGHCR   bool
+}
+
+func resolveActionsImageMeta(app *Application) actionsImageMeta {
+	raw := strings.TrimSpace(app.Image)
+	if raw == "" && app.ComposeContent != "" {
+		if m := composeImageLineRe.FindStringSubmatch(app.ComposeContent); len(m) > 1 {
+			raw = m[1]
+		}
+	}
+	if raw == "" {
+		raw = "ghcr.io/owner/app:latest"
+	}
+	imgRepo, _ := splitImageRepoTag(raw)
+	registry := "docker.io"
+	if idx := strings.IndexByte(imgRepo, '/'); idx > 0 {
+		first := imgRepo[:idx]
+		if strings.ContainsAny(first, ".:") || first == "localhost" {
+			registry = first
+		}
+	}
+	return actionsImageMeta{
+		ImgRepo:  imgRepo,
+		Registry: registry,
+		IsGHCR:   strings.EqualFold(registry, "ghcr.io"),
+	}
+}
+
+// buildActionsWorkflowYAML builds `.github/workflows/watchman-deploy.yml`
+// aligned with the frontend workflow template modal.
+func buildActionsWorkflowYAML(app *Application, branch string) string {
+	meta := resolveActionsImageMeta(app)
+	br := strings.TrimSpace(branch)
+	if br == "" {
+		br = "main"
+	}
+	permsBlock := "permissions:\n  contents: read"
+	if meta.IsGHCR {
+		permsBlock += "\n  packages: write"
+	}
+	loginBlock := fmt.Sprintf(`      - uses: docker/login-action@v3
+        with:
+          registry: %s
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}`, meta.Registry)
+	if meta.IsGHCR {
+		loginBlock = fmt.Sprintf(`      - uses: docker/login-action@v3
+        with:
+          registry: %s
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}`, meta.Registry)
+	}
+	webhookBody := `"{\"tag\":\"sha-${{ github.sha }}\",\"actor\":\"${{ github.actor }}\"}"`
+	if app.SourceType == "raw_compose" {
+		webhookBody = `"{\"actor\":\"${{ github.actor }}\"}"`
+	}
+	return fmt.Sprintf(`name: Build & Deploy to Watchman
+on:
+  push:
+    branches: [%s]
+
+%s
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+%s
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            %s:sha-${{ github.sha }}
+            %s:latest
+
+      - name: Trigger Watchman Deploy
+        run: |
+          curl -fsS -X POST "${{ secrets.WATCHMAN_WEBHOOK_URL }}" \
+            -H "Authorization: Bearer ${{ secrets.WATCHMAN_WEBHOOK_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d %s
+`, br, permsBlock, loginBlock, meta.ImgRepo, meta.ImgRepo, webhookBody)
+}
+
+func isValidActionsBranch(branch string) bool {
+	if branch == "" {
+		return true
+	}
+	if len(branch) > 128 || strings.Contains(branch, "..") || strings.HasPrefix(branch, "-") || strings.HasPrefix(branch, "/") || strings.HasSuffix(branch, "/") {
+		return false
+	}
+	return !strings.ContainsAny(branch, " \t\r\n~^:?*[\\")
+}
+
+func boolDefault(v *bool, def bool) bool {
+	if v == nil {
+		return def
+	}
+	return *v
+}
+
+func isLoopbackBaseURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return true
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+func (h *AppHandlers) setupActions(c *gin.Context) {
+	if h.actionsSetup == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "GitHub App 推送服务未初始化"})
+		return
+	}
+	app, ok := h.store.GetApp(c.Param("id"))
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "app not found"})
+		return
+	}
+	if app.SourceType != "image" && app.SourceType != "raw_compose" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "仅容器镜像与 Compose 应用支持推送 GitHub Actions CI 工作流"})
+		return
+	}
+	if !app.AutoDeploy || strings.TrimSpace(app.WebhookToken) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请先开启应用的「CI 自动更新」后再推送工作流"})
+		return
+	}
+
+	var req struct {
+		Repo                   string `json:"repo"`
+		Branch                 string `json:"branch"`
+		WriteSecrets           *bool  `json:"write_secrets"`
+		WriteWorkflow          *bool  `json:"write_workflow"`
+		OverwriteWorkflow      *bool  `json:"overwrite_workflow"`
+		IncludeRegistrySecrets *bool  `json:"include_registry_secrets"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求参数格式无效"})
+		return
+	}
+
+	writeSecrets := boolDefault(req.WriteSecrets, true)
+	writeWorkflow := boolDefault(req.WriteWorkflow, true)
+	overwriteWorkflow := boolDefault(req.OverwriteWorkflow, false)
+	includeRegistry := boolDefault(req.IncludeRegistrySecrets, false)
+	if !writeSecrets && !writeWorkflow {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请至少选择「写入 Secrets」或「提交工作流文件」之一"})
+		return
+	}
+
+	branch := strings.TrimSpace(req.Branch)
+	if !isValidActionsBranch(branch) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "分支名称格式无效"})
+		return
+	}
+
+	repoInput := strings.TrimSpace(req.Repo)
+	if repoInput == "" {
+		repoInput = strings.TrimSpace(app.CIRepo)
+	}
+	if repoInput == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请先填写目标 GitHub 仓库（格式如 owner/repo）"})
+		return
+	}
+
+	baseURL, configured := settings.RequestBaseURL(c, h.settings)
+	if strings.TrimSpace(baseURL) == "" || isLoopbackBaseURL(baseURL) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "当前面板地址为本机地址，GitHub Actions 无法回连；请先在「系统设置 → 面板域名与证书」绑定公网域名或通过公网地址访问面板"})
+		return
+	}
+	webhookURL := strings.TrimRight(baseURL, "/") + "/api/v1/apps/webhook/_"
+
+	secretsMap := map[string]string{}
+	if writeSecrets {
+		secretsMap["WATCHMAN_WEBHOOK_URL"] = webhookURL
+		secretsMap["WATCHMAN_WEBHOOK_TOKEN"] = app.WebhookToken
+		if includeRegistry {
+			role, _ := c.Get("role")
+			if role != "admin" {
+				c.JSON(http.StatusForbidden, gin.H{"error": "同步私有镜像仓库凭据到仓库 Secrets 仅限管理员操作"})
+				return
+			}
+			meta := resolveActionsImageMeta(app)
+			if !meta.IsGHCR {
+				if app.RegistryVaultID == "" || h.imageVault == nil {
+					c.JSON(http.StatusBadRequest, gin.H{"error": "应用未绑定私有镜像仓库 Vault 凭据，无法写入 REGISTRY_USERNAME / REGISTRY_PASSWORD"})
+					return
+				}
+				user, pass, ok := h.imageVault(app.RegistryVaultID)
+				if !ok || strings.TrimSpace(user) == "" || pass == "" {
+					c.JSON(http.StatusBadRequest, gin.H{"error": "关联的私有镜像仓库凭据不存在或缺少用户名/密码"})
+					return
+				}
+				secretsMap["REGISTRY_USERNAME"] = user
+				secretsMap["REGISTRY_PASSWORD"] = pass
+			}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 45*time.Second)
+	defer cancel()
+	result, err := h.actionsSetup.SetupActions(ctx, githubapp.ActionsSetupRequest{
+		RepoFullName:  repoInput,
+		Branch:        branch,
+		WorkflowPath:  ".github/workflows/watchman-deploy.yml",
+		BuildWorkflow: func(resolvedBranch string) string { return buildActionsWorkflowYAML(app, resolvedBranch) },
+		WriteSecrets:  writeSecrets,
+		WriteWorkflow: writeWorkflow,
+		Overwrite:     overwriteWorkflow,
+		Secrets:       secretsMap,
+	})
+	if err != nil {
+		var setupErr *githubapp.ActionsSetupError
+		if errors.As(err, &setupErr) {
+			status := setupErr.StatusCode
+			if status == 0 {
+				status = http.StatusBadGateway
+			}
+			c.JSON(status, setupErr)
+			return
+		}
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"ok":                    true,
+		"data":                  result,
+		"webhook_url":           webhookURL,
+		"public_url_configured": configured,
+	})
+}

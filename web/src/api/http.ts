@@ -30,6 +30,10 @@ http.interceptors.response.use(
       risk_level?: string
       matched_pattern?: string
       missing_domains?: string[]
+      needs_permission_upgrade?: boolean
+      missing_permissions?: string[]
+      settings_url?: string
+      install_settings_url?: string
     }>,
   ) => {
     const status = error.response?.status
@@ -55,6 +59,10 @@ http.interceptors.response.use(
       matchedPattern?: string
       // 反代绑定在域名缺少可用证书时返回 400 + 该清单，创建页/详情页据此批量签发后重试绑定。
       missingDomains?: string[]
+      needsPermissionUpgrade?: boolean
+      missingPermissions?: string[]
+      settingsUrl?: string
+      installSettingsUrl?: string
     }
     err.status = status
     err.code = data?.code
@@ -63,6 +71,10 @@ http.interceptors.response.use(
     err.riskLevel = data?.risk_level
     err.matchedPattern = data?.matched_pattern
     err.missingDomains = data?.missing_domains
+    err.needsPermissionUpgrade = data?.needs_permission_upgrade
+    err.missingPermissions = data?.missing_permissions
+    err.settingsUrl = data?.settings_url
+    err.installSettingsUrl = data?.install_settings_url
     return Promise.reject(err)
   },
 )

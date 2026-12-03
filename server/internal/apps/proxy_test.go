@@ -592,7 +592,7 @@ func TestRenderVhosts(t *testing.T) {
 		{Domain: "a.example.com", CertID: "c1", ForceHTTPS: true},
 		{Domain: "b.example.com", CertID: "c2", ForceHTTPS: true},
 	}
-	conf := renderVhosts(bindings, "127.0.0.1:8080", true)
+	conf := renderVhosts(bindings, "127.0.0.1:8080", true, false)
 	for _, d := range []string{"a.example.com", "b.example.com"} {
 		if !strings.Contains(conf, "server_name "+d+";") {
 			t.Errorf("conf must declare server_name %s:\n%s", d, conf)
@@ -623,7 +623,7 @@ func TestRenderVhostsForceHTTPS(t *testing.T) {
 		{Domain: "a.example.com", CertID: "c1", ForceHTTPS: true},
 		{Domain: "b.example.com", CertID: "c2", ForceHTTPS: false},
 	}
-	conf := renderVhosts(bindings, "127.0.0.1:8080", true)
+	conf := renderVhosts(bindings, "127.0.0.1:8080", true, false)
 	if got := strings.Count(conf, "return 301 https://$host$request_uri;"); got != 1 {
 		t.Errorf("exactly one forced domain must render a 301, got %d:\n%s", got, conf)
 	}
@@ -650,7 +650,7 @@ func TestRenderVhostsForceHTTPS(t *testing.T) {
 	}
 
 	// Websocket off: neither the plain :80 nor the :443 block upgrades.
-	plain := renderVhosts([]DomainBinding{{Domain: "c.example.com", CertID: "c3"}}, "127.0.0.1:8080", false)
+	plain := renderVhosts([]DomainBinding{{Domain: "c.example.com", CertID: "c3"}}, "127.0.0.1:8080", false, false)
 	if strings.Contains(plain, "Upgrade $http_upgrade;") {
 		t.Errorf("websocket off must not emit Upgrade headers:\n%s", plain)
 	}
@@ -668,7 +668,7 @@ func TestRenderVhostsHTTPOnly(t *testing.T) {
 	conf := renderVhosts([]DomainBinding{
 		{Domain: "plain.example.com", HTTPS: &off, ForceHTTPS: true},
 		{Domain: "tls.example.com", CertID: "c1"},
-	}, "127.0.0.1:8080", false)
+	}, "127.0.0.1:8080", false, false)
 	if strings.Contains(conf[:strings.Index(conf, "tls.example.com")], "listen 443") {
 		t.Errorf("HTTP-only domain must not listen on 443:\n%s", conf)
 	}
@@ -683,6 +683,51 @@ func TestRenderVhostsHTTPOnly(t *testing.T) {
 	}
 	if got := strings.Count(conf, "proxy_pass http://127.0.0.1:8080;"); got != 3 {
 		t.Errorf("proxy_pass count = %d, want 3 (HTTP-only domain once + TLS domain on :80/:443):\n%s", got, conf)
+	}
+}
+
+// TestRenderVhostsIPv6: on a host that reported IPv6 addresses each server
+// block listens on both stacks; IPv4-only hosts render no [::] line at all,
+// so nginx never fails to start on a kernel with IPv6 disabled.
+func TestRenderVhostsIPv6(t *testing.T) {
+	off := false
+	bindings := []DomainBinding{
+		{Domain: "plain.example.com", HTTPS: &off},
+		{Domain: "tls.example.com", CertID: "c1"},
+	}
+	dual := renderVhosts(bindings, "127.0.0.1:8080", false, true)
+	if got := strings.Count(dual, "listen [::]:80;"); got != 2 {
+		t.Errorf("[::]:80 count = %d, want 2 (one per domain):\n%s", got, dual)
+	}
+	if got := strings.Count(dual, "listen [::]:443 ssl;"); got != 1 {
+		t.Errorf("[::]:443 count = %d, want 1 (TLS domain only):\n%s", got, dual)
+	}
+	if !strings.Contains(dual, "listen 80;") || !strings.Contains(dual, "listen 443 ssl;") {
+		t.Errorf("dual-stack render must keep the IPv4 listen lines:\n%s", dual)
+	}
+	// The HTTP-only domain's block must not gain a 443 listener of either
+	// stack: it ends where the TLS domain's block begins.
+	head := dual[:strings.Index(dual, "tls.example.com")]
+	if strings.Contains(head, "listen 443") || strings.Contains(head, "[::]:443") {
+		t.Errorf("HTTP-only domain must not listen on 443:\n%s", dual)
+	}
+	v4only := renderVhosts(bindings, "127.0.0.1:8080", false, false)
+	if strings.Contains(v4only, "[::]") {
+		t.Errorf("ipv6=false must not render any IPv6 listen line:\n%s", v4only)
+	}
+}
+
+// TestBuildAcmeForwardVhostIPv6: the temporary HTTP-01 forward vhost needs
+// the same dual-stack treatment, or the CA's IPv6 challenge fetch finds
+// nothing listening on an IPv6-only serving host.
+func TestBuildAcmeForwardVhostIPv6(t *testing.T) {
+	dual := buildAcmeForwardVhost([]string{"api.example.com"}, "https://panel.example.com", "", false, true)
+	if !strings.Contains(dual, "listen 80;") || !strings.Contains(dual, "listen [::]:80;") {
+		t.Errorf("ipv6 forward vhost must listen on both stacks:\n%s", dual)
+	}
+	v4only := buildAcmeForwardVhost([]string{"api.example.com"}, "https://panel.example.com", "", false, false)
+	if strings.Contains(v4only, "[::]") {
+		t.Errorf("ipv6=false forward vhost must not render any IPv6 listen line:\n%s", v4only)
 	}
 }
 
@@ -925,11 +970,11 @@ func TestReloadFailureImplicatesApp(t *testing.T) {
 // migration must not silently flip websocket support on.
 func TestRenderVhostsWebsocketFlag(t *testing.T) {
 	bindings := []DomainBinding{{Domain: "a.example.com", CertID: "c1"}}
-	off := renderVhosts(bindings, "127.0.0.1:8080", false)
+	off := renderVhosts(bindings, "127.0.0.1:8080", false, false)
 	if strings.Contains(off, "Upgrade $http_upgrade;") {
 		t.Errorf("websocket=false must not render Upgrade header:\n%s", off)
 	}
-	on := renderVhosts(bindings, "127.0.0.1:8080", true)
+	on := renderVhosts(bindings, "127.0.0.1:8080", true, false)
 	if !strings.Contains(on, "Upgrade $http_upgrade;") {
 		t.Errorf("websocket=true must render Upgrade header:\n%s", on)
 	}
@@ -1177,7 +1222,7 @@ func TestBuildAcmeForwardVhost(t *testing.T) {
 // after an HTTP-first bind), so it must keep normal traffic working instead of
 // answering the whole site with 404 for the duration of the issuance.
 func TestBuildAcmeForwardVhostPassThrough(t *testing.T) {
-	got := buildAcmeForwardVhost([]string{"api.example.com"}, "https://panel.example.com", "10.0.0.5:8080", true)
+	got := buildAcmeForwardVhost([]string{"api.example.com"}, "https://panel.example.com", "10.0.0.5:8080", true, false)
 	for _, want := range []string{
 		"listen 80;",
 		"server_name api.example.com;",
@@ -1199,7 +1244,7 @@ func TestBuildAcmeForwardVhostPassThrough(t *testing.T) {
 	}
 	// Without a known upstream (unbound domains, cert-center-only issuance) the
 	// block answers challenges only — the historical behavior.
-	if plain := buildAcmeForwardVhost([]string{"api.example.com"}, "https://panel.example.com", "", false); strings.Contains(plain, "location / {") {
+	if plain := buildAcmeForwardVhost([]string{"api.example.com"}, "https://panel.example.com", "", false, false); strings.Contains(plain, "location / {") {
 		t.Error("no upstream means no pass-through location")
 	}
 	// Duplicate server_name resolution depends on this file sorting ahead of
@@ -1213,7 +1258,7 @@ func TestBuildAcmeForwardVhostPassThrough(t *testing.T) {
 	if !strings.Contains(got, "proxy_ssl_server_name on;") {
 		t.Errorf("https panel base must enable SNI on the challenge upstream:\n%s", got)
 	}
-	if plain := buildAcmeForwardVhost([]string{"api.example.com"}, "http://panel.example.com:18080", "", false); strings.Contains(plain, "proxy_ssl_server_name") {
+	if plain := buildAcmeForwardVhost([]string{"api.example.com"}, "http://panel.example.com:18080", "", false, false); strings.Contains(plain, "proxy_ssl_server_name") {
 		t.Error("plain-http panel base must not emit TLS-only directives")
 	}
 }

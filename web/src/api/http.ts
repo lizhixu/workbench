@@ -24,6 +24,7 @@ http.interceptors.response.use(
   (
     error: AxiosError<{
       error?: string
+      code?: string
       trace?: CallTrace
       needs_confirm?: boolean
       risk_level?: string
@@ -43,6 +44,9 @@ http.interceptors.response.use(
     }
     const err = new Error(msg) as Error & {
       status?: number
+      // 服务端返回的机器可读错误码（如 control_plane_unreachable），
+      // 前端据此分支处理（强制保存确认）而不是只靠文案匹配。
+      code?: string
       // Failed AI calls carry the partial step trace so the UI can render
       // which stage failed instead of only the error string.
       trace?: CallTrace
@@ -53,6 +57,7 @@ http.interceptors.response.use(
       missingDomains?: string[]
     }
     err.status = status
+    err.code = data?.code
     err.trace = data?.trace
     err.needsConfirm = data?.needs_confirm
     err.riskLevel = data?.risk_level

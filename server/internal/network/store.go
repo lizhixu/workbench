@@ -35,6 +35,13 @@ type NodeStatus struct {
 	Subnets      []string  `json:"subnets"`    // Advertised or accepted subnets
 	LastChecked  time.Time `json:"last_checked"`
 	ErrorMessage string    `json:"error_message,omitempty"`
+	// ServerURL is the login-server address the node last joined with.
+	ServerURL string `json:"server_url,omitempty"`
+	// NeedsRejoin is set when the configured login-server address
+	// changed after this node joined: the node keeps dialing the old
+	// control plane until it re-joins (without --reset, so the mesh IP
+	// is preserved). Cleared by a successful join.
+	NeedsRejoin bool `json:"needs_rejoin,omitempty"`
 }
 
 // Store persists overlay network configurations and cached node status snapshots.
@@ -147,6 +154,23 @@ func (s *Store) GetAllNodes() map[string]NodeStatus {
 		res[k] = v
 	}
 	return res
+}
+
+// MarkNodesNeedRejoin flags every currently online node as needing a
+// re-join after the login-server address changed. Nodes keep working
+// against the old control plane until they re-join; the flag only
+// surfaces the drift so the list can show it instead of silently
+// leaving nodes on a control plane the operator has moved away from.
+func (s *Store) MarkNodesNeedRejoin() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, st := range s.nodes {
+		if st.Online {
+			st.NeedsRejoin = true
+			s.nodes[id] = st
+		}
+	}
+	return s.saveLocked()
 }
 
 // SetNodeStatus updates or saves status for a specific node.

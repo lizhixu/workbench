@@ -1,6 +1,7 @@
 package network
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -47,6 +48,10 @@ func (h *Handlers) Register(rg, writeRG *gin.RouterGroup) {
 	rg.GET("/network/nodes/:id/tasks/:taskId", h.getTask)
 	// Read-only live mesh-IP probe: audit-exempt on purpose (see meshIP).
 	rg.GET("/network/nodes/:id/mesh-ip", h.meshIP)
+	// Read-only control-plane probe: dials the configured login server
+	// and reports whether it answers (and whether it is a Headscale).
+	// Same exemption as meshIP: a health check is a diagnostic read.
+	rg.GET("/network/control-plane/health", h.getControlPlaneHealth)
 
 	writeRG.PUT("/network/config", h.updateConfig)
 	writeRG.POST("/network/nodes/:id/check", h.checkNode)
@@ -140,32 +145,93 @@ func (h *Handlers) getConfig(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": toConfigView(h.store.GetConfig())})
 }
 
+// updateConfigRequest carries the persisted NetworkConfig plus a
+// one-shot force flag: force skips the reachability probe for this
+// save only and is never persisted.
+type updateConfigRequest struct {
+	NetworkConfig
+	Force bool `json:"force"`
+}
+
 func (h *Handlers) updateConfig(c *gin.Context) {
-	var in NetworkConfig
+	var in updateConfigRequest
 	if err := c.ShouldBindJSON(&in); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if in.ControlPlane == "" {
-		in.ControlPlane = "headscale"
+	cfg := in.NetworkConfig
+	if cfg.ControlPlane == "" {
+		cfg.ControlPlane = "headscale"
 	}
-	if in.ControlPlane == "headscale" && in.ServerURL != "" {
-		in.ServerURL = strings.TrimRight(in.ServerURL, "/")
+	if cfg.ControlPlane == "headscale" && cfg.ServerURL != "" {
+		cfg.ServerURL = strings.TrimRight(cfg.ServerURL, "/")
 	}
 	// An empty auth key means "keep the stored one": GET never reveals the key,
 	// so the frontend resubmits "" when the operator didn't type a new one.
 	// (There is deliberately no way to clear the key through this endpoint —
 	// rotate it by writing a new value.)
-	if in.AuthKey == "" {
-		in.AuthKey = h.store.GetConfig().AuthKey
+	if cfg.AuthKey == "" {
+		cfg.AuthKey = h.store.GetConfig().AuthKey
 	}
 
-	if err := h.store.UpdateConfig(in); err != nil {
+	// Saving a dead login-server address used to silently break every
+	// later join — the failure only surfaced 90s into `tailscale up`
+	// fetching a control key from a server that never answers.
+	// Validate the shape, then probe reachability before persisting;
+	// an operator who knows better can force-save once.
+	if cfg.ControlPlane == "headscale" && cfg.ServerURL != "" {
+		if err := validateServerURL(cfg.ServerURL); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		if !in.Force {
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+			health := probeControlPlane(ctx, cfg.ServerURL)
+			cancel()
+			if !health.Reachable {
+				c.JSON(http.StatusBadRequest, gin.H{
+					"error": "控制面不可达，配置未保存：" + health.Error,
+					"code":  "control_plane_unreachable",
+				})
+				return
+			}
+		}
+	}
+
+	old := h.store.GetConfig()
+	if err := h.store.UpdateConfig(cfg); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	h.recordAudit(c, "update", "network_config", "global", fmt.Sprintf("更新组网控制面配置: %s", in.ControlPlane))
+	// The address changed: nodes already joined keep dialing the old
+	// control plane until they re-join. Flag them so the list can
+	// surface "needs re-join" instead of silently drifting.
+	if old.ServerURL != cfg.ServerURL {
+		_ = h.store.MarkNodesNeedRejoin()
+	}
+	detail := fmt.Sprintf("更新组网控制面配置: %s", cfg.ControlPlane)
+	if in.Force {
+		detail += "（强制保存，未做可达性校验）"
+	}
+	h.recordAudit(c, "update", "network_config", "global", detail)
 	c.JSON(http.StatusOK, gin.H{"data": toConfigView(h.store.GetConfig())})
+}
+
+// getControlPlaneHealth probes the currently configured login server
+// and reports whether it answers. It is a read-only diagnostic: it
+// never changes configuration and is exempt from audit, like meshIP.
+func (h *Handlers) getControlPlaneHealth(c *gin.Context) {
+	cfg := h.store.GetConfig()
+	health := ControlPlaneHealth{ServerURL: cfg.ServerURL, CheckedAt: time.Now()}
+	if cfg.ControlPlane != "headscale" || cfg.ServerURL == "" {
+		health.Error = "未配置 Headscale 服务端地址"
+		c.JSON(http.StatusOK, gin.H{"data": health})
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+	health = probeControlPlane(ctx, cfg.ServerURL)
+	c.JSON(http.StatusOK, gin.H{"data": health})
 }
 
 // listNodes returns combined list of registered hosts with overlay network status.
@@ -193,6 +259,8 @@ func (h *Handlers) listNodes(c *gin.Context) {
 		Subnets      []string  `json:"subnets"`
 		LastChecked  time.Time `json:"last_checked"`
 		ErrorMessage string    `json:"error_message,omitempty"`
+		ServerURL    string    `json:"server_url,omitempty"`
+		NeedsRejoin  bool      `json:"needs_rejoin,omitempty"`
 	}
 
 	result := make([]NodeView, 0, len(agents))
@@ -218,6 +286,8 @@ func (h *Handlers) listNodes(c *gin.Context) {
 			Subnets:      st.Subnets,
 			LastChecked:  st.LastChecked,
 			ErrorMessage: st.ErrorMessage,
+			ServerURL:    st.ServerURL,
+			NeedsRejoin:  st.NeedsRejoin,
 		}
 		result = append(result, nv)
 	}
@@ -235,6 +305,16 @@ func (h *Handlers) getNode(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": st})
 }
 
+// carryJoinState copies the control-plane migration bookkeeping from
+// the previously cached status: probing or installing a node must
+// never clear which login server it joined with or whether it still
+// needs a re-join after the address changed.
+func carryJoinState(st NodeStatus, prev NodeStatus) NodeStatus {
+	st.ServerURL = prev.ServerURL
+	st.NeedsRejoin = prev.NeedsRejoin
+	return st
+}
+
 // checkNode runs `tailscale status --json` or `tailscale status` on the target agent.
 func (h *Handlers) checkNode(c *gin.Context) {
 	hostID := c.Param("id")
@@ -244,16 +324,19 @@ func (h *Handlers) checkNode(c *gin.Context) {
 		return
 	}
 
+	// Keep the migration bookkeeping across every probe outcome below.
+	prev, _ := h.store.GetNodeStatus(hostID)
+
 	// 1. Check version & installation
 	resVer, err := h.runExec(hub, hostID, "tailscale version", 15)
 	if err != nil || resVer.ExitCode != 0 {
-		st := NodeStatus{
+		st := carryJoinState(NodeStatus{
 			HostID:       hostID,
 			Installed:    false,
 			Online:       false,
 			ErrorMessage: "Tailscale 未安装或未加入 PATH",
 			LastChecked:  time.Now(),
-		}
+		}, prev)
 		_ = h.store.SetNodeStatus(st)
 		c.JSON(http.StatusOK, gin.H{"data": st})
 		return
@@ -271,14 +354,14 @@ func (h *Handlers) checkNode(c *gin.Context) {
 	if err != nil {
 		// The exec itself failed (timeout / agent disconnected): resStatus is
 		// nil here, so read the error, never resStatus.Stderr.
-		st := NodeStatus{
+		st := carryJoinState(NodeStatus{
 			HostID:       hostID,
 			Installed:    true,
 			Online:       false,
 			Version:      cleanVer,
 			ErrorMessage: "探测 Tailscale 状态失败: " + err.Error(),
 			LastChecked:  time.Now(),
-		}
+		}, prev)
 		_ = h.store.SetNodeStatus(st)
 		c.JSON(http.StatusOK, gin.H{"data": st})
 		return
@@ -289,14 +372,14 @@ func (h *Handlers) checkNode(c *gin.Context) {
 		if errMsg == "" {
 			errMsg = string(resStatus.Stdout)
 		}
-		st := NodeStatus{
+		st := carryJoinState(NodeStatus{
 			HostID:       hostID,
 			Installed:    true,
 			Online:       false,
 			Version:      cleanVer,
 			ErrorMessage: strings.TrimSpace(errMsg),
 			LastChecked:  time.Now(),
-		}
+		}, prev)
 		_ = h.store.SetNodeStatus(st)
 		c.JSON(http.StatusOK, gin.H{"data": st})
 		return
@@ -318,20 +401,20 @@ func (h *Handlers) checkNode(c *gin.Context) {
 
 	if err := json.Unmarshal(resStatus.Stdout, &tsJSON); err != nil {
 		// Fallback to text status
-		st := NodeStatus{
+		st := carryJoinState(NodeStatus{
 			HostID:       hostID,
 			Installed:    true,
 			Online:       false,
 			Version:      cleanVer,
 			ErrorMessage: "解析 Tailscale 状态失败: " + err.Error(),
 			LastChecked:  time.Now(),
-		}
+		}, prev)
 		_ = h.store.SetNodeStatus(st)
 		c.JSON(http.StatusOK, gin.H{"data": st})
 		return
 	}
 
-	st := NodeStatus{
+	st := carryJoinState(NodeStatus{
 		HostID:      hostID,
 		Installed:   true,
 		Version:     cleanVer,
@@ -339,7 +422,7 @@ func (h *Handlers) checkNode(c *gin.Context) {
 		Online:      tsJSON.BackendState == "Running",
 		DERP:        tsJSON.Self.Relay,
 		LastChecked: time.Now(),
-	}
+	}, prev)
 	if tsJSON.Self.DNSName != "" {
 		st.NodeName = strings.TrimRight(tsJSON.Self.DNSName, ".")
 	}
@@ -442,12 +525,13 @@ func (h *Handlers) runInstallTask(task *NetworkTask, hub *rpc.Hub, shell, cmd st
 
 	// Recheck status
 	time.Sleep(2 * time.Second)
-	st := NodeStatus{
+	prev, _ := h.store.GetNodeStatus(task.HostID)
+	st := carryJoinState(NodeStatus{
 		HostID:      task.HostID,
 		Installed:   true,
 		Online:      false,
 		LastChecked: time.Now(),
-	}
+	}, prev)
 	_ = h.store.SetNodeStatus(st)
 
 	h.tasks.Finish(task, TaskSuccess, "Tailscale 安装成功并已启动守护进程", strings.TrimSpace(string(res.Stdout)))
@@ -543,6 +627,23 @@ func (h *Handlers) joinNode(c *gin.Context) {
 		serverURL = globalCfg.ServerURL
 	}
 
+	// Fail fast when the control plane is dead: without this the join
+	// burns the full 90s exec budget on `tailscale up` fetching a
+	// control key from a server that never answers, and the node sits
+	// in "Logged out" retrying every couple of minutes.
+	if serverURL != "" {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+		health := probeControlPlane(ctx, serverURL)
+		cancel()
+		if !health.Reachable {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error": "控制面不可达，无法加入组网：" + health.Error,
+				"code":  "control_plane_unreachable",
+			})
+			return
+		}
+	}
+
 	acceptRoutes := true
 	if req.AcceptRoutes != nil {
 		acceptRoutes = *req.AcceptRoutes
@@ -570,7 +671,7 @@ func (h *Handlers) joinNode(c *gin.Context) {
 
 	h.recordAudit(c, "join", "network_node", hostID, "执行 tailscale up 加入异地组网")
 
-	go h.runJoinTask(task, hub, agentShell, cmd, prevStatus, prevIP)
+	go h.runJoinTask(task, hub, agentShell, cmd, prevStatus, prevIP, serverURL)
 
 	c.JSON(http.StatusAccepted, gin.H{
 		"ok":      true,
@@ -582,11 +683,11 @@ func (h *Handlers) joinNode(c *gin.Context) {
 
 // runJoinTask runs `tailscale up` in the background and records the outcome
 // on the task, including the new mesh IP and whether it changed.
-func (h *Handlers) runJoinTask(task *NetworkTask, hub *rpc.Hub, shell, cmd string, prevStatus NodeStatus, prevIP string) {
+func (h *Handlers) runJoinTask(task *NetworkTask, hub *rpc.Hub, shell, cmd string, prevStatus NodeStatus, prevIP, serverURL string) {
 	res, err := h.runExecWithTimeout(hub, cmd, shell, 90)
 	if err != nil {
 		h.tasks.Finish(task, TaskFailed, "加入组网失败: 执行命令超时 (90s)",
-			"超时通常由于目标客户端版本过旧被 Headscale 拒绝握手、网络不通或未启动 tailscaled")
+			"超时通常由于目标客户端版本过旧被 Headscale 拒绝握手、网络不通、控制面不可达或未启动 tailscaled")
 		return
 	}
 
@@ -598,6 +699,9 @@ func (h *Handlers) runJoinTask(task *NetworkTask, hub *rpc.Hub, shell, cmd strin
 		detailMsg := strings.TrimSpace(out)
 		if res.Error != "" {
 			detailMsg = res.Error + ": " + detailMsg
+		}
+		if hint := joinFailureHint(detailMsg); hint != "" {
+			detailMsg = hint + "\n" + detailMsg
 		}
 		h.tasks.Finish(task, TaskFailed,
 			"加入组网失败 (exit code: "+strconv.Itoa(int(res.ExitCode))+")", detailMsg)
@@ -612,6 +716,10 @@ func (h *Handlers) runJoinTask(task *NetworkTask, hub *rpc.Hub, shell, cmd strin
 	st.HostID = task.HostID
 	st.Installed = true
 	st.Online = true
+	// Record which control plane this join landed on and clear the
+	// migration flag: this node is now on the current address.
+	st.ServerURL = serverURL
+	st.NeedsRejoin = false
 	if ipStr != "" {
 		st.IP = ipStr
 	}
@@ -708,6 +816,9 @@ func (h *Handlers) leaveNode(c *gin.Context) {
 		st.IP = ""
 		st.IPv6 = ""
 		st.NodeName = ""
+		// Logged out: no control-plane affiliation remains.
+		st.ServerURL = ""
+		st.NeedsRejoin = false
 	}
 	st.LastChecked = time.Now()
 	_ = h.store.SetNodeStatus(st)

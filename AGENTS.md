@@ -1322,6 +1322,12 @@ network_routes(host_id, dest_host_id, type)          # direct/relay
    - **任务记录只放内存、不落盘**：完成结果保留 10 分钟供轮询，过后读作 404，前端回落到 `POST .../check` 探活确认；重启后任务记录丢失同样以 404 表达。持久化结果只写 `NodeStatus`（installed/online/IP），不另建任务表。
    - **审计在任务创建时记一次**（install/join 各一条，`recordAudit` 在 202 前调用），结果只影响任务记录，不补审计；任务查询接口挂 authed 读分组、免审计。
 
+10. **控制面迁移防护（保存校验 + 加入预检 + 需重新加入标记 + 健康探测）**：
+    - **保存时校验**：`PUT /network/config` 存 Headscale 地址前先过格式校验（须 `http(s)://`、主机必填、端口 1~65535、禁路径/查询/用户信息）再做可达性探测（5 秒预算：TCP 拨号 3 秒 + `GET /key` 3 秒；`/key` 是 tailscaled 自身无鉴权取控制密钥的端点，200 即确认是 Headscale）。不通返回 400 + `code: control_plane_unreachable` 且不落库；前端弹确认框，管理员可传 `force=true` 强制保存一次（形状校验不可绕过，强制保存记审计备注）。
+    - **加入前预检**：`POST /network/nodes/:id/join` 在创建任务前先探测本次生效的登录服务器地址（请求覆盖值优先、否则取全局配置），不通直接 400 + 同款 code，不下发任务、不烧 90 秒超时。加入失败时若远端输出含取控制密钥失败，任务 detail 前附「控制面可能不可达」提示。服务端探测是必要不充分：节点自身网络不通仍要在加入时由任务失败暴露。
+    - **需重新加入标记**：`NodeStatus` 记 `server_url`（该节点上次加入用的登录服务器地址）与 `needs_rejoin`（地址变更后是否需重新加入）。保存时地址变了，全部在线已入网节点置标记；加入成功（`runJoinTask`）写回本次地址并清标记；`logout` 离开清空两者；`checkNode`/`install` 探测只携带、不改写。标记只作展示，不影响节点在旧控制面的现有连接。
+    - **健康探测端点**：`GET /network/control-plane/health`（只读、免审计）对当前配置地址做同一套探测，返回 `{server_url, reachable, is_headscale, latency_ms, checked_at, error}`；未配置 Headscale 地址时 `reachable=false` 并给出原因。前端只在控制面设置弹窗里按需调用（打开自动测一次 + 手动检测按钮），不随列表刷新。
+
 ### 8.8 组件选用与页面布局进阶规范
 
 前端组件选型、页面排版、卡片分层与设计令牌规范已完整收录于 `DESIGN.md §9`，遵循以下核心原则：

@@ -1,6 +1,7 @@
 package network
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -55,6 +56,230 @@ func TestBuildJoinArgsQuotesInjection(t *testing.T) {
 	}
 	if !strings.Contains(cmd, "--accept-routes=true") || !strings.Contains(cmd, "--accept-dns=false") {
 		t.Errorf("expected route/dns flags in %q", cmd)
+	}
+}
+
+// TestValidateServerURL: shape checks for the login-server address.
+// Reachability is probeControlPlane's job; this only rejects values
+// that can never be a Headscale address.
+func TestValidateServerURL(t *testing.T) {
+	valid := []string{
+		"",
+		"http://192.255.178.173:18090",
+		"https://headscale.example.com",
+		"http://headscale.example.com:8080",
+		"http://[::1]:18090",
+		"http://192.255.178.173:18090/",
+	}
+	for _, u := range valid {
+		if err := validateServerURL(u); err != nil {
+			t.Errorf("validateServerURL(%q) = %v, want nil", u, err)
+		}
+	}
+	invalid := []string{
+		"192.255.178.173:18090",        // no scheme
+		"ftp://headscale.example.com",  // wrong scheme
+		"http://",                      // no host
+		"http://user:pass@example.com", // userinfo
+		"http://example.com/headscale", // path
+		"http://example.com/?x=1",      // query
+		"http://example.com:0",         // port out of range
+		"http://example.com:70000",     // port out of range
+		"http://::1",                   // bare IPv6 literal
+	}
+	for _, u := range invalid {
+		if err := validateServerURL(u); err == nil {
+			t.Errorf("validateServerURL(%q) = nil, want error", u)
+		}
+	}
+}
+
+// TestProbeControlPlane: TCP proves something listens, GET /key proves
+// it is a Headscale (the endpoint tailscaled itself fetches, no auth).
+func TestProbeControlPlane(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// A Headscale-shaped server: /key answers 200.
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/key" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("test-public-key"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer hs.Close()
+	h := probeControlPlane(ctx, hs.URL)
+	if !h.Reachable || !h.IsHeadscale {
+		t.Errorf("headscale server: reachable=%v is_headscale=%v, want both true (%+v)", h.Reachable, h.IsHeadscale, h)
+	}
+	if h.LatencyMs < 0 {
+		t.Errorf("latency must be >= 0, got %d", h.LatencyMs)
+	}
+
+	// Something else listens but has no /key: reachable, not a Headscale.
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer other.Close()
+	h = probeControlPlane(ctx, other.URL)
+	if !h.Reachable || h.IsHeadscale {
+		t.Errorf("non-headscale server: reachable=%v is_headscale=%v, want true/false (%+v)", h.Reachable, h.IsHeadscale, h)
+	}
+
+	// Nothing listens: unreachable with an actionable reason.
+	closed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedURL := closed.URL
+	closed.Close()
+	h = probeControlPlane(ctx, closedURL)
+	if h.Reachable {
+		t.Errorf("closed port: reachable=true, want false (%+v)", h)
+	}
+	if h.Error == "" {
+		t.Errorf("closed port: error must explain the failure")
+	}
+
+	// Garbage address: unreachable, never panics.
+	h = probeControlPlane(ctx, "http://")
+	if h.Reachable {
+		t.Errorf("garbage URL: reachable=true, want false (%+v)", h)
+	}
+}
+
+// TestUpdateConfigRejectsUnreachableControlPlane: saving a dead
+// login-server address must fail fast with a machine-readable code,
+// and the stored config must stay untouched. A forced save is the
+// explicit escape hatch for operators who know better.
+func TestUpdateConfigRejectsUnreachableControlPlane(t *testing.T) {
+	h := newTestHandlers(t)
+
+	put := func(body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPut, "/network/config", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		h.updateConfig(c)
+		return w
+	}
+
+	dead := `{"control_plane":"headscale","server_url":"http://127.0.0.1:1","auth_key":"","accept_routes":true}`
+	w := put(dead)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("unreachable URL: status = %d, want 400 (body %s)", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Code  string `json:"code"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Code != "control_plane_unreachable" {
+		t.Errorf("code = %q, want control_plane_unreachable", resp.Code)
+	}
+	if got := h.store.GetConfig().ServerURL; got != "" {
+		t.Errorf("rejected save must not persist, stored server_url = %q", got)
+	}
+
+	// Force-save bypasses the probe and persists.
+	w = put(`{"control_plane":"headscale","server_url":"http://127.0.0.1:1","auth_key":"","accept_routes":true,"force":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("force save: status = %d, want 200 (body %s)", w.Code, w.Body.String())
+	}
+	if got := h.store.GetConfig().ServerURL; got != "http://127.0.0.1:1" {
+		t.Errorf("force save must persist, stored server_url = %q", got)
+	}
+
+	// A malformed address is rejected even with force: the probe is
+	// bypassable, the shape check is not.
+	w = put(`{"control_plane":"headscale","server_url":"http://example.com/headscale","auth_key":"","force":true}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("malformed URL with force: status = %d, want 400", w.Code)
+	}
+}
+
+// TestUpdateConfigFlagsNodesOnServerURLChange: when the login-server
+// address changes, online nodes keep dialing the old control plane
+// until they re-join — the list must surface that drift instead of
+// silently leaving them behind.
+func TestUpdateConfigFlagsNodesOnServerURLChange(t *testing.T) {
+	h := newTestHandlers(t)
+
+	// Live Headscale-shaped server so the save-time probe passes.
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/key" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer hs.Close()
+
+	oldURL := "http://192.255.178.173:18090"
+	if err := h.store.UpdateConfig(NetworkConfig{ControlPlane: "headscale", ServerURL: oldURL}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.SetNodeStatus(NodeStatus{
+		HostID: "h1", Installed: true, Online: true, IP: "100.64.0.5", ServerURL: oldURL,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.SetNodeStatus(NodeStatus{
+		HostID: "h2", Installed: true, Online: false, IP: "",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	put := func(body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPut, "/network/config", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		h.updateConfig(c)
+		return w
+	}
+
+	// Same address again: nothing is flagged.
+	w := put(`{"control_plane":"headscale","server_url":"` + oldURL + `","auth_key":"","accept_routes":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("same-URL save: status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if st, _ := h.store.GetNodeStatus("h1"); st.NeedsRejoin {
+		t.Errorf("unchanged address must not flag nodes")
+	}
+
+	// Address changes: the online node is flagged, the offline one is not.
+	w = put(`{"control_plane":"headscale","server_url":"` + hs.URL + `","auth_key":"","accept_routes":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("changed-URL save: status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if st, _ := h.store.GetNodeStatus("h1"); !st.NeedsRejoin {
+		t.Errorf("online node must be flagged needs_rejoin after address change")
+	}
+	if st, _ := h.store.GetNodeStatus("h2"); st.NeedsRejoin {
+		t.Errorf("offline node must not be flagged")
+	}
+}
+
+// TestJoinFailureHint: a join that died fetching the control key must
+// say the control plane may be down, not just repeat tailscale's text.
+func TestJoinFailureHint(t *testing.T) {
+	cases := []struct {
+		detail string
+		want   bool
+	}{
+		{"fetching control key: connection timed out", true},
+		{"error: control key expired", true},
+		{"dial tcp 35.212.206.45:18090: connection refused", true},
+		{"tailscale up failed: already logged in", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		got := joinFailureHint(tc.detail) != ""
+		if got != tc.want {
+			t.Errorf("joinFailureHint(%q) hinted=%v, want %v", tc.detail, got, tc.want)
+		}
 	}
 }
 

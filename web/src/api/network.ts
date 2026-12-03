@@ -30,6 +30,27 @@ export interface NetworkNode {
   subnets: string[]
   last_checked?: string
   error_message?: string
+  // 该节点上次加入时用的登录服务器地址；控制面地址变更后，
+  // 仍在旧地址上的已入网节点 needs_rejoin 为 true。
+  server_url?: string
+  needs_rejoin?: boolean
+}
+
+// 控制面健康探测结果：reachable = 地址上有服务应答，
+// is_headscale = GET /key 返回 200，确认是 Headscale。
+export interface ControlPlaneHealth {
+  server_url: string
+  reachable: boolean
+  is_headscale: boolean
+  latency_ms?: number
+  checked_at: string
+  error?: string
+}
+
+export function getControlPlaneHealth() {
+  return unwrap<{ data: ControlPlaneHealth }>(http.get('/network/control-plane/health')).then(
+    (r) => r.data,
+  )
 }
 
 export interface JoinRequest {
@@ -56,8 +77,11 @@ export function getNetworkConfig() {
   return unwrap<{ data: NetworkConfig }>(http.get('/network/config')).then((r) => r.data)
 }
 
-export function updateNetworkConfig(cfg: NetworkConfig) {
-  return unwrap<{ data: NetworkConfig }>(http.put('/network/config', cfg)).then((r) => r.data)
+export function updateNetworkConfig(cfg: NetworkConfig, force = false) {
+  // force=true：控制面不可达时仍强制保存（一次性，不落库）。
+  return unwrap<{ data: NetworkConfig }>(
+    http.put('/network/config', { ...cfg, force }),
+  ).then((r) => r.data)
 }
 
 export function listNetworkNodes() {

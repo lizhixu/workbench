@@ -14,10 +14,11 @@ import {
 import {
   getNetworkConfig, updateNetworkConfig, listNetworkNodes,
   checkNetworkNode, startInstallNetworkNode, startJoinNetworkNode, runNetworkTask,
-  leaveNetworkNode,
-  pingNetworkNode, type NetworkConfig, type NetworkNode, type PingResult,
+  leaveNetworkNode, getControlPlaneHealth,
+  pingNetworkNode, type NetworkConfig, type NetworkNode, type PingResult, type ControlPlaneHealth,
 } from '../../api/network'
 import { copyToClipboard } from '../../utils/clipboard'
+import { fmtDateTime } from '../../utils/time'
 import { useIsMobile } from '../../composables/useIsMobile'
 import { useAuthStore } from '../../stores/auth'
 
@@ -29,7 +30,7 @@ const canWrite = computed(() => auth.role === 'admin' || auth.role === 'operator
 const nodes = ref<NetworkNode[]>([])
 const loading = ref(false)
 const searchKeyword = ref('')
-const statusFilter = ref<'all' | 'connected' | 'not_joined' | 'not_installed'>('all')
+const statusFilter = ref<'all' | 'connected' | 'not_joined' | 'not_installed' | 'needs_rejoin'>('all')
 
 // 全局组网配置
 const config = ref<NetworkConfig>({
@@ -43,6 +44,13 @@ const showConfigModal = ref(false)
 const savingConfig = ref(false)
 // 后端 GET 不再回显密钥，只告诉是否已配置
 const authKeySet = ref(false)
+// 控制面健康探测：只在控制面设置弹窗里按需检测（打开时自动测一次），
+// 不随列表刷新——探测本身要等服务端拨号，最长 5 秒。
+const controlPlaneHealth = ref<ControlPlaneHealth | null>(null)
+const checkingHealth = ref(false)
+// 控制面不可达时的强制保存确认弹窗
+const showForceSaveModal = ref(false)
+const forceSaveError = ref('')
 
 // 节点加入网络弹窗
 const showJoinModal = ref(false)
@@ -77,7 +85,7 @@ const BATCH_CONCURRENCY = 3
 type OpPhase = 'queued' | 'installing' | 'joining' | 'leaving' | 'done' | 'failed'
 const opStatus = ref<Record<string, { phase: OpPhase; message?: string }>>({})
 const batchRunning = ref(false)
-const batchKind = ref<'install' | 'join' | 'leave' | null>(null)
+const batchKind = ref<'install' | 'join' | 'leave' | 'rejoin' | null>(null)
 const batchSummary = ref<{ done: number; failed: number; skipped: number } | null>(null)
 
 // 批量离开确认弹窗：危险操作，弹窗内就地确认（不直接执行）
@@ -88,7 +96,8 @@ const stats = computed(() => {
   const total = nodes.value.length
   const connected = nodes.value.filter((n) => n.online).length
   const installed = nodes.value.filter((n) => n.installed).length
-  return { total, connected, installed }
+  const needsRejoin = nodes.value.filter((n) => n.needs_rejoin).length
+  return { total, connected, installed, needsRejoin }
 })
 
 // 批量操作的目标集合：勾选按 host_id 存、跨页保留，执行时按当时状态过滤。
@@ -98,6 +107,11 @@ const batchInstallable = computed(() =>
 )
 const batchJoinable = computed(() =>
   selectedNodes.value.filter((n) => n.agent_online && !n.online),
+)
+// 批量重新加入的目标：已入网、在线、且控制面地址变更后被标记需重新加入。
+// 重新加入不带 --reset，节点身份与组网 IP 保持不变。
+const batchRejoinable = computed(() =>
+  selectedNodes.value.filter((n) => n.agent_online && n.online && n.needs_rejoin),
 )
 // 批量离开的目标：在网的在线节点（离线节点调离开接口只会失败，提前过滤）
 const batchLeavable = computed(() =>
@@ -119,6 +133,8 @@ const filteredNodes = computed(() => {
     list = list.filter((n) => n.installed && !n.online)
   } else if (statusFilter.value === 'not_installed') {
     list = list.filter((n) => !n.installed)
+  } else if (statusFilter.value === 'needs_rejoin') {
+    list = list.filter((n) => n.needs_rejoin)
   }
 
   const q = searchKeyword.value.trim().toLowerCase()
@@ -203,17 +219,49 @@ async function loadData() {
   }
 }
 
-async function saveConfig() {
+async function checkControlPlaneHealth() {
+  if (config.value.control_plane !== 'headscale' || !config.value.server_url) {
+    controlPlaneHealth.value = null
+    return
+  }
+  checkingHealth.value = true
+  try {
+    controlPlaneHealth.value = await getControlPlaneHealth()
+  } catch (e: any) {
+    controlPlaneHealth.value = null
+    message.error(e.message || '检测控制面失败')
+  } finally {
+    checkingHealth.value = false
+  }
+}
+
+function openConfigModal() {
+  showConfigModal.value = true
+  controlPlaneHealth.value = null
+  // 打开即测一次当前地址，保存之前就能看到控制面死活。
+  checkControlPlaneHealth()
+}
+
+async function saveConfig(force = false) {
   savingConfig.value = true
   try {
-    const saved = await updateNetworkConfig(config.value)
+    const saved = await updateNetworkConfig(config.value, force)
     authKeySet.value = !!saved.auth_key_set
     // 密钥只写不读：保存后清空本地输入框，不在内存里留存
     config.value.auth_key = ''
     message.success('组网配置已保存')
     showConfigModal.value = false
+    showForceSaveModal.value = false
+    // 地址可能变了，已入网节点是否需重新加入由服务端标记，刷新列表同步。
+    await loadData()
   } catch (e: any) {
-    message.error(e.message || '保存组网配置失败')
+    if (!force && (e as any)?.code === 'control_plane_unreachable') {
+      // 控制面不通：不直接报错，让用户决定是先修地址还是强制保存。
+      forceSaveError.value = e.message || '控制面不可达'
+      showForceSaveModal.value = true
+    } else {
+      message.error(e.message || '保存组网配置失败')
+    }
   } finally {
     savingConfig.value = false
   }
@@ -360,8 +408,8 @@ function batchJoinParams() {
   }
 }
 
-async function runBatch(kind: 'install' | 'join' | 'leave', targets: NetworkNode[]) {
-  if (kind === 'join') {
+async function runBatch(kind: 'install' | 'join' | 'leave' | 'rejoin', targets: NetworkNode[]) {
+  if (kind === 'join' || kind === 'rejoin') {
     // 密钥 GET 永不回显，但接口返回 auth_key_set 布尔值：未配置时逐台都会 400，
     // 提前拦截比跑完一圈失败更清楚。
     if (!authKeySet.value) {
@@ -379,14 +427,18 @@ async function runBatch(kind: 'install' | 'join' | 'leave', targets: NetworkNode
     ? targets.filter((n) => n.agent_online && !n.installed)
     : kind === 'join'
       ? targets.filter((n) => n.agent_online && !n.online)
-      : targets.filter((n) => n.agent_online && n.online)
+      : kind === 'rejoin'
+        ? targets.filter((n) => n.agent_online && n.online && n.needs_rejoin)
+        : targets.filter((n) => n.agent_online && n.online)
   const skipped = targets.length - eligible.length
   if (eligible.length === 0) {
     message.warning(kind === 'install'
       ? '所选主机中没有可安装的（须在线且未安装）'
       : kind === 'join'
         ? '所选主机中没有可加入的（须在线且未加入组网）'
-        : '所选主机中没有可离开的（须在线且已加入组网）')
+        : kind === 'rejoin'
+          ? '所选主机中没有需重新加入的（须在线、已加入组网且控制面已变更）'
+          : '所选主机中没有可离开的（须在线且已加入组网）')
     return
   }
 
@@ -419,7 +471,9 @@ async function runBatch(kind: 'install' | 'join' | 'leave', targets: NetworkNode
             await runNetworkTask(node.host_id, () => startInstallNetworkNode(node.host_id))
             node.installed = true
           }
-          if (kind === 'join') {
+          // 重新加入复用同一条加入链路：batchJoinParams 的 reset 恒 false，
+          // 节点身份与组网 IP 保持不变，只换控制面。
+          if (kind === 'join' || kind === 'rejoin') {
             opStatus.value[node.host_id] = { phase: 'joining' }
             const task = await runNetworkTask(node.host_id, () =>
               startJoinNetworkNode(node.host_id, batchJoinParams()),
@@ -447,7 +501,7 @@ async function runBatch(kind: 'install' | 'join' | 'leave', targets: NetworkNode
   )
   batchRunning.value = false
   batchSummary.value = { done, failed, skipped }
-  const verb = kind === 'install' ? '安装' : kind === 'join' ? '加入' : '离开'
+  const verb = kind === 'install' ? '安装' : kind === 'join' ? '加入' : kind === 'rejoin' ? '重新加入' : '离开'
   const skipText = skipped > 0 ? `，跳过 ${skipped} 台` : ''
   const ipText = ipChanged > 0 ? `，其中 ${ipChanged} 台组网 IP 已变化` : ''
   if (failed === 0) {
@@ -528,7 +582,7 @@ onMounted(loadData)
           >
             {{ config.server_url }}
           </NTag>
-          <NButton secondary type="primary" @click="showConfigModal = true">
+          <NButton secondary type="primary" @click="openConfigModal">
             <template #icon><NIcon :component="SettingsOutline" /></template>
             控制面设置
           </NButton>
@@ -592,15 +646,34 @@ onMounted(loadData)
             >
               未安装 ({{ stats.total - stats.installed }})
             </button>
+            <button
+              class="pill-btn"
+              :class="{ active: statusFilter === 'needs_rejoin' }"
+              @click="statusFilter = 'needs_rejoin'"
+            >
+              需重新加入 ({{ stats.needsRejoin }})
+            </button>
           </div>
         </NSpace>
       </div>
+
+      <!-- 控制面地址变更提醒：已入网节点仍在旧控制面，需重新加入（不带 --reset，组网 IP 不变） -->
+      <NAlert
+        v-if="stats.needsRejoin > 0"
+        type="warning"
+        :bordered="false"
+      >
+        控制面地址已变更，{{ stats.needsRejoin }} 台已入网主机仍在旧控制面，需重新加入才能回到新控制面（不重置节点身份，组网 IP 保持不变）。
+        <NButton size="small" quaternary type="warning" @click="statusFilter = 'needs_rejoin'">
+          查看需重新加入的主机
+        </NButton>
+      </NAlert>
 
       <!-- 批量操作栏：仅具备写权限且有勾选时出现，执行期间按钮禁用、行内逐台显示进度 -->
       <div v-if="canWrite && selectedIds.size > 0" class="batch-bar">
         <span class="batch-info">
           已选 {{ selectedIds.size }} 台
-          <span class="text-muted">（可安装 {{ batchInstallable.length }} 台 · 可加入 {{ batchJoinable.length }} 台 · 可离开 {{ batchLeavable.length }} 台）</span>
+          <span class="text-muted">（可安装 {{ batchInstallable.length }} 台 · 可加入 {{ batchJoinable.length }} 台 · 需重新加入 {{ batchRejoinable.length }} 台 · 可离开 {{ batchLeavable.length }} 台）</span>
         </span>
         <NButton
           size="small"
@@ -620,6 +693,16 @@ onMounted(loadData)
           @click="runBatch('join', selectedNodes)"
         >
           批量加入
+        </NButton>
+        <NButton
+          size="small"
+          type="primary"
+          secondary
+          :loading="batchRunning && batchKind === 'rejoin'"
+          :disabled="batchRunning || batchRejoinable.length === 0"
+          @click="runBatch('rejoin', selectedNodes)"
+        >
+          批量重新加入
         </NButton>
         <NButton
           size="small"
@@ -710,6 +793,17 @@ onMounted(loadData)
             <div v-else class="status-pill is-not-installed">
               未安装客户端
             </div>
+            <!-- 控制面已变更：该节点仍在旧控制面，重新加入后回到新控制面（组网 IP 不变） -->
+            <NTag
+              v-if="row.needs_rejoin"
+              size="tiny"
+              type="warning"
+              :bordered="false"
+              title="控制面地址已变更，该节点仍在旧控制面，重新加入后回到新控制面（组网 IP 不变）"
+              style="margin-top: 4px"
+            >
+              需重新加入
+            </NTag>
             <!-- 批量进度：执行期间逐行显示当前阶段，失败时显示原因（悬停看全文） -->
             <div
               v-if="opStatus[row.host_id]"
@@ -824,6 +918,17 @@ onMounted(loadData)
             <!-- 已在线已连接 -->
             <template v-else>
               <NButton
+                v-if="row.needs_rejoin"
+                size="small"
+                type="primary"
+                secondary
+                :disabled="!row.agent_online"
+                @click="openJoinModal(row)"
+              >
+                <template #icon><NIcon :component="PlayOutline" /></template>
+                重新加入
+              </NButton>
+              <NButton
                 size="small"
                 type="info"
                 secondary
@@ -931,6 +1036,27 @@ onMounted(loadData)
           />
         </NFormItem>
 
+        <!-- 控制面可达性：打开弹窗即测一次，保存时服务端再校验一次 -->
+        <div v-if="config.control_plane === 'headscale' && config.server_url" class="cp-health">
+          <NButton size="small" secondary :loading="checkingHealth" @click="checkControlPlaneHealth">
+            检测连通性
+          </NButton>
+          <span v-if="checkingHealth" class="cp-health-text">检测中…</span>
+          <span v-else-if="controlPlaneHealth" class="cp-health-text">
+            <template v-if="controlPlaneHealth.reachable && controlPlaneHealth.is_headscale">
+              控制面可达（Headscale，延迟 {{ controlPlaneHealth.latency_ms }}ms）
+            </template>
+            <template v-else-if="controlPlaneHealth.reachable">
+              地址可达，但不是 Headscale（/key 无响应）
+            </template>
+            <template v-else>
+              控制面不可达：{{ controlPlaneHealth.error || '连接失败' }}
+            </template>
+            <span class="text-muted">（检测于 {{ fmtDateTime(controlPlaneHealth.checked_at) }}）</span>
+          </span>
+          <span v-else class="cp-health-text text-muted">尚未检测</span>
+        </div>
+
         <NFormItem label="预设 Auth Key (节点一键入网密钥)">
           <NInput
             v-model:value="config.auth_key"
@@ -950,15 +1076,38 @@ onMounted(loadData)
         </NFormItem>
 
         <NAlert type="info" :bordered="false">
-          提示：配置保存后，所有主机在执行「加入组网」时将默认使用上述控制端地址与预设密钥。
+          提示：配置保存后，所有主机在执行「加入组网」时将默认使用上述控制端地址与预设密钥。地址变更后，已入网主机会标记为「需重新加入」，重新加入不重置节点身份、组网 IP 不变。
         </NAlert>
       </NForm>
 
       <template #footer>
         <NSpace justify="end">
           <NButton @click="showConfigModal = false">取消</NButton>
-          <NButton type="primary" :loading="savingConfig" @click="saveConfig">
+          <NButton type="primary" :loading="savingConfig" @click="saveConfig()">
             保存配置
+          </NButton>
+        </NSpace>
+      </template>
+    </NModal>
+
+    <!-- 弹窗 1b: 控制面不可达，强制保存确认 -->
+    <NModal
+      v-model:show="showForceSaveModal"
+      preset="card"
+      title="控制面不可达，仍要保存？"
+      style="width: 520px; max-width: 90vw"
+    >
+      <NAlert type="warning" :bordered="false">
+        {{ forceSaveError }}。保存后该地址将作为新的登录服务器，但节点加入组网时会失败，直到控制面恢复可用。
+      </NAlert>
+      <div class="force-save-note">
+        建议先检查 Headscale 服务是否在运行、防火墙是否放行对应端口，确认无误后再保存；确实要先把地址改过去时，可点「仍要保存」。
+      </div>
+      <template #footer>
+        <NSpace justify="end">
+          <NButton @click="showForceSaveModal = false">取消</NButton>
+          <NButton type="warning" :loading="savingConfig" @click="saveConfig(true)">
+            仍要保存
           </NButton>
         </NSpace>
       </template>
@@ -1200,6 +1349,28 @@ onMounted(loadData)
     font-size: 12px;
     color: var(--text-secondary);
   }
+}
+
+// 控制面可达性检测行（控制面设置弹窗内，地址输入框下方）
+.cp-health {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+
+  .cp-health-text {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+}
+
+// 强制保存确认弹窗内的补充说明
+.force-save-note {
+  margin-top: 12px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
 }
 
 // 批量离开确认弹窗：目标清单内部滚动，行数多也不撑出视口（DESIGN.md §9.22）

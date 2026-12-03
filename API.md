@@ -297,12 +297,13 @@ Body `{domains: [{domain, cert_id?, https?, force_https?}], mode: local|gateway,
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET/PUT | `/network/config` | 组网配置 |
-| GET | `/network/nodes` | 组网节点列表 |
+| GET/PUT | `/network/config` | 组网配置；PUT 保存 Headscale 地址时先做格式校验与可达性探测（5 秒），不通返回 400 + `code: control_plane_unreachable`，传 `force=true` 可强制保存；地址变更后已入网在线节点标记需重新加入 |
+| GET | `/network/control-plane/health` | 控制面健康探测（只读免审计）：`{server_url, reachable, is_headscale, latency_ms, checked_at, error}`；TCP 通 + `GET /key` 200 即确认是 Headscale |
+| GET | `/network/nodes` | 组网节点列表（节点带 `server_url` / `needs_rejoin`：上次加入的登录服务器地址与控制面变更后是否需重新加入） |
 | GET | `/network/nodes/:id` | 单个节点 |
 | POST | `/network/nodes/:id/check` | 节点连通检查 |
 | POST | `/network/nodes/:id/install` | 节点安装组网客户端（异步：立即返回 `202 {task_id, status:"running"}`，轮询任务接口取结果） |
-| POST | `/network/nodes/:id/join` | 选中主机加入组网（异步：立即返回 `202 {task_id, status:"running"}`，轮询任务接口取结果；成功回 `ip` / `previous_ip` / `ip_changed`） |
+| POST | `/network/nodes/:id/join` | 选中主机加入组网（异步：立即返回 `202 {task_id, status:"running"}`，轮询任务接口取结果；成功回 `ip` / `previous_ip` / `ip_changed`；加入前先探测登录服务器可达性，不通直接 400 + `code: control_plane_unreachable`，不下发任务；加入失败时若输出含取控制密钥失败，detail 前附控制面不可达提示） |
 | GET | `/network/nodes/:id/tasks/:taskId` | 组网任务状态（`{task_id, host_id, kind, status: running\|success\|failed, message, detail, ip, previous_ip, ip_changed, duration_ms}`；只读免审计；结果保留 10 分钟） |
 | POST | `/network/nodes/:id/leave` | 节点离开组网 |
 | POST | `/network/nodes/:id/ping` | 节点间 ping |

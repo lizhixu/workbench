@@ -46,7 +46,7 @@ import HostBillingModal from '../../components/host/HostBillingModal.vue'
 import { useHostsStore } from '../../stores/hosts'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { useAuthStore } from '../../stores/auth'
-import { enroll, deleteHost, setHostGroup, upgradeAgent } from '../../api/hosts'
+import { enroll, buildInstallCommand, deleteHost, setHostGroup, upgradeAgent } from '../../api/hosts'
 import { batchUpgradeAgents } from '../../api/upgrade'
 import { listNetworkNodes } from '../../api/network'
 import { listGroups, type HostGroup } from '../../api/groups'
@@ -852,8 +852,9 @@ async function openEnroll() {
     const proto = window.location.protocol || 'http:'
     const host = window.location.hostname || 'localhost'
     const port = window.location.port ? `:${window.location.port}` : ''
-    enrollCmd.value = res.install || `curl -kfsSL '${proto}//${host}${port}/install?token=${res.enroll_token}' | sudo bash`
-    enrollWinCmd.value = res.install_win || `irm '${proto}//${host}${port}/install?os_type=windows^&token=${res.enroll_token}' | iex`
+    const baseUrl = `${proto}//${host}${port}`
+    enrollCmd.value = res.install || buildInstallCommand(baseUrl, 'linux', res.enroll_token)
+    enrollWinCmd.value = res.install_win || buildInstallCommand(baseUrl, 'windows', res.enroll_token)
   } catch (e: any) {
     message.error(e.message || '获取安装脚本失败')
   } finally {

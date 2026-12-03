@@ -188,3 +188,51 @@ func TestInstallScriptUsesGRPCHostOverride(t *testing.T) {
 		t.Fatalf("install script without override does not derive grpc from the panel URL")
 	}
 }
+
+func TestInstallCmdForOS_NoCaretEscape(t *testing.T) {
+	cases := []struct {
+		serverURL string
+		osType    string
+		token     string
+		want      string
+	}{
+		{
+			serverURL: "https://www.wx1.us.ci",
+			osType:    "windows",
+			token:     "tok123",
+			want:      "irm 'https://www.wx1.us.ci/install?os_type=windows&token=tok123' | iex",
+		},
+		{
+			serverURL: "https://www.wx1.us.ci",
+			osType:    "windows",
+			token:     "",
+			want:      "irm 'https://www.wx1.us.ci/install?os_type=windows&token=<TOKEN>' | iex",
+		},
+		{
+			serverURL: "http://10.0.0.5:18789",
+			osType:    "linux",
+			token:     "tok123",
+			want:      "curl -kfsSL 'http://10.0.0.5:18789/install?token=tok123' | sudo bash",
+		},
+	}
+	for _, tc := range cases {
+		got := InstallCmdForOS(tc.serverURL, tc.osType, tc.token)
+		if got != tc.want {
+			t.Errorf("InstallCmdForOS(%q, %q, %q) = %q, want %q", tc.serverURL, tc.osType, tc.token, got, tc.want)
+		}
+		if strings.Contains(got, "^&") {
+			t.Errorf("InstallCmdForOS output must not contain cmd ^& escape: %q", got)
+		}
+	}
+
+	script := windowsInstallScript("https://www.wx1.us.ci", "tok123", "", "")
+	if strings.Contains(script, "^&") {
+		t.Fatalf("windowsInstallScript header comments must not contain ^&")
+	}
+	if !strings.Contains(script, "#   Install:   irm 'https://www.wx1.us.ci/install?os_type=windows&token=tok123' | iex") {
+		t.Fatalf("windowsInstallScript missing single-quoted Install comment")
+	}
+	if !strings.Contains(script, `irm 'https://www.wx1.us.ci/install?os_type=windows&token=tok123' -OutFile $f`) {
+		t.Fatalf("windowsInstallScript missing single-quoted Uninstall command")
+	}
+}

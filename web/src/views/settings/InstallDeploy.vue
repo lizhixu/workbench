@@ -11,7 +11,7 @@ import {
   useMessage,
 } from 'naive-ui'
 import { DownloadOutline, CubeOutline, LinkOutline } from '@vicons/ionicons5'
-import { enroll } from '../../api/hosts'
+import { enroll, buildInstallCommand } from '../../api/hosts'
 import { SETTING_KEYS, getSystemSettings, saveSystemSettings } from '../../api/settings'
 import { useAuthStore } from '../../stores/auth'
 import { copyToClipboard } from '../../utils/clipboard'
@@ -25,7 +25,7 @@ const enrollToken = ref('')
 // 令牌加载态：初始 true，首屏只显示菊花，不渲染「生成注册令牌」按钮与
 // <TOKEN> 占位命令，避免令牌未加载完时闪现未生成态。
 const tokenLoading = ref(true)
-const osType = ref('linux')
+const osType = ref<'linux' | 'windows'>('linux')
 
 // Agent 直连接入地址（仅管理员可见）：空表示跟随面板地址；面板域名走
 // Cloudflare 等不转发 9090 的代理时填服务端直连地址；保存后立即向所有
@@ -87,10 +87,7 @@ const serverHost = computed(() => {
 const installCmd = computed(() => {
   const token = enrollToken.value || '<TOKEN>'
   const proto = typeof window !== 'undefined' ? window.location.protocol || 'http:' : 'http:'
-  if (osType.value === 'windows') {
-    return `irm '${proto}//${serverHost.value}/install?os_type=windows^&token=${token}' | iex`
-  }
-  return `curl -kfsSL '${proto}//${serverHost.value}/install?token=${token}' | sudo bash`
+  return buildInstallCommand(`${proto}//${serverHost.value}`, osType.value, token)
 })
 
 const installScriptUrl = computed(() => {

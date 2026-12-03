@@ -14,6 +14,15 @@ export function enroll() {
   return unwrap<EnrollResponse>(http.post('/hosts/enroll'))
 }
 
+/** Build the one-line agent install command for Linux (bash) or Windows (PowerShell). */
+export function buildInstallCommand(baseUrl: string, osType: 'linux' | 'windows', token: string): string {
+  const cleanBase = baseUrl.replace(/\/+$/, '')
+  if (osType === 'windows') {
+    return `irm '${cleanBase}/install?os_type=windows&token=${token}' | iex`
+  }
+  return `curl -kfsSL '${cleanBase}/install?token=${token}' | sudo bash`
+}
+
 export function health() {
   return unwrap<HealthResponse>(http.get('/system/health'))
 }

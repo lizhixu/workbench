@@ -763,8 +763,8 @@ func (h *handlers) enroll(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"enroll_token": token,
 		"expires_in":   86400,
-		"install":      fmt.Sprintf("curl -kfsSL '%s/install?token=%s' | sudo bash", serverURL, token),
-		"install_win":  fmt.Sprintf("irm '%s/install?os_type=windows^&token=%s' | iex", serverURL, token),
+		"install":      install.InstallCmdForOS(serverURL, "linux", token),
+		"install_win":  install.InstallCmdForOS(serverURL, "windows", token),
 	})
 }
 

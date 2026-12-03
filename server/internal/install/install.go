@@ -644,8 +644,8 @@ func windowsInstallScript(serverURL, token, upgradePubKey, grpcHostOverride stri
 	}
 	return fmt.Sprintf(`# Watchman Agent - one-line installer (Windows)
 # Run in PowerShell as Administrator:
-#   Install:   irm %s/install?os_type=windows^&token=%s | iex
-#   Uninstall: $f="$env:TEMP\watchman-install.ps1"; irm %s/install?os_type=windows^&token=%s -OutFile $f; & $f -Uninstall
+#   Install:   irm '%s/install?os_type=windows&token=%s' | iex
+#   Uninstall: $f="$env:TEMP\watchman-install.ps1"; irm '%s/install?os_type=windows&token=%s' -OutFile $f; & $f -Uninstall
 #     (piping to iex cannot pass the -Uninstall switch, so save to a file first)
 param([switch]$Uninstall)
 
@@ -719,7 +719,7 @@ func InstallCmdForOS(serverURL, osType, token string) string {
 	}
 	switch osType {
 	case "windows":
-		return fmt.Sprintf(`irm %s/install?os_type=windows^&token=%s | iex`, serverURL, token)
+		return fmt.Sprintf(`irm '%s/install?os_type=windows&token=%s' | iex`, serverURL, token)
 	default:
 		return fmt.Sprintf(`curl -kfsSL '%s/install?token=%s' | sudo bash`, serverURL, token)
 	}

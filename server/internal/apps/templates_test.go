@@ -22,8 +22,11 @@ func TestGetTemplateHeadscale(t *testing.T) {
 	if len(tpl.DefaultVolumes) != 2 {
 		t.Fatalf("default volumes = %v, want 2 entries (config + data)", tpl.DefaultVolumes)
 	}
-	if tpl.HealthcheckPath != "/key" {
-		t.Errorf("healthcheck path = %q, want /key", tpl.HealthcheckPath)
+	// /key is Headscale's Noise public-key endpoint: it needs the client's
+	// `?v=` parameter and answers 400 without it, so it can never satisfy the
+	// 2xx-only health probe. /health is the anonymous liveness endpoint.
+	if tpl.HealthcheckPath != "/health" {
+		t.Errorf("healthcheck path = %q, want /health", tpl.HealthcheckPath)
 	}
 	if len(tpl.ConfigParams) != 2 {
 		t.Fatalf("config params = %+v, want SERVER_URL + 可选 DERP_MAPS", tpl.ConfigParams)
@@ -64,8 +67,8 @@ func TestResolveTemplateHeadscale(t *testing.T) {
 	if len(app.Volumes) != 2 {
 		t.Errorf("volumes = %v, want config + data mounts", app.Volumes)
 	}
-	if app.HealthcheckURL != "http://127.0.0.1:18090/key" {
-		t.Errorf("healthcheck URL = %q", app.HealthcheckURL)
+	if app.HealthcheckURL != "http://127.0.0.1:18090/health" {
+		t.Errorf("healthcheck URL = %q, want the anonymous liveness endpoint /health", app.HealthcheckURL)
 	}
 	if len(app.EnvVars) != 0 {
 		t.Errorf("env vars = %v, want none (SERVER_URL lives in config.yaml, not env)", app.EnvVars)
@@ -239,6 +242,99 @@ func TestResolveTemplateNginxUnchanged(t *testing.T) {
 	}
 	if len(app.Volumes) != 1 || app.Volumes[0] != "/opt/apps/nginx/html:/usr/share/nginx/html" {
 		t.Errorf("volumes = %v", app.Volumes)
+	}
+}
+
+// The health probe only accepts 2xx, so a template's HealthcheckPath must be
+// an anonymous liveness endpoint. Headscale's /key is the Noise public-key
+// endpoint and answers 400 without the client's `?v=` parameter — pointing the
+// probe there made every rollout die after the full probe window while the
+// container itself was perfectly healthy.
+func TestTemplateHealthcheckPathsAreLivenessEndpoints(t *testing.T) {
+	for _, tpl := range Catalog {
+		if tpl.HealthcheckPath == "" {
+			continue
+		}
+		if tpl.ID == "headscale" && tpl.HealthcheckPath == "/key" {
+			t.Errorf("template %s healthcheck points at /key, which answers 400 without ?v=", tpl.ID)
+		}
+	}
+	found := false
+	for _, tpl := range Catalog {
+		if tpl.ID == "headscale" {
+			found = true
+			if tpl.HealthcheckPath != "/health" {
+				t.Errorf("headscale healthcheck path = %q, want /health", tpl.HealthcheckPath)
+			}
+		}
+	}
+	if !found {
+		t.Error("headscale template missing from Catalog")
+	}
+}
+
+func TestHealLegacyHealthcheckURL(t *testing.T) {
+	cases := []struct {
+		name string
+		app  *Application
+		want string
+	}{
+		{
+			name: "legacy headscale loopback URL is repaired",
+			app: &Application{
+				SourceType: "template", TemplateID: "headscale",
+				HealthcheckURL: "http://127.0.0.1:18090/key",
+			},
+			want: "http://127.0.0.1:18090/health",
+		},
+		{
+			name: "already repaired URL is untouched",
+			app: &Application{
+				SourceType: "template", TemplateID: "headscale",
+				HealthcheckURL: "http://127.0.0.1:18090/health",
+			},
+			want: "http://127.0.0.1:18090/health",
+		},
+		{
+			name: "operator-typed URL keeps its own path",
+			app: &Application{
+				SourceType: "template", TemplateID: "headscale",
+				HealthcheckURL: "http://127.0.0.1:18090/api/v1/health",
+			},
+			want: "http://127.0.0.1:18090/api/v1/health",
+		},
+		{
+			name: "non-loopback host is never rewritten",
+			app: &Application{
+				SourceType: "template", TemplateID: "headscale",
+				HealthcheckURL: "http://10.0.0.5:18090/key",
+			},
+			want: "http://10.0.0.5:18090/key",
+		},
+		{
+			name: "non-headscale template untouched",
+			app: &Application{
+				SourceType: "template", TemplateID: "nginx",
+				HealthcheckURL: "http://127.0.0.1:18090/key",
+			},
+			want: "http://127.0.0.1:18090/key",
+		},
+		{
+			name: "non-template app untouched",
+			app: &Application{
+				SourceType: "image",
+				HealthcheckURL: "http://127.0.0.1:18090/key",
+			},
+			want: "http://127.0.0.1:18090/key",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			healLegacyHealthcheckURL(tc.app)
+			if tc.app.HealthcheckURL != tc.want {
+				t.Errorf("healthcheck URL = %q, want %q", tc.app.HealthcheckURL, tc.want)
+			}
+		})
 	}
 }
 

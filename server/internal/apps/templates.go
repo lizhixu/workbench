@@ -66,7 +66,10 @@ type AppTemplate struct {
 	ConfigParams []EnvField     `json:"config_params,omitempty"`
 	ConfigFiles  []TemplateFile `json:"config_files,omitempty"`
 	// HealthcheckPath, when set, makes ResolveTemplate build HealthcheckURL
-	// from the resolved first host port (e.g. "/key" -> http://127.0.0.1:18090/key).
+	// from the resolved first host port (e.g. "/health" ->
+	// http://127.0.0.1:18090/health). It must be an anonymous liveness
+	// endpoint answering 2xx: the deploy pipeline treats anything else as
+	// "not ready" and aborts the rollout after the probe window.
 	HealthcheckPath string `json:"healthcheck_path,omitempty"`
 }
 
@@ -190,7 +193,11 @@ var Catalog = []AppTemplate{
 			"/opt/apps/headscale/config:/etc/headscale",
 			"/opt/apps/headscale/data:/var/lib/headscale",
 		},
-		HealthcheckPath: "/key",
+		// headscale's /key is the Noise public-key endpoint the Tailscale
+		// client calls with a `?v=` capability parameter; without it the
+		// handler answers 400, so it can never pass a 2xx health probe. The
+		// anonymous liveness endpoint is /health (no auth, 200 + JSON).
+		HealthcheckPath: "/health",
 		ConfigParams: []EnvField{
 			{
 				Key:         "SERVER_URL",
@@ -476,4 +483,33 @@ func ResolveTemplate(app *Application) error {
 	}
 
 	return nil
+}
+
+// healLegacyHealthcheckURL repairs the auto-derived Headscale liveness URL on
+// records written before the template pointed at /health.
+//
+// The old template used /key, the Noise public-key endpoint: it expects the
+// client's `?v=` capability parameter and answers 400 without it, so the
+// deploy pipeline's 2xx-only probe could never pass and every first rollout
+// died in "健康检查未通过". Only the auto-generated loopback form is rewritten
+// — a URL the operator typed by hand is left exactly as-is.
+func healLegacyHealthcheckURL(a *Application) {
+	if a == nil || a.SourceType != "template" || a.TemplateID != "headscale" {
+		return
+	}
+	const prefix = "http://127.0.0.1:"
+	const legacyPath = "/key"
+	if !strings.HasPrefix(a.HealthcheckURL, prefix) || !strings.HasSuffix(a.HealthcheckURL, legacyPath) {
+		return
+	}
+	port := strings.TrimSuffix(strings.TrimPrefix(a.HealthcheckURL, prefix), legacyPath)
+	if port == "" {
+		return
+	}
+	for _, r := range port {
+		if r < '0' || r > '9' {
+			return
+		}
+	}
+	a.HealthcheckURL = prefix + port + "/health"
 }

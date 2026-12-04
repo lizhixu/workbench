@@ -106,6 +106,10 @@ func (s *Store) loadApps() error {
 			a.GitHubHookID = 0
 			a.WebhookError = ""
 		}
+		// Headscale 模板的自动健康检查地址曾指向 /key（需要 ?v= 的 Noise
+		// 公钥端点，裸 GET 返回 400），每次部署都会卡满探测窗口后失败。
+		// 模板本身已改为 /health，这里把既有记录一并修好。
+		healLegacyHealthcheckURL(a)
 		s.apps[a.ID] = a
 	}
 	return nil

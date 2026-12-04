@@ -978,7 +978,11 @@ func (e *Engine) deploySingleContainer(ctx context.Context, hub *rpc.Hub, app *A
 		removeContainerFn(e, hub, nextName)
 		note := rollbackNote()
 		if note == "" {
-			fail("健康检查未通过，已保留旧版本容器")
+			// Nothing was stopped before this attempt (first rollout, or the
+			// old container never held the port): the container just removed
+			// is the replacement itself, so promising "kept the old version"
+			// would read as "the service is still up" when it is not.
+			fail("健康检查未通过，已移除本次启动的容器")
 		} else {
 			fail("健康检查未通过%s", note)
 		}

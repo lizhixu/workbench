@@ -20,6 +20,7 @@ import {
   NFormItem,
   NDynamicInput,
   NAlert,
+  NSelect,
   NSpin,
   useMessage,
 } from 'naive-ui'
@@ -870,26 +871,43 @@ async function pullImage() {
 }
 
 // 一键安装 Docker 的安装源由用户选：境外主机走国内镜像全是必然超时，
-// 境内主机又常常连不上 get.docker.com。默认 auto 按主机登记的地理位置
-// 选路（国内走镜像、国外走官方，判定不出才退回镜像→官方），也可指定只走某一条。
+// 境内主机又常常连不上 get.docker.com。主按钮走 auto（按主机登记的地理
+// 位置选路：国内走镜像、国外走官方，判定不出才退回镜像→官方），右侧
+// 箭头下拉给出两条显式路径，供已知链路情况或失败后换源重试。
 const installSource = ref<DockerInstallSource>('auto')
+const installFailed = ref(false)
+const installSourceLabels: Record<DockerInstallSource, string> = {
+  auto: '自动（国内走镜像，国外走官方）',
+  official: '官方源 get.docker.com（境外主机推荐）',
+  mirror: '国内镜像源（阿里云 / 华为云 / 清华）',
+}
+// 「自动」不在下拉里：主按钮本身就是它，重复一项只会让人多点一次。
 const installSourceOptions = [
-  { label: '自动（国内走镜像，国外走官方）', key: 'auto' },
-  { label: '官方源 get.docker.com（境外主机推荐）', key: 'official' },
-  { label: '国内镜像源（阿里云 / 华为云 / 清华）', key: 'mirror' },
+  { label: installSourceLabels.official, key: 'official' },
+  { label: installSourceLabels.mirror, key: 'mirror' },
 ]
-const installSourceLabel = computed(
-  () => installSourceOptions.find((o) => o.key === installSource.value)?.label ?? '自动',
-)
+// 弹窗里的换源下拉用 value（NSelect 口径），且要把「自动」放回来——失败
+// 重试时重跑一次自动选路是合法选择。
+const installSourceSelectOptions = [
+  { label: installSourceLabels.auto, value: 'auto' },
+  { label: installSourceLabels.official, value: 'official' },
+  { label: installSourceLabels.mirror, value: 'mirror' },
+]
+const installSourceLabel = computed(() => installSourceLabels[installSource.value] ?? installSourceLabels.auto)
 
 function pickInstallSource(key: string | number) {
-  installSource.value = String(key) as DockerInstallSource
-  showInstallModal.value = true
-  void startInstallDocker()
+  void startInstallDocker(String(key) as DockerInstallSource)
 }
 
-async function startInstallDocker() {
+// source 显式传入而不是读 installSource：主按钮（auto）与下拉（official /
+// mirror）都从这里进，安装中再点任何入口都必须被挡掉——同一台主机并发跑
+// 两个安装脚本会互相覆盖 apt/yum 源文件。
+async function startInstallDocker(source: DockerInstallSource = installSource.value) {
+  if (installing.value) return
+  installSource.value = source
   installing.value = true
+  installFailed.value = false
+  showInstallModal.value = true
   installOutput.value = `>>> 正在下发服务端内置的 Docker 一键安装脚本（安装源：${installSourceLabel.value}）...\n`
   try {
     const res = await installDocker(hostId, installSource.value)
@@ -901,10 +919,12 @@ async function startInstallDocker() {
         loadContainers(true)
       }, 2000)
     } else {
+      installFailed.value = true
       installOutput.value += '\n>>> 执行异常 (Exit code ' + res.exit_code + '):\n' + (res.stderr || res.stdout || '')
       message.error('Docker 安装未成功，请检查输出日志')
     }
   } catch (e: any) {
+    installFailed.value = true
     installOutput.value += '\n>>> 安装请求失败: ' + (e.message || e)
     message.error('安装请求失败: ' + e.message)
   } finally {
@@ -1296,20 +1316,31 @@ onActivated(() => {
       class="docker-alert"
     >
       <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 4px">
-        <span v-if="canInstall">当前主机可能尚未安装 Docker 引擎或守护进程未启动。点击右侧按钮可通过自动化脚本一键安装配置 Docker 环境（可选安装源：自动 / 官方源 / 国内镜像源，境外主机建议直接选官方源）。</span>
+        <span v-if="canInstall">当前主机可能尚未安装 Docker 引擎或守护进程未启动。右侧按钮走自动选路（国内主机走国内镜像、境外主机走官方源），已知链路情况时可用右侧箭头显式指定安装源。</span>
         <span v-else>当前主机可能尚未安装 Docker 引擎或守护进程未启动。安装需要管理员或运维角色，请联系管理员处理。</span>
-        <NDropdown
-          v-if="canInstall"
-          trigger="click"
-          :options="installSourceOptions"
-          @select="pickInstallSource"
-        >
-          <NButton type="warning" size="small" :loading="installing">
+        <NSpace v-if="canInstall" :size="6" align="center" :wrap="false">
+          <NButton
+            type="warning"
+            size="small"
+            :loading="installing"
+            :disabled="installing"
+            @click="startInstallDocker('auto')"
+          >
             <template #icon><NIcon :component="ConstructOutline" /></template>
             一键安装 Docker
-            <NIcon :component="ChevronDownOutline" style="margin-left: 2px" />
           </NButton>
-        </NDropdown>
+          <NDropdown
+            trigger="click"
+            placement="bottom-end"
+            :options="installSourceOptions"
+            :disabled="installing"
+            @select="pickInstallSource"
+          >
+            <NButton type="warning" size="small" :disabled="installing" title="指定安装源">
+              <NIcon :component="ChevronDownOutline" />
+            </NButton>
+          </NDropdown>
+        </NSpace>
       </div>
     </NAlert>
 
@@ -1340,17 +1371,28 @@ onActivated(() => {
                     <NCheckbox v-model:checked="showStopped" size="small" @update:checked="onShowStoppedChange">
                       显示已停止容器
                     </NCheckbox>
-                    <NDropdown
-                      v-if="dockerNotInstalled && canInstall"
-                      trigger="click"
-                      :options="installSourceOptions"
-                      @select="pickInstallSource"
-                    >
-                      <NButton size="small" type="warning" :loading="installing">
+                    <NSpace v-if="dockerNotInstalled && canInstall" :size="6" align="center" :wrap="false">
+                      <NButton
+                        size="small"
+                        type="warning"
+                        :loading="installing"
+                        :disabled="installing"
+                        @click="startInstallDocker('auto')"
+                      >
                         一键安装 Docker
-                        <NIcon :component="ChevronDownOutline" style="margin-left: 2px" />
                       </NButton>
-                    </NDropdown>
+                      <NDropdown
+                        trigger="click"
+                        placement="bottom-end"
+                        :options="installSourceOptions"
+                        :disabled="installing"
+                        @select="pickInstallSource"
+                      >
+                        <NButton size="small" type="warning" :disabled="installing" title="指定安装源">
+                          <NIcon :component="ChevronDownOutline" />
+                        </NButton>
+                      </NDropdown>
+                    </NSpace>
                   </NSpace>
                 </NSpace>
                 <!-- 容器批量操作栏：仅 admin/operator 可见，有勾选时出现，执行期间按钮禁用、状态列逐台显示进度 -->
@@ -1548,19 +1590,36 @@ onActivated(() => {
       </div>
     </NModal>
 
-    <!-- Docker 一键安装实时日志弹窗 -->
+    <!-- Docker 一键安装实时日志弹窗。安装中禁止关闭：请求在后台继续跑，
+         关掉就没人接结果；失败后就地给安装源选择与「重新安装」，换源重试
+         不必退出弹窗再摸下拉菜单。 -->
     <NModal
       v-model:show="showInstallModal"
       preset="card"
       title="一键安装 Docker"
       style="width: 650px"
+      :mask-closable="!installing"
+      :closable="!installing"
+      :close-on-esc="!installing"
     >
       <NSpace vertical size="medium">
         <NAlert v-if="installing" type="info">
           正在远程执行安装脚本，由于依赖网络下载，可能需要 1~3 分钟，请耐心等待...
         </NAlert>
+        <div v-else-if="installFailed" class="install-source-row">
+          <span class="install-source-label">安装源</span>
+          <NSelect
+            v-model:value="installSource"
+            :options="installSourceSelectOptions"
+            size="small"
+            style="width: 320px"
+          />
+        </div>
         <pre class="log-output install-log">{{ installOutput }}</pre>
         <NSpace justify="end">
+          <NButton v-if="installFailed && !installing" type="primary" @click="startInstallDocker(installSource)">
+            重新安装
+          </NButton>
           <NButton :disabled="installing" @click="showInstallModal = false">
             关闭
           </NButton>
@@ -1904,5 +1963,18 @@ onActivated(() => {
     color: var(--cmd-text-color);
     border: 1px solid var(--border-color);
   }
+}
+
+// 安装失败后的换源重试行（与 AppDetail 安装弹窗同款）。
+.install-source-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.install-source-label {
+  white-space: nowrap;
 }
 </style>

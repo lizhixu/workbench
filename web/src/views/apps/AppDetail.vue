@@ -1471,7 +1471,9 @@ function closeDockerInstallPrompt() {
   showDockerInstallPrompt.value = false
 }
 async function startInstallDockerFromPrompt() {
-  if (!app.value) return
+  // 同一台主机并发跑两个安装脚本会互相覆盖 apt/yum 源文件：连点、或
+  // 「安装」与「重新安装」两个按钮同时可点时都必须被挡掉。
+  if (!app.value || installingDocker.value) return
   installingDocker.value = true
   dockerInstallDone.value = null
   dockerInstallOutput.value = `>>> 正在下发服务端内置的 Docker 一键安装脚本（安装源：${dockerInstallSourceLabel.value}）...\n`

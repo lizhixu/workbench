@@ -31,7 +31,7 @@ func TestIsPrivateLAN(t *testing.T) {
 			t.Errorf("%s 应被识别为内网地址", ip)
 		}
 	}
-	for _, ip := range []string{"172.15.0.1", "172.32.0.1", "8.8.8.8", "192.255.178.173"} {
+	for _, ip := range []string{"172.15.0.1", "172.32.0.1", "8.8.8.8", "198.51.100.20"} {
 		if isPrivateLAN(ip) {
 			t.Errorf("%s 不应被识别为内网地址", ip)
 		}

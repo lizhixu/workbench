@@ -25,8 +25,14 @@ func TestGetTemplateHeadscale(t *testing.T) {
 	if tpl.HealthcheckPath != "/key" {
 		t.Errorf("healthcheck path = %q, want /key", tpl.HealthcheckPath)
 	}
-	if len(tpl.ConfigParams) != 1 || tpl.ConfigParams[0].Key != "SERVER_URL" || !tpl.ConfigParams[0].Required {
-		t.Errorf("config params = %+v, want one required SERVER_URL", tpl.ConfigParams)
+	if len(tpl.ConfigParams) != 2 {
+		t.Fatalf("config params = %+v, want SERVER_URL + 可选 DERP_MAPS", tpl.ConfigParams)
+	}
+	if tpl.ConfigParams[0].Key != "SERVER_URL" || !tpl.ConfigParams[0].Required {
+		t.Errorf("config params[0] = %+v, want required SERVER_URL", tpl.ConfigParams[0])
+	}
+	if tpl.ConfigParams[1].Key != "DERP_MAPS" || tpl.ConfigParams[1].Required {
+		t.Errorf("config params[1] = %+v, want optional DERP_MAPS", tpl.ConfigParams[1])
 	}
 	if len(tpl.ConfigFiles) != 1 || tpl.ConfigFiles[0].Path != "/opt/apps/headscale/config/config.yaml" {
 		t.Errorf("config files = %+v, want one config.yaml", tpl.ConfigFiles)
@@ -42,7 +48,7 @@ func headscaleApp(serverURL string) *Application {
 }
 
 func TestResolveTemplateHeadscale(t *testing.T) {
-	app := headscaleApp("http://35.212.206.45:18090")
+	app := headscaleApp("http://203.0.113.10:18090")
 	if err := ResolveTemplate(app); err != nil {
 		t.Fatalf("ResolveTemplate: %v", err)
 	}
@@ -88,7 +94,7 @@ func TestResolveTemplateHeadscaleBadServerURL(t *testing.T) {
 }
 
 func TestTemplateFilesHeadscale(t *testing.T) {
-	app := headscaleApp("http://35.212.206.45:18090")
+	app := headscaleApp("http://203.0.113.10:18090")
 	files, err := TemplateFiles(app)
 	if err != nil {
 		t.Fatalf("TemplateFiles: %v", err)
@@ -103,7 +109,7 @@ func TestTemplateFilesHeadscale(t *testing.T) {
 		t.Errorf("unrendered placeholder left in config:\n%s", files[0].Content)
 	}
 	for _, want := range []string{
-		`server_url: "http://35.212.206.45:18090"`,
+		`server_url: "http://203.0.113.10:18090"`,
 		"listen_addr: 0.0.0.0:8080",
 		"private_key_path: /var/lib/headscale/noise_private.key",
 		"v4: 100.64.0.0/10",
@@ -114,6 +120,62 @@ func TestTemplateFilesHeadscale(t *testing.T) {
 		if !strings.Contains(files[0].Content, want) {
 			t.Errorf("rendered config missing %q", want)
 		}
+	}
+}
+
+func TestTemplateFilesHeadscaleDerpMaps(t *testing.T) {
+	const official = "https://controlplane.tailscale.com/derpmap/default"
+
+	// 未填自定义地址：只下发官方公共 DERP map，且 derp 块缩进正确
+	app := headscaleApp("http://203.0.113.10:18090")
+	files, err := TemplateFiles(app)
+	if err != nil {
+		t.Fatalf("TemplateFiles: %v", err)
+	}
+	wantDefault := "derp:\n  urls:\n    - " + official + "\n  auto_update_enabled: true"
+	if !strings.Contains(files[0].Content, wantDefault) {
+		t.Errorf("默认 DERP 块不符合预期:\n%s", files[0].Content)
+	}
+
+	// 填了自建 derpmap：官方源垫底，自定义地址依次追加
+	app = headscaleApp("http://203.0.113.10:18090")
+	app.TemplateParams["DERP_MAPS"] = "https://derp.example.com/derpmap/default，https://relay.example.net/map\n" + official
+	files, err = TemplateFiles(app)
+	if err != nil {
+		t.Fatalf("TemplateFiles with custom DERP: %v", err)
+	}
+	wantCustom := "    - " + official +
+		"\n    - https://derp.example.com/derpmap/default" +
+		"\n    - https://relay.example.net/map\n  auto_update_enabled: true"
+	if !strings.Contains(files[0].Content, wantCustom) {
+		t.Errorf("自定义 DERP 块不符合预期（官方源应垫底且不重复）:\n%s", files[0].Content)
+	}
+	if strings.Count(files[0].Content, official) != 1 {
+		t.Errorf("官方 DERP map 被重复渲染:\n%s", files[0].Content)
+	}
+
+	// 非法地址在部署前置校验就失败
+	for _, bad := range []string{
+		"derp.example.com",
+		"ftp://derp.example.com/map",
+		"https://derp.example.com:70000/map",
+		"https://derp.example.com/map?x=1",
+	} {
+		badApp := headscaleApp("http://203.0.113.10:18090")
+		badApp.TemplateParams["DERP_MAPS"] = bad
+		if err := ResolveTemplate(badApp); err == nil {
+			t.Errorf("DERP_MAPS %q: expected error", bad)
+		}
+		if _, err := TemplateFiles(badApp); err == nil {
+			t.Errorf("DERP_MAPS %q: TemplateFiles should refuse", bad)
+		}
+	}
+
+	// 数量上限
+	tooMany := headscaleApp("http://203.0.113.10:18090")
+	tooMany.TemplateParams["DERP_MAPS"] = "https://a.example.com/map,https://b.example.com/map,https://c.example.com/map,https://d.example.com/map,https://e.example.com/map"
+	if err := ResolveTemplate(tooMany); err == nil {
+		t.Error("超过 4 个自定义 DERP map 应报错")
 	}
 }
 

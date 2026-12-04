@@ -130,7 +130,7 @@ func TestValidationRules(t *testing.T) {
 
 func TestAgentGRPCHostValidation(t *testing.T) {
 	s := newTestStore(t)
-	valid := []string{"", "192.255.178.173", "192.255.178.173:9090", "direct.example.com", "direct.example.com:19090", "[::1]:9090"}
+	valid := []string{"", "198.51.100.20", "198.51.100.20:9090", "direct.example.com", "direct.example.com:19090", "[::1]:9090"}
 	for _, v := range valid {
 		if err := s.SetMany(ScopeSystem, "", map[string]json.RawMessage{"agent.grpc_host": raw(t, v)}); err != nil {
 			t.Errorf("agent.grpc_host rejected valid value %q: %v", v, err)
@@ -140,11 +140,11 @@ func TestAgentGRPCHostValidation(t *testing.T) {
 		}
 	}
 	invalid := []string{
-		"https://192.255.178.173:9090",
-		"192.255.178.173:0",
-		"192.255.178.173:65536",
-		"192.255.178.173:abc",
-		"192.255.178.173:",
+		"https://198.51.100.20:9090",
+		"198.51.100.20:0",
+		"198.51.100.20:65536",
+		"198.51.100.20:abc",
+		"198.51.100.20:",
 		"direct.example.com/foo",
 		"::1",
 		"bad_host!",

@@ -456,6 +456,35 @@ const templateParamFields = computed(() => [
   ...(selectedTemplate.value?.config_params ?? []),
 ])
 
+// Headscale 的 server_url 就是客户端拨得到的入口，按优先级取：
+// 已绑域名 → 域名（HTTPS 开关决定 scheme，反代到容器 8080，不必再暴露 18090）；
+// 否则 → 部署主机公网 IP + 面板里映射出去的宿主端口。
+// 记下「上一次自动填进参数框的值」——只有仍等于它的字段才继续跟随主机/端口/域名变化，
+// 用户手改成别的地址后一律保持不动。
+const headscaleAutoURL = ref('')
+
+function headscaleServerURL(): string {
+  const bound = domainRows.value.find((r) => r.domain.trim())
+  if (bound) {
+    const domain = bound.domain.trim()
+    return `${bound.https ? 'https' : 'http'}://${domain}`
+  }
+  const host = selectedHost.value
+  if (!host?.public_ip) return ''
+  const port = Number(form.ports[0]?.host) || 18090
+  return `http://${host.public_ip}:${port}`
+}
+
+function syncHeadscaleServerURL() {
+  if (form.template_id !== 'headscale') return
+  const next = headscaleServerURL()
+  if (!next) return
+  const current = form.template_params['SERVER_URL'] ?? ''
+  if (current && current !== headscaleAutoURL.value) return
+  form.template_params['SERVER_URL'] = next
+  headscaleAutoURL.value = next
+}
+
 function selectTemplate(id: string) {
   form.template_id = id
   const tpl = templates.value.find((t) => t.id === id)
@@ -468,12 +497,22 @@ function selectTemplate(id: string) {
   }]
   form.volumes_text = (tpl.default_volumes ?? []).join('\n') || tpl.default_volume || ''
   form.template_params = {}
-  // Headscale 的 server_url 就是部署主机自身：选了有公网 IP 的主机时直接预填，
-  // 用户仍可在参数框里改（内网/域名部署时必填自己的可达地址）。
-  if (tpl.id === 'headscale' && selectedHost.value?.public_ip) {
-    form.template_params['SERVER_URL'] = `http://${selectedHost.value.public_ip}:18090`
-  }
+  headscaleAutoURL.value = ''
+  // 模板与主机谁先选都行：这里先按已有主机填一次，主机/端口之后变化由 watch 补齐。
+  syncHeadscaleServerURL()
 }
+
+// 主机列表、所选主机的公网 IP、宿主端口或已绑域名变了就重算预填值（手改过的值不受影响）。
+// 主机列表异步到达也要重算一次，避免先带 host_id 再加载主机时永远填不上。
+watch(
+  () => [
+    form.host_id,
+    hosts.value.find((h) => h.id === form.host_id)?.public_ip || '',
+    form.ports.map((p) => p.host).join(','),
+    domainRows.value.map((r) => (r.domain.trim() ? `${r.domain.trim()}:${r.https}` : '')).join(','),
+  ],
+  () => syncHeadscaleServerURL(),
+)
 
 function isEmptyPortRow(p: { host: number; container: number }): boolean {
   return p.host === 0 && p.container === 0

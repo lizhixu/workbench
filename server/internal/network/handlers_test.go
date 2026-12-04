@@ -65,11 +65,11 @@ func TestBuildJoinArgsQuotesInjection(t *testing.T) {
 func TestValidateServerURL(t *testing.T) {
 	valid := []string{
 		"",
-		"http://192.255.178.173:18090",
+		"http://198.51.100.20:18090",
 		"https://headscale.example.com",
 		"http://headscale.example.com:8080",
 		"http://[::1]:18090",
-		"http://192.255.178.173:18090/",
+		"http://198.51.100.20:18090/",
 	}
 	for _, u := range valid {
 		if err := validateServerURL(u); err != nil {
@@ -77,7 +77,7 @@ func TestValidateServerURL(t *testing.T) {
 		}
 	}
 	invalid := []string{
-		"192.255.178.173:18090",        // no scheme
+		"198.51.100.20:18090",        // no scheme
 		"ftp://headscale.example.com",  // wrong scheme
 		"http://",                      // no host
 		"http://user:pass@example.com", // userinfo
@@ -216,7 +216,7 @@ func TestUpdateConfigFlagsNodesOnServerURLChange(t *testing.T) {
 	}))
 	defer hs.Close()
 
-	oldURL := "http://192.255.178.173:18090"
+	oldURL := "http://198.51.100.20:18090"
 	if err := h.store.UpdateConfig(NetworkConfig{ControlPlane: "headscale", ServerURL: oldURL}); err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +271,7 @@ func TestJoinFailureHint(t *testing.T) {
 	}{
 		{"fetching control key: connection timed out", true},
 		{"error: control key expired", true},
-		{"dial tcp 35.212.206.45:18090: connection refused", true},
+		{"dial tcp 203.0.113.10:18090: connection refused", true},
 		{"tailscale up failed: already logged in", false},
 		{"", false},
 	}

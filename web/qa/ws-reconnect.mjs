@@ -5,7 +5,7 @@
 //  4. 再开一个会话，等过宽限期后重连，应连不上（PTY 已回收）
 import WebSocket from 'ws'
 
-const BASE = 'http://192.255.178.173'
+const BASE = process.env.WM_BASE || 'http://127.0.0.1:18080'
 const login = await fetch(`${BASE}/api/v1/auth/login`, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },

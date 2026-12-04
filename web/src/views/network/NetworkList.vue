@@ -1032,7 +1032,7 @@ onMounted(loadData)
           <NInput
             v-model:value="config.server_url"
             :input-props="{ autocomplete: 'off' }"
-            placeholder="例如: http://192.255.178.173:18090"
+            placeholder="例如: http://<公网IP>:18090"
           />
         </NFormItem>
 

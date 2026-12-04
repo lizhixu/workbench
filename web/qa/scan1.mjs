@@ -1,6 +1,6 @@
 // 全功能 API 回归扫描：逐个打各模块端点，记录状态码与响应要点。
 // 测试服务器可随意造数据，写操作会自建再清理。
-const BASE = process.env.WM_BASE || 'http://192.255.178.173'
+const BASE = process.env.WM_BASE || 'http://127.0.0.1:18080'
 const results = []
 
 let token = ''

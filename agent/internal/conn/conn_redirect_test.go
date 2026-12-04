@@ -56,24 +56,24 @@ func TestApplyRedirectFromServer(t *testing.T) {
 	defer ln.Close()
 	target := ln.Addr().String()
 
-	d := newTestDialer(t, "192.255.178.173:9090")
+	d := newTestDialer(t, "198.51.100.20:9090")
 
 	// Empty means "no opinion": nothing changes.
 	if d.applyRedirectFromServer("") {
 		t.Fatalf("empty target applied")
 	}
-	if got := d.cfg.EffectiveAddr(); got != "192.255.178.173:9090" {
+	if got := d.cfg.EffectiveAddr(); got != "198.51.100.20:9090" {
 		t.Fatalf("EffectiveAddr after empty = %q", got)
 	}
 	// Same address as current: no-op.
-	if d.applyRedirectFromServer("192.255.178.173:9090") {
+	if d.applyRedirectFromServer("198.51.100.20:9090") {
 		t.Fatalf("same-address target applied")
 	}
 	// Unreachable target: ignored, agent stays put.
 	if d.applyRedirectFromServer(closedPort(t)) {
 		t.Fatalf("unreachable target applied")
 	}
-	if got := d.cfg.EffectiveAddr(); got != "192.255.178.173:9090" {
+	if got := d.cfg.EffectiveAddr(); got != "198.51.100.20:9090" {
 		t.Fatalf("EffectiveAddr after unreachable = %q", got)
 	}
 	// Reachable target: applied and persisted.
@@ -83,7 +83,7 @@ func TestApplyRedirectFromServer(t *testing.T) {
 	if got := d.cfg.EffectiveAddr(); got != target {
 		t.Fatalf("EffectiveAddr after apply = %q, want %q", got, target)
 	}
-	if tgt, prev := d.cfg.RedirectState(); tgt != target || prev != "192.255.178.173:9090" {
+	if tgt, prev := d.cfg.RedirectState(); tgt != target || prev != "198.51.100.20:9090" {
 		t.Fatalf("redirect state = (%q, %q)", tgt, prev)
 	}
 	// Re-applying the same target is a no-op (no second probe/reconnect).
@@ -100,7 +100,7 @@ func TestApplyRedirectCooldown(t *testing.T) {
 	defer ln.Close()
 	target := ln.Addr().String()
 
-	d := newTestDialer(t, "192.255.178.173:9090")
+	d := newTestDialer(t, "198.51.100.20:9090")
 	if !d.applyRedirectFromServer(target) {
 		t.Fatalf("reachable target not applied")
 	}
@@ -112,7 +112,7 @@ func TestApplyRedirectCooldown(t *testing.T) {
 	if d.applyRedirectFromServer(target) {
 		t.Fatalf("cooldown target applied")
 	}
-	if got := d.cfg.EffectiveAddr(); got != "192.255.178.173:9090" {
+	if got := d.cfg.EffectiveAddr(); got != "198.51.100.20:9090" {
 		t.Fatalf("EffectiveAddr during cooldown = %q", got)
 	}
 }

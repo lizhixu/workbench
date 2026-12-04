@@ -195,8 +195,13 @@ var Catalog = []AppTemplate{
 			{
 				Key:         "SERVER_URL",
 				Label:       "登录服务器地址 (server_url)",
-				Description: "客户端连接 Headscale 的地址：部署主机的公网 IP + 18090 端口，如 http://35.212.206.45:18090；选了有公网 IP 的主机时自动预填",
+				Description: "客户端连接 Headscale 的地址：绑了域名时自动用域名（HTTPS 开关决定 http/https，启用 HTTPS 需证书就绪后客户端才连得上），未绑域名则用部署主机公网 IP + 18090；自动值可手改，改成域名或内网地址后不再自动覆盖",
 				Required:    true,
+			},
+			{
+				Key:         "DERP_MAPS",
+				Label:       "自建 DERP map 地址（可选，逗号分隔）",
+				Description: "组网数据的中继线路来源。留空只走 Tailscale 官方公共 DERP；客户端连不上或中继慢时，先自建 derper，再把它的 derpmap 地址填在这里（官方源始终保留兜底，最多 4 个）",
 			},
 		},
 		ConfigFiles: []TemplateFile{
@@ -215,9 +220,7 @@ prefixes:
   v4: 100.64.0.0/10
   v6: fd7a:115c:a1e0::/48
   allocation: sequential
-derp:
-  urls:
-    - https://controlplane.tailscale.com/derpmap/default
+derp:{{DERP_URLS}}
   auto_update_enabled: true
   update_frequency: 3h
 disable_check_updates: true
@@ -284,7 +287,7 @@ func mergedTemplateParams(tpl *AppTemplate, app *Application) (map[string]string
 func validateHeadscaleServerURL(raw string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return fmt.Errorf("Headscale 登录服务器地址非法，应为 http(s)://host[:port]，如 http://35.212.206.45:18090")
+		return fmt.Errorf("Headscale 登录服务器地址非法，应为 http(s)://host[:port]，形如 http://<公网IP>:18090")
 	}
 	if port := u.Port(); port != "" {
 		n, err := strconv.Atoi(port)
@@ -296,6 +299,65 @@ func validateHeadscaleServerURL(raw string) error {
 		return fmt.Errorf("Headscale 登录服务器地址不应包含路径、查询参数或用户信息")
 	}
 	return nil
+}
+
+// headscaleDefaultDerpURL is Tailscale's public DERP map: the bootstrap path
+// when the control plane has no self-hosted relay of its own.
+const headscaleDefaultDerpURL = "https://controlplane.tailscale.com/derpmap/default"
+
+// maxHeadscaleDerpMaps caps custom DERP maps: every additional map is one more
+// relay set the control plane pulls and clients probe, and the official map is
+// always kept below.
+const maxHeadscaleDerpMaps = 4
+
+// parseDerpMaps splits the comma/newline separated DERP map URLs, drops blanks
+// and validates the shape. TemplateFiles and ResolveTemplate share it so a
+// value that renders is also a value that was checked.
+func parseDerpMaps(raw string) ([]string, error) {
+	frags := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '，' || r == '\n' || r == '\r' || r == ' ' || r == '\t'
+	})
+	out := make([]string, 0, len(frags))
+	for _, f := range frags {
+		u, err := url.Parse(f)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return nil, fmt.Errorf("DERP map 地址非法，应为 http(s)://host[:port][/path]: %s", f)
+		}
+		if port := u.Port(); port != "" {
+			n, perr := strconv.Atoi(port)
+			if perr != nil || n < 1 || n > 65535 {
+				return nil, fmt.Errorf("DERP map 地址端口非法: %s", f)
+			}
+		}
+		if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return nil, fmt.Errorf("DERP map 地址不应包含用户信息、查询参数或锚点: %s", f)
+		}
+		out = append(out, f)
+	}
+	if len(out) > maxHeadscaleDerpMaps {
+		return nil, fmt.Errorf("自定义 DERP map 最多 %d 个（已填 %d 个）", maxHeadscaleDerpMaps, len(out))
+	}
+	return out, nil
+}
+
+// headscaleDerpBlock renders the indented children of `derp:` in config.yaml.
+// The official public map is always listed first (a self-hosted derper can be
+// unreachable or not yet ready, and dropping it would leave clients with no
+// fallback), custom maps are appended below it.
+func headscaleDerpBlock(raw string) (string, error) {
+	custom, err := parseDerpMaps(raw)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	b.WriteString("\n  urls:\n    - " + headscaleDefaultDerpURL)
+	for _, u := range custom {
+		if u == headscaleDefaultDerpURL {
+			continue
+		}
+		b.WriteString("\n    - " + u)
+	}
+	return b.String(), nil
 }
 
 // TemplateFiles renders a template's ConfigFiles for an application,
@@ -315,6 +377,15 @@ func TemplateFiles(app *Application) ([]TemplateFile, error) {
 		return nil, err
 	}
 	pairs := make([]string, 0, len(params)*2)
+	// DERP 的中继列表不是用户直接输入的 YAML，而是按「官方源垫底 + 自定义
+	// derpmap」渲染成缩进好的 urls 块，缩进只能在这里拼。
+	if tpl.ID == "headscale" {
+		block, err := headscaleDerpBlock(params["DERP_MAPS"])
+		if err != nil {
+			return nil, err
+		}
+		params["DERP_URLS"] = block
+	}
 	for k, v := range params {
 		pairs = append(pairs, "{{"+k+"}}", v)
 	}
@@ -358,6 +429,9 @@ func ResolveTemplate(app *Application) error {
 	// here so a bad value fails the deploy fast.
 	if tpl.ID == "headscale" {
 		if err := validateHeadscaleServerURL(params["SERVER_URL"]); err != nil {
+			return err
+		}
+		if _, err := parseDerpMaps(params["DERP_MAPS"]); err != nil {
 			return err
 		}
 	}

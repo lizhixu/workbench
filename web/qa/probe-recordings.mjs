@@ -1,4 +1,4 @@
-const B = 'http://192.255.178.173'
+const B = process.env.WM_BASE || 'http://127.0.0.1:18080'
 const login = await fetch(B + '/api/v1/auth/login', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },

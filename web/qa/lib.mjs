@@ -1,5 +1,5 @@
 // 共享测试工具：登录、请求、断言、结果汇总。
-const BASE = process.env.WM_BASE || 'http://192.255.178.173'
+const BASE = process.env.WM_BASE || 'http://127.0.0.1:18080'
 
 export const ctx = { token: '', hostId: '', results: [] }
 

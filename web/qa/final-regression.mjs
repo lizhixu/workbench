@@ -32,7 +32,7 @@ check('金库 · 删除后仍可新增', await call('POST', '/api/v1/vault/crede
 const dir = '/tmp/wm-final-' + stamp
 check('文件 · 建目录', await call('POST', `/api/v1/hosts/${H}/files/mkdir`, { body: { path: dir } }))
 const big = Buffer.alloc(3 * 1024 * 1024, 'z')
-const up = await fetch(`http://192.255.178.173/api/v1/hosts/${H}/files/upload?path=${encodeURIComponent(dir + '/3mb.bin')}`, {
+const up = await fetch(`${process.env.WM_BASE || 'http://127.0.0.1:18080'}/api/v1/hosts/${H}/files/upload?path=${encodeURIComponent(dir + '/3mb.bin')}`, {
   method: 'POST',
   headers: { Authorization: `Bearer ${ctx.token}`, 'Content-Type': 'application/octet-stream' },
   body: big,

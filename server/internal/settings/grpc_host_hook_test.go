@@ -30,12 +30,12 @@ func TestSetOnAgentGRPCHostChange(t *testing.T) {
 	}
 
 	// Setting the address fires.
-	must(map[string]json.RawMessage{"agent.grpc_host": raw(t, "35.212.206.45:9090")})
-	if got := s.AgentGRPCHost(); got != "35.212.206.45:9090" {
+	must(map[string]json.RawMessage{"agent.grpc_host": raw(t, "203.0.113.10:9090")})
+	if got := s.AgentGRPCHost(); got != "203.0.113.10:9090" {
 		t.Fatalf("AgentGRPCHost = %q", got)
 	}
 	// Re-saving the same value fires again (deliberate re-push).
-	must(map[string]json.RawMessage{"agent.grpc_host": raw(t, "35.212.206.45:9090")})
+	must(map[string]json.RawMessage{"agent.grpc_host": raw(t, "203.0.113.10:9090")})
 	// Unrelated keys must not fire.
 	must(map[string]json.RawMessage{"server.timezone": raw(t, "Asia/Shanghai")})
 	// Clearing fires too (the consumer decides it is a no-op).
@@ -54,7 +54,7 @@ func TestSetOnAgentGRPCHostChange(t *testing.T) {
 func TestRetiredAgentRedirectToRejected(t *testing.T) {
 	s := newTestStore(t)
 	if err := s.SetMany(ScopeSystem, "", map[string]json.RawMessage{
-		"agent.redirect_to": raw(t, "35.212.206.45:9090"),
+		"agent.redirect_to": raw(t, "203.0.113.10:9090"),
 	}); err == nil {
 		t.Fatal("retired agent.redirect_to key accepted by the registry")
 	}
@@ -73,12 +73,12 @@ func TestMigrateRetiredRedirectTo(t *testing.T) {
 
 	// Redirect only: carried over to grpc_host.
 	dir := t.TempDir()
-	writeSettings(t, dir, `{"system":{"agent.redirect_to":"35.212.206.45:9090"}}`)
+	writeSettings(t, dir, `{"system":{"agent.redirect_to":"203.0.113.10:9090"}}`)
 	s, err := NewStore(dir, nil)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
-	if got := s.AgentGRPCHost(); got != "35.212.206.45:9090" {
+	if got := s.AgentGRPCHost(); got != "203.0.113.10:9090" {
 		t.Fatalf("AgentGRPCHost after migration = %q", got)
 	}
 	// Reloading must not re-apply or resurrect the retired key.
@@ -86,7 +86,7 @@ func TestMigrateRetiredRedirectTo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewStore (reload): %v", err)
 	}
-	if got := s2.AgentGRPCHost(); got != "35.212.206.45:9090" {
+	if got := s2.AgentGRPCHost(); got != "203.0.113.10:9090" {
 		t.Fatalf("AgentGRPCHost after reload = %q", got)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "settings.json"))
@@ -103,7 +103,7 @@ func TestMigrateRetiredRedirectTo(t *testing.T) {
 
 	// Both set: grpc_host wins, redirect dropped.
 	dir = t.TempDir()
-	writeSettings(t, dir, `{"system":{"agent.grpc_host":"1.2.3.4:9090","agent.redirect_to":"35.212.206.45:9090"}}`)
+	writeSettings(t, dir, `{"system":{"agent.grpc_host":"1.2.3.4:9090","agent.redirect_to":"203.0.113.10:9090"}}`)
 	s, err = NewStore(dir, nil)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)

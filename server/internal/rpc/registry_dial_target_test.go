@@ -41,7 +41,7 @@ func (f *fakeConnectServer) RecvMsg(m any) error          { return nil }
 
 func newDialTargetRegistry() *Registry {
 	r := NewRegistry("", slog.Default())
-	r.DialTarget = func() string { return "35.212.206.45:9090" }
+	r.DialTarget = func() string { return "203.0.113.10:9090" }
 	return r
 }
 
@@ -55,20 +55,20 @@ func TestRegisterResponseCarriesDialTarget(t *testing.T) {
 	_, resp, err := r.Register(context.Background(), &agentpb.RegisterRequest{
 		AgentId:              "a1",
 		Hostname:             "h1",
-		ServerAddr:           "192.255.178.173:9090",
-		RedirectFailedTarget: "35.212.206.45:9090",
+		ServerAddr:           "198.51.100.20:9090",
+		RedirectFailedTarget: "203.0.113.10:9090",
 	}, "tok1")
 	if err != nil {
 		t.Fatalf("Register: %v", err)
 	}
-	if got := resp.GetServerAddr(); got != "35.212.206.45:9090" {
+	if got := resp.GetServerAddr(); got != "203.0.113.10:9090" {
 		t.Fatalf("RegisterResponse.ServerAddr = %q", got)
 	}
 	a := r.agents["a1"]
-	if a.ServerAddr != "192.255.178.173:9090" {
+	if a.ServerAddr != "198.51.100.20:9090" {
 		t.Fatalf("Agent.ServerAddr = %q", a.ServerAddr)
 	}
-	if a.RedirectFailedTarget != "35.212.206.45:9090" {
+	if a.RedirectFailedTarget != "203.0.113.10:9090" {
 		t.Fatalf("Agent.RedirectFailedTarget = %q", a.RedirectFailedTarget)
 	}
 
@@ -79,7 +79,7 @@ func TestRegisterResponseCarriesDialTarget(t *testing.T) {
 	}, "tok1"); err != nil {
 		t.Fatalf("Register (old agent): %v", err)
 	}
-	if a.ServerAddr != "192.255.178.173:9090" || a.RedirectFailedTarget != "35.212.206.45:9090" {
+	if a.ServerAddr != "198.51.100.20:9090" || a.RedirectFailedTarget != "203.0.113.10:9090" {
 		t.Fatalf("old-agent register cleared stored values: %q / %q", a.ServerAddr, a.RedirectFailedTarget)
 	}
 
@@ -93,7 +93,7 @@ func TestRegisterResponseCarriesDialTarget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Register (enroll): %v", err)
 	}
-	if got := resp.GetServerAddr(); got != "35.212.206.45:9090" {
+	if got := resp.GetServerAddr(); got != "203.0.113.10:9090" {
 		t.Fatalf("enroll RegisterResponse.ServerAddr = %q", got)
 	}
 
@@ -130,7 +130,7 @@ func TestPushRuntimeConfigCarriesDialTarget(t *testing.T) {
 		if cu == nil {
 			t.Fatalf("pushed message is not a ConfigUpdate")
 		}
-		if got := cu.GetServerAddr(); got != "35.212.206.45:9090" {
+		if got := cu.GetServerAddr(); got != "203.0.113.10:9090" {
 			t.Fatalf("ConfigUpdate.ServerAddr = %q", got)
 		}
 		if got := cu.GetTrafficResetDay(); got != 5 {
@@ -164,7 +164,7 @@ func TestBroadcastRuntimeConfig(t *testing.T) {
 	}
 	select {
 	case msg := <-fake.sent:
-		if got := msg.GetConfigUpdate().GetServerAddr(); got != "35.212.206.45:9090" {
+		if got := msg.GetConfigUpdate().GetServerAddr(); got != "203.0.113.10:9090" {
 			t.Fatalf("broadcast ConfigUpdate.ServerAddr = %q", got)
 		}
 	case <-time.After(2 * time.Second):

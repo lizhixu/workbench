@@ -129,10 +129,10 @@ func TestResolveGRPCHost(t *testing.T) {
 	cases := []struct{ serverURL, override, want string }{
 		{"https://www.wx1.us.ci", "", "www.wx1.us.ci:9090"},
 		{"http://10.0.0.5:18789", "", "10.0.0.5:9090"},
-		{"https://www.wx1.us.ci", "192.255.178.173", "192.255.178.173:9090"},
-		{"https://www.wx1.us.ci", "192.255.178.173:9090", "192.255.178.173:9090"},
+		{"https://www.wx1.us.ci", "198.51.100.20", "198.51.100.20:9090"},
+		{"https://www.wx1.us.ci", "198.51.100.20:9090", "198.51.100.20:9090"},
 		{"https://www.wx1.us.ci", "direct.example.com:19090", "direct.example.com:19090"},
-		{"https://www.wx1.us.ci", "  192.255.178.173  ", "192.255.178.173:9090"},
+		{"https://www.wx1.us.ci", "  198.51.100.20  ", "198.51.100.20:9090"},
 		{"https://www.wx1.us.ci", "[::1]:9090", "[::1]:9090"},
 	}
 	for _, tc := range cases {
@@ -145,7 +145,7 @@ func TestResolveGRPCHost(t *testing.T) {
 func TestInstallScriptUsesGRPCHostOverride(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	h := NewHandler(nil, "")
-	h.GRPCHostOverride = func() string { return "192.255.178.173" }
+	h.GRPCHostOverride = func() string { return "198.51.100.20" }
 	engine := gin.New()
 	h.RegisterRoutes(engine)
 
@@ -157,7 +157,7 @@ func TestInstallScriptUsesGRPCHostOverride(t *testing.T) {
 			t.Fatalf("%s install script: got status %d, want 200", osType, w.Code)
 		}
 		body := w.Body.String()
-		if !strings.Contains(body, "192.255.178.173:9090") {
+		if !strings.Contains(body, "198.51.100.20:9090") {
 			t.Fatalf("%s install script does not use the grpc override", osType)
 		}
 		if strings.Contains(body, "www.wx1.us.ci:9090") {

@@ -32,29 +32,29 @@ func TestRedirectStateRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	cfg.ServerAddr = "192.255.178.173:9090"
+	cfg.ServerAddr = "198.51.100.20:9090"
 	now := time.Now()
 
 	// No redirect: the flag address is the effective address.
-	if got := cfg.EffectiveAddr(); got != "192.255.178.173:9090" {
+	if got := cfg.EffectiveAddr(); got != "198.51.100.20:9090" {
 		t.Fatalf("EffectiveAddr without redirect = %q", got)
 	}
 
 	// Applying a redirect persists it and outranks the flag.
-	if err := cfg.SetRedirect("35.212.206.45:9090", "192.255.178.173:9090", now); err != nil {
+	if err := cfg.SetRedirect("203.0.113.10:9090", "198.51.100.20:9090", now); err != nil {
 		t.Fatalf("SetRedirect: %v", err)
 	}
-	if got := cfg.EffectiveAddr(); got != "35.212.206.45:9090" {
+	if got := cfg.EffectiveAddr(); got != "203.0.113.10:9090" {
 		t.Fatalf("EffectiveAddr with redirect = %q", got)
 	}
 	reloaded, err := Load(stateFile)
 	if err != nil {
 		t.Fatalf("reload: %v", err)
 	}
-	if got := reloaded.EffectiveAddr(); got != "35.212.206.45:9090" {
+	if got := reloaded.EffectiveAddr(); got != "203.0.113.10:9090" {
 		t.Fatalf("reloaded EffectiveAddr = %q, redirect did not survive restart", got)
 	}
-	if target, prev := reloaded.RedirectState(); target != "35.212.206.45:9090" || prev != "192.255.178.173:9090" {
+	if target, prev := reloaded.RedirectState(); target != "203.0.113.10:9090" || prev != "198.51.100.20:9090" {
 		t.Fatalf("reloaded redirect state = (%q, %q)", target, prev)
 	}
 
@@ -62,14 +62,14 @@ func TestRedirectStateRoundTrip(t *testing.T) {
 	if err := reloaded.NoteRedirectFailed(now); err != nil {
 		t.Fatalf("NoteRedirectFailed: %v", err)
 	}
-	if got := reloaded.EffectiveAddr(); got != "192.255.178.173:9090" {
+	if got := reloaded.EffectiveAddr(); got != "198.51.100.20:9090" {
 		t.Fatalf("EffectiveAddr after fallback = %q", got)
 	}
-	if got := reloaded.FailedTargetForReport(now); got != "35.212.206.45:9090" {
+	if got := reloaded.FailedTargetForReport(now); got != "203.0.113.10:9090" {
 		t.Fatalf("FailedTargetForReport = %q", got)
 	}
 	// The same target is in cooldown; a different one is not.
-	if !reloaded.RedirectCoolingDown("35.212.206.45:9090", now) {
+	if !reloaded.RedirectCoolingDown("203.0.113.10:9090", now) {
 		t.Fatalf("failed target should be in cooldown")
 	}
 	if reloaded.RedirectCoolingDown("35.212.206.46:9090", now) {
@@ -79,7 +79,7 @@ func TestRedirectStateRoundTrip(t *testing.T) {
 	if got := reloaded.FailedTargetForReport(now.Add(RedirectCooldown + time.Minute)); got != "" {
 		t.Fatalf("FailedTargetForReport after cooldown = %q, want empty", got)
 	}
-	if reloaded.RedirectCoolingDown("35.212.206.45:9090", now.Add(RedirectCooldown+time.Minute)) {
+	if reloaded.RedirectCoolingDown("203.0.113.10:9090", now.Add(RedirectCooldown+time.Minute)) {
 		t.Fatalf("cooldown should have expired")
 	}
 
@@ -133,22 +133,22 @@ func TestSyncAgentConf(t *testing.T) {
 	}
 
 	// No agent.conf: a no-op, not an error.
-	if err := cfg.SyncAgentConf("35.212.206.45:9090"); err != nil {
+	if err := cfg.SyncAgentConf("203.0.113.10:9090"); err != nil {
 		t.Fatalf("SyncAgentConf without file: %v", err)
 	}
 
 	confPath := filepath.Join(dir, "agent.conf")
-	if err := os.WriteFile(confPath, []byte("server=192.255.178.173:9090\ntoken=secret-token\n"), 0o644); err != nil {
+	if err := os.WriteFile(confPath, []byte("server=198.51.100.20:9090\ntoken=secret-token\n"), 0o644); err != nil {
 		t.Fatalf("write agent.conf: %v", err)
 	}
-	if err := cfg.SyncAgentConf("35.212.206.45"); err != nil {
+	if err := cfg.SyncAgentConf("203.0.113.10"); err != nil {
 		t.Fatalf("SyncAgentConf: %v", err)
 	}
 	b, err := os.ReadFile(confPath)
 	if err != nil {
 		t.Fatalf("read agent.conf: %v", err)
 	}
-	if want := "server=35.212.206.45:9090\ntoken=secret-token\n"; string(b) != want {
+	if want := "server=203.0.113.10:9090\ntoken=secret-token\n"; string(b) != want {
 		t.Fatalf("agent.conf = %q, want %q", string(b), want)
 	}
 	// The rewrite preserves the original file's mode (the test file was
@@ -169,14 +169,14 @@ func TestSyncAgentConf(t *testing.T) {
 	if err := os.WriteFile(confPath, []byte("token=secret-token\n"), 0o644); err != nil {
 		t.Fatalf("write agent.conf: %v", err)
 	}
-	if err := cfg.SyncAgentConf("35.212.206.45:9090"); err != nil {
+	if err := cfg.SyncAgentConf("203.0.113.10:9090"); err != nil {
 		t.Fatalf("SyncAgentConf: %v", err)
 	}
 	b, err = os.ReadFile(confPath)
 	if err != nil {
 		t.Fatalf("read agent.conf: %v", err)
 	}
-	if want := "token=secret-token\nserver=35.212.206.45:9090\n"; string(b) != want {
+	if want := "token=secret-token\nserver=203.0.113.10:9090\n"; string(b) != want {
 		t.Fatalf("agent.conf = %q, want %q", string(b), want)
 	}
 }

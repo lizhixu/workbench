@@ -61,23 +61,52 @@ func setupAppsActionsRouter(t *testing.T, role string, vaultFn ImageVaultFunc, r
 
 func TestBuildActionsWorkflowYAML(t *testing.T) {
 	ghcrApp := &Application{SourceType: "image", Image: "ghcr.io/acme/web:latest"}
-	y1 := buildActionsWorkflowYAML(ghcrApp, "master")
+	y1 := buildActionsWorkflowYAML(ghcrApp, "master", "")
 	if !strings.Contains(y1, "branches: [master]") || !strings.Contains(y1, "packages: write") ||
 		!strings.Contains(y1, "secrets.GITHUB_TOKEN") || !strings.Contains(y1, "ghcr.io/acme/web:sha-${{ github.sha }}") {
 		t.Fatalf("unexpected GHCR workflow YAML:\n%s", y1)
 	}
+	if strings.Contains(y1, "file:") {
+		t.Fatalf("repo-root Dockerfile must not emit a file: line:\n%s", y1)
+	}
+	y1df := buildActionsWorkflowYAML(ghcrApp, "main", "edge/Dockerfile")
+	if !strings.Contains(y1df, "file: edge/Dockerfile") || !strings.Contains(y1df, "context: .") {
+		t.Fatalf("workflow with custom Dockerfile must emit file: edge/Dockerfile:\n%s", y1df)
+	}
 
 	privApp := &Application{SourceType: "image", Image: "registry.example.com:5000/team/api:v1"}
-	y2 := buildActionsWorkflowYAML(privApp, "main")
+	y2 := buildActionsWorkflowYAML(privApp, "main", "")
 	if strings.Contains(y2, "packages: write") || !strings.Contains(y2, "registry: registry.example.com:5000") ||
 		!strings.Contains(y2, "secrets.REGISTRY_USERNAME") || !strings.Contains(y2, "secrets.REGISTRY_PASSWORD") {
 		t.Fatalf("unexpected custom registry workflow YAML:\n%s", y2)
 	}
 
 	cmpApp := &Application{SourceType: "raw_compose", ComposeContent: "services:\n  app:\n    image: docker.io/acme/svc:1.0\n"}
-	y3 := buildActionsWorkflowYAML(cmpApp, "")
+	y3 := buildActionsWorkflowYAML(cmpApp, "", "")
 	if !strings.Contains(y3, `{\"actor\":\"${{ github.actor }}\"}`) || strings.Contains(y3, `"tag"`) {
 		t.Fatalf("raw_compose workflow must not override tag:\n%s", y3)
+	}
+}
+
+func TestNormalizeActionsDockerfilePath(t *testing.T) {
+	valid := map[string]string{
+		"":                    "",
+		"Dockerfile":          "Dockerfile",
+		"edge/Dockerfile":     "edge/Dockerfile",
+		"./edge/Dockerfile":   "edge/Dockerfile",
+		"  edge/Dockerfile  ": "edge/Dockerfile",
+	}
+	for in, want := range valid {
+		got, err := normalizeActionsDockerfilePath(in)
+		if err != nil || got != want {
+			t.Fatalf("normalizeActionsDockerfilePath(%q) = %q, %v; want %q, nil", in, got, err, want)
+		}
+	}
+	invalid := []string{"../Dockerfile", "edge/../../Dockerfile", "/Dockerfile", `edge\Dockerfile`, ".", "..", "/"}
+	for _, in := range invalid {
+		if got, err := normalizeActionsDockerfilePath(in); err == nil {
+			t.Fatalf("normalizeActionsDockerfilePath(%q) = %q, nil; want error", in, got)
+		}
 	}
 }
 
@@ -188,5 +217,27 @@ func TestSetupActionsHandler_ValidationAndSecrets(t *testing.T) {
 	}
 	if err := json.Unmarshal(wAdmin.Body.Bytes(), &resp); err != nil || !resp.OK {
 		t.Fatalf("unexpected response: %s", wAdmin.Body.String())
+	}
+
+	// 5. Admin with dockerfile=edge/Dockerfile succeeds and the generated
+	// workflow carries the file: line.
+	reqDF := httptest.NewRequest(http.MethodPost, "/apps/app_ci/actions/setup", strings.NewReader(`{"dockerfile":"edge/Dockerfile"}`))
+	reqDF.Host = "panel.example.com"
+	wDF := httptest.NewRecorder()
+	rAdmin.ServeHTTP(wDF, reqDF)
+	if wDF.Code != http.StatusOK {
+		t.Fatalf("dockerfile setup failed: %d %s", wDF.Code, wDF.Body.String())
+	}
+	if fake.gotReq.BuildWorkflow == nil || !strings.Contains(fake.gotReq.BuildWorkflow("main"), "file: edge/Dockerfile") {
+		t.Fatalf("generated workflow must contain file: edge/Dockerfile")
+	}
+
+	// 6. Dockerfile escaping the repo is rejected with 400.
+	reqBad := httptest.NewRequest(http.MethodPost, "/apps/app_ci/actions/setup", strings.NewReader(`{"dockerfile":"../Dockerfile"}`))
+	reqBad.Host = "panel.example.com"
+	wBad := httptest.NewRecorder()
+	rAdmin.ServeHTTP(wBad, reqBad)
+	if wBad.Code != http.StatusBadRequest {
+		t.Fatalf("dockerfile with .. should be rejected, got %d %s", wBad.Code, wBad.Body.String())
 	}
 }

@@ -2737,6 +2737,7 @@ async function dismissLegacyNotice() {
 const showWorkflowModal = ref(false)
 const actionsPushRepo = ref<string | null>(null)
 const actionsPushBranch = ref<string | null>('main')
+const actionsDockerfile = ref('')
 const actionsWriteSecrets = ref(true)
 const actionsWriteWorkflow = ref(true)
 const actionsOverwriteWorkflow = ref(false)
@@ -2834,6 +2835,7 @@ function openWorkflowModal() {
   const curRepo = (app.value?.ci_repo || '').trim()
   actionsPushRepo.value = normalizeRepoUrl(curRepo) || curRepo || null
   actionsPushBranch.value = 'main'
+  actionsDockerfile.value = ''
   actionsWriteSecrets.value = true
   actionsWriteWorkflow.value = true
   actionsOverwriteWorkflow.value = false
@@ -2868,6 +2870,7 @@ async function pushActionsToRepo() {
     const res = await setupAppActions(app.value.id, {
       repo: repoVal,
       branch: (actionsPushBranch.value || '').trim() || undefined,
+      dockerfile: (actionsDockerfile.value || '').trim() || undefined,
       write_secrets: actionsWriteSecrets.value,
       write_workflow: actionsWriteWorkflow.value,
       overwrite_workflow: actionsOverwriteWorkflow.value,
@@ -2952,6 +2955,8 @@ const actionsWorkflowYAML = computed(() => {
           username: \${{ secrets.REGISTRY_USERNAME }}
           password: \${{ secrets.REGISTRY_PASSWORD }}`
   const triggerBranch = (actionsPushBranch.value || '').trim() || 'main'
+  const dockerfile = (actionsDockerfile.value || '').trim()
+  const fileLine = dockerfile ? `\n          file: ${dockerfile}` : ''
   const webhookBody = app.value?.source_type === 'raw_compose'
     ? `"{\\"actor\\":\\"\${{ github.actor }}\\"}"`
     : `"{\\"tag\\":\\"sha-\${{ github.sha }}\\",\\"actor\\":\\"\${{ github.actor }}\\"}"`
@@ -2972,7 +2977,7 @@ ${loginBlock}
 
       - uses: docker/build-push-action@v6
         with:
-          context: .
+          context: .${fileLine}
           push: true
           tags: |
             ${imgRepo}:sha-\${{ github.sha }}
@@ -5153,6 +5158,16 @@ onUnmounted(() => {
                   placeholder="默认主分支"
                 />
               </div>
+            </div>
+
+            <div v-if="actionsWriteWorkflow">
+              <div style="font-size:12px;color:var(--text-secondary);margin-bottom:4px">Dockerfile 路径</div>
+              <NInput
+                v-model:value="actionsDockerfile"
+                size="small"
+                clearable
+                placeholder="默认仓库根目录 Dockerfile，如 edge/Dockerfile"
+              />
             </div>
 
             <NSpace wrap :size="14">

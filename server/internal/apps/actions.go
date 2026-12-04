@@ -55,12 +55,19 @@ func resolveActionsImageMeta(app *Application) actionsImageMeta {
 }
 
 // buildActionsWorkflowYAML builds `.github/workflows/watchman-deploy.yml`
-// aligned with the frontend workflow template modal.
-func buildActionsWorkflowYAML(app *Application, branch string) string {
+// aligned with the frontend workflow template modal. An empty dockerfile
+// means the repo-root Dockerfile (no `file:` line); otherwise the path is
+// emitted as the build step's `file:` (repo-relative, validated by
+// normalizeActionsDockerfilePath).
+func buildActionsWorkflowYAML(app *Application, branch, dockerfile string) string {
 	meta := resolveActionsImageMeta(app)
 	br := strings.TrimSpace(branch)
 	if br == "" {
 		br = "main"
+	}
+	fileLine := ""
+	if df := strings.TrimSpace(dockerfile); df != "" {
+		fileLine = fmt.Sprintf("\n          file: %s", df)
 	}
 	permsBlock := "permissions:\n  contents: read"
 	if meta.IsGHCR {
@@ -99,7 +106,7 @@ jobs:
 
       - uses: docker/build-push-action@v6
         with:
-          context: .
+          context: .%s
           push: true
           tags: |
             %s:sha-${{ github.sha }}
@@ -111,7 +118,38 @@ jobs:
             -H "Authorization: Bearer ${{ secrets.WATCHMAN_WEBHOOK_TOKEN }}" \
             -H "Content-Type: application/json" \
             -d %s
-`, br, permsBlock, loginBlock, meta.ImgRepo, meta.ImgRepo, webhookBody)
+`, br, permsBlock, loginBlock, fileLine, meta.ImgRepo, meta.ImgRepo, webhookBody)
+}
+
+// normalizeActionsDockerfilePath normalizes a repo-relative Dockerfile path
+// for the generated Actions workflow. Empty means the repo-root Dockerfile.
+// Absolute paths, backslashes and `..` segments are rejected, mirroring the
+// repo-relative path discipline of git app build paths.
+func normalizeActionsDockerfilePath(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if strings.Contains(s, "\\") {
+		return "", fmt.Errorf("Dockerfile 路径不能包含反斜杠: %q", raw)
+	}
+	if strings.HasPrefix(s, "/") {
+		return "", fmt.Errorf("Dockerfile 路径必须为仓库相对路径: %q", raw)
+	}
+	var kept []string
+	for _, seg := range strings.Split(s, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			return "", fmt.Errorf("Dockerfile 路径不能包含 ..: %q", raw)
+		}
+		kept = append(kept, seg)
+	}
+	if len(kept) == 0 {
+		return "", fmt.Errorf("Dockerfile 路径格式无效: %q", raw)
+	}
+	return strings.Join(kept, "/"), nil
 }
 
 func isValidActionsBranch(branch string) bool {
@@ -162,6 +200,7 @@ func (h *AppHandlers) setupActions(c *gin.Context) {
 	var req struct {
 		Repo                   string `json:"repo"`
 		Branch                 string `json:"branch"`
+		Dockerfile             string `json:"dockerfile"`
 		WriteSecrets           *bool  `json:"write_secrets"`
 		WriteWorkflow          *bool  `json:"write_workflow"`
 		OverwriteWorkflow      *bool  `json:"overwrite_workflow"`
@@ -184,6 +223,12 @@ func (h *AppHandlers) setupActions(c *gin.Context) {
 	branch := strings.TrimSpace(req.Branch)
 	if !isValidActionsBranch(branch) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "分支名称格式无效"})
+		return
+	}
+
+	dockerfile, err := normalizeActionsDockerfilePath(req.Dockerfile)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
@@ -236,7 +281,7 @@ func (h *AppHandlers) setupActions(c *gin.Context) {
 		RepoFullName:  repoInput,
 		Branch:        branch,
 		WorkflowPath:  ".github/workflows/watchman-deploy.yml",
-		BuildWorkflow: func(resolvedBranch string) string { return buildActionsWorkflowYAML(app, resolvedBranch) },
+		BuildWorkflow: func(resolvedBranch string) string { return buildActionsWorkflowYAML(app, resolvedBranch, dockerfile) },
 		WriteSecrets:  writeSecrets,
 		WriteWorkflow: writeWorkflow,
 		Overwrite:     overwriteWorkflow,

@@ -650,6 +650,7 @@ export function inspectContainer(hostId: string, container: string) {
 export interface ActionsSetupReq {
   repo?: string
   branch?: string
+  dockerfile?: string
   write_secrets?: boolean
   write_workflow?: boolean
   overwrite_workflow?: boolean

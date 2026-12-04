@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -160,10 +161,26 @@ func SmokeTest(ctx context.Context, path string, targetOS, targetArch string, ex
 
 	_ = os.Chmod(path, 0755)
 
+	// Windows 的 CreateProcess 按扩展名挑选可执行映像，os/exec 对扩展名不在
+	// PATHEXT 里的文件一律回 "executable file not found in %PATH%"（文件明明
+	// 就在原地）。升级的临时文件名是 watchman-agent-new-<纳秒>、安装器的暂存
+	// 名是 watchman-agent.exe.downloading，两者都会踩到；暂存名后面还要靠
+	// rename 落到正式路径，不能提前改名，所以在执行这一层补一个 .exe 副本。
+	runPath := path
+	cleanupRun := func() {}
+	if runtime.GOOS == "windows" {
+		rp, cleanup, err := windowsRunPath(path)
+		if err != nil {
+			return "", err
+		}
+		runPath, cleanupRun = rp, cleanup
+	}
+	defer cleanupRun()
+
 	timeoutCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(timeoutCtx, path, "-version")
+	cmd := exec.CommandContext(timeoutCtx, runPath, "-version")
 	out, err := cmd.CombinedOutput()
 	outputStr := strings.TrimSpace(string(out))
 
@@ -176,4 +193,49 @@ func SmokeTest(ctx context.Context, path string, targetOS, targetArch string, ex
 	}
 
 	return outputStr, nil
+}
+
+// windowsRunPath returns a path os/exec can actually launch on Windows for a
+// staged binary whose name carries no executable extension.
+//
+// CreateProcess picks the image by file extension, and os/exec rejects anything
+// whose extension is not in PATHEXT with "executable file not found in %PATH%"
+// even when the file exists — the upgrade temp file (watchman-agent-new-<nanos>)
+// and the installer staging file (watchman-agent.exe.downloading) both hit this
+// and failed their -version smoke test. The staging names cannot simply grow an
+// extension because later steps rename them into place, so a sibling *.exe
+// hard link (copy on filesystems without hard links) is executed instead and
+// removed by the returned cleanup.
+func windowsRunPath(path string) (string, func(), error) {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".exe", ".com", ".bat", ".cmd":
+		return path, func() {}, nil
+	}
+	link := path + ".exe"
+	_ = os.Remove(link)
+	cleanup := func() { _ = os.Remove(link) }
+	if err := os.Link(path, link); err != nil {
+		if cerr := copyExecutable(path, link); cerr != nil {
+			cleanup()
+			return "", func() {}, fmt.Errorf("无法为 Windows 试运行准备 .exe 副本: %w", cerr)
+		}
+	}
+	return link, cleanup, nil
+}
+
+func copyExecutable(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
 }

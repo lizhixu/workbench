@@ -23,6 +23,7 @@ import {
   scanVolumeUploads, commitVolumeUploadRestore,
   volumeArchiveDownloadUrl, type VolumeArchive, type DiscoveredVolume,
   type VolumeScanMatch, type VolumeItemArchive,
+  listAppCatalog, type AppTemplate,
 } from '../../api/apps'
 import { listCredentials, type Credential } from '../../api/vault'
 import {
@@ -911,7 +912,37 @@ const editForm = ref({
   ports: [] as { host: number | null; container: number | null; bind_scope: 'public' | 'mesh' }[],
   volumes_text: '',
   watch_paths: [] as string[],
+  template_params: {} as Record<string, string>,
 })
+
+// 模板参数（仅 source_type=template 的应用）：部署时 ResolveTemplate 会用这些值
+// 重新渲染 config.yaml / 环境变量，所以「改参数 + 重新部署」是已部署模板应用
+// 更换登录地址、追加 DERP 中继的唯一入口，不需要删应用重建。字段元数据来自
+// /apps/catalog，编辑弹窗里按目录顺序（环境变量字段 + 配置参数）渲染。
+const catalogTemplates = ref<AppTemplate[]>([])
+const loadingCatalog = ref(false)
+
+const editTemplate = computed(() =>
+  catalogTemplates.value.find((t) => t.id === app.value?.template_id),
+)
+
+const editTemplateFields = computed(() => {
+  const tpl = editTemplate.value
+  if (!tpl) return []
+  return [...(tpl.env_fields ?? []), ...(tpl.config_params ?? [])]
+})
+
+async function ensureCatalogLoaded() {
+  if (catalogTemplates.value.length > 0 || loadingCatalog.value) return
+  loadingCatalog.value = true
+  try {
+    catalogTemplates.value = (await listAppCatalog()) ?? []
+  } catch {
+    catalogTemplates.value = []
+  } finally {
+    loadingCatalog.value = false
+  }
+}
 
 const editRepoCovered = computed(() => {
   const st = githubAppStatus.value
@@ -970,8 +1001,12 @@ function openEdit() {
     })),
     volumes_text: (cur.volumes ?? []).join('\n'),
     watch_paths: [...(cur.watch_paths ?? [])],
+    template_params: { ...(cur.template_params ?? {}) },
   }
   showEdit.value = true
+  if (cur.source_type === 'template') {
+    void ensureCatalogLoaded()
+  }
   if (cur.source_type === 'git' && cur.repo_url) {
     void refreshEditBranches(cur.repo_url)
   }
@@ -1017,6 +1052,27 @@ function buildEditPatch() {
     if (editForm.value.auto_deploy !== !!cur.auto_deploy) patch.auto_deploy = editForm.value.auto_deploy
     const watchPaths = editForm.value.watch_paths.map((p) => p.trim()).filter((p) => p.length > 0)
     if (JSON.stringify(watchPaths) !== JSON.stringify(cur.watch_paths ?? [])) patch.watch_paths = watchPaths
+  }
+  if (cur.source_type === 'template') {
+    const fields = editTemplateFields.value
+    if (fields.length > 0) {
+      // 按目录字段全量提交（服务端整体替换持久化），只提交真改过的，避免每次
+      // 保存都把存储里模板已下线的旧键顺手抹掉。
+      const next: Record<string, string> = {}
+      for (const f of fields) next[f.key] = (editForm.value.template_params[f.key] ?? '').trim()
+      const prev = cur.template_params ?? {}
+      if (fields.some((f) => next[f.key] !== (prev[f.key] ?? '').trim())) {
+        patch.template_params = next
+      }
+    } else {
+      // 目录还没拉回来时退化为按现有键比较，保证改了值也能保存生效。
+      const prev = cur.template_params ?? {}
+      const next: Record<string, string> = {}
+      for (const [k, v] of Object.entries(editForm.value.template_params)) next[k] = (v ?? '').trim()
+      if (Object.keys(next).some((k) => next[k] !== (prev[k] ?? '').trim())) {
+        patch.template_params = next
+      }
+    }
   }
   const isComposeEdit =
     cur.source_type === 'raw_compose' || (cur.source_type === 'git' && editForm.value.build_type === 'compose')
@@ -4822,6 +4878,33 @@ onUnmounted(() => {
           <NFormItem label="应用名称">
             <NInput v-model:value="editForm.name" placeholder="应用名称" />
           </NFormItem>
+
+          <template v-if="app?.source_type === 'template'">
+            <div style="font-size: 13px; font-weight: 600; margin: 2px 0 8px">模板参数</div>
+            <NAlert type="info" :show-icon="false" style="margin-bottom: 10px">
+              这些值在部署时用于生成配置（config.yaml / 环境变量），改完点「保存并重新部署」生效。
+            </NAlert>
+            <NFormItem
+              v-for="f in editTemplateFields"
+              :key="f.key"
+              :label="f.label || f.key"
+              :required="f.required"
+            >
+              <NInput
+                v-model:value="editForm.template_params[f.key]"
+                :placeholder="f.default || ''"
+                :type="f.is_secret ? 'password' : 'text'"
+                :show-password-on="f.is_secret ? 'click' : undefined"
+              />
+              <template v-if="f.description" #feedback>
+                <span class="field-hint tip-hint">{{ f.description }}</span>
+              </template>
+            </NFormItem>
+            <div v-if="loadingCatalog" class="field-hint">正在加载模板参数…</div>
+            <NAlert v-else-if="app?.template_id && !editTemplate" type="warning" :show-icon="false">
+              未找到模板 {{ app.template_id }} 的参数定义，暂不支持在此编辑。
+            </NAlert>
+          </template>
 
           <template v-if="app?.source_type === 'image' || app?.source_type === 'raw_compose'">
             <NFormItem v-if="app?.source_type === 'image'" label="镜像地址">

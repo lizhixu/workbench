@@ -426,3 +426,64 @@ func TestCreateAppStartsDeployment(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// TestUpdateAppTemplateParams: PUT /apps/:id must accept template_params so an
+// already deployed template app can change the config it renders (Headscale's
+// server_url / DERP maps) and pick the change up on the next redeploy. Before
+// this the only way to change them was to delete and recreate the app.
+//
+// Saving validates with the same ResolveTemplate the deploy pipeline runs, so
+// a value the next deploy could not render is rejected now — and a rejected
+// save must leave the stored params untouched.
+func TestUpdateAppTemplateParams(t *testing.T) {
+	app := &Application{
+		ID: "app_tpl", Name: "headscale", HostID: "h1", SourceType: "template",
+		TemplateID:     "headscale",
+		TemplateParams: map[string]string{"SERVER_URL": "http://203.0.113.10:18090"},
+		Image:          "headscale/headscale:0.29.3",
+	}
+	h, store := newUpdateTestHandler(t, app)
+
+	w := putApp(h, "app_tpl", map[string]any{"template_params": map[string]string{
+		"SERVER_URL": "https://hs.example.com",
+		"DERP_MAPS":  "https://derp.example.com/derp.json",
+	}})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %s", w.Code, w.Body.String())
+	}
+	got, _ := store.GetApp("app_tpl")
+	if got.TemplateParams["SERVER_URL"] != "https://hs.example.com" {
+		t.Errorf("server_url not saved, got %q", got.TemplateParams["SERVER_URL"])
+	}
+	if got.TemplateParams["DERP_MAPS"] != "https://derp.example.com/derp.json" {
+		t.Errorf("derp maps not saved, got %q", got.TemplateParams["DERP_MAPS"])
+	}
+
+	// A value the deploy cannot render (missing scheme) must fail the save,
+	// not the next deploy, and must not overwrite what is stored.
+	w = putApp(h, "app_tpl", map[string]any{"template_params": map[string]string{
+		"SERVER_URL": "hs.example.com",
+	}})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid server_url status = %d, body %s", w.Code, w.Body.String())
+	}
+	got, _ = store.GetApp("app_tpl")
+	if got.TemplateParams["SERVER_URL"] != "https://hs.example.com" {
+		t.Errorf("rejected save must not overwrite stored params, got %q", got.TemplateParams["SERVER_URL"])
+	}
+
+	// Dropping the required field entirely is also a save-time error.
+	w = putApp(h, "app_tpl", map[string]any{"template_params": map[string]string{}})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("missing server_url status = %d, body %s", w.Code, w.Body.String())
+	}
+
+	// Template params on a non-template app are a client bug: refuse instead
+	// of storing parameters nothing will ever read.
+	gitApp := &Application{ID: "app_git", Name: "git", HostID: "h1", SourceType: "git", RepoURL: "https://github.com/o/r"}
+	hGit, _ := newUpdateTestHandler(t, gitApp)
+	w = putApp(hGit, "app_git", map[string]any{"template_params": map[string]string{"SERVER_URL": "https://x.example.com"}})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("template_params on git app status = %d, body %s", w.Code, w.Body.String())
+	}
+}

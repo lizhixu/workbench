@@ -424,6 +424,12 @@ type updateAppReq struct {
 	ComposeContent *string `json:"compose_content"`
 	Image          *string `json:"image"`
 
+	// TemplateParams is only meaningful for source_type=template: the catalog
+	// fields (server_url, DERP map, ...) render config.yaml at every deploy, so
+	// editing them here plus a redeploy is how an already deployed template app
+	// changes its generated config without being recreated.
+	TemplateParams *map[string]string `json:"template_params"`
+
 	EnvVars        *map[string]string `json:"env_vars"`
 	Ports          *[]PortMapping     `json:"ports"`
 	Volumes        *[]string          `json:"volumes"`
@@ -458,6 +464,33 @@ func (h *AppHandlers) updateApp(c *gin.Context) {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "环境变量名与值都不能为空"})
 				return
 			}
+		}
+	}
+	if req.TemplateParams != nil {
+		if oldApp.SourceType != "template" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "仅「应用模板」来源的应用支持修改模板参数"})
+			return
+		}
+		// Resolve a throwaway copy so the catalog rules that run at deploy
+		// (required server_url, DERP map shape) reject a bad value now instead
+		// of letting the app be saved into a state its next deploy cannot render.
+		probe := *oldApp
+		probe.TemplateParams = make(map[string]string, len(*req.TemplateParams))
+		for k, v := range *req.TemplateParams {
+			probe.TemplateParams[k] = v
+		}
+		if len(probe.EnvVars) > 0 {
+			// ResolveTemplate writes resolved env fields into the map; copy it so
+			// the stored record is never mutated by a validation pass.
+			env := make(map[string]string, len(probe.EnvVars))
+			for k, v := range probe.EnvVars {
+				env[k] = v
+			}
+			probe.EnvVars = env
+		}
+		if err := ResolveTemplate(&probe); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
 		}
 	}
 	if req.Image != nil {
@@ -631,6 +664,9 @@ func (h *AppHandlers) updateApp(c *gin.Context) {
 		}
 		if req.EnvVars != nil {
 			a.EnvVars = *req.EnvVars
+		}
+		if req.TemplateParams != nil {
+			a.TemplateParams = *req.TemplateParams
 		}
 		if req.Ports != nil {
 			a.Ports = *req.Ports

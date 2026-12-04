@@ -206,7 +206,7 @@
 | POST | `/apps` | 创建应用（创建即自动入队首轮部署；支持可选 `adopt_container` / `adopt_compose_project` 接管主机既有容器或 Compose 栈并在首轮部署安全切换与留存 `-prev` 快照） |
 | GET | `/apps/catalog` | 内置模板目录（声明式 Catalog） |
 | GET | `/apps/:id` | 应用详情 |
-| PUT | `/apps/:id` | 部分更新（PATCH 语义）：未提交的键保持原值，显式 `false` / `""` / `{}` 才清空。`host_id` / `source_type` / `container_name` 不可改；镜像地址仅 `image` 来源可改；Git 仓库/分支/凭据/构建配置与 `image` 的 `registry_vault_id`/`ci_repo`/`auto_deploy` 均可通过该接口更新 |
+| PUT | `/apps/:id` | 部分更新（PATCH 语义）：未提交的键保持原值，显式 `false` / `""` / `{}` 才清空。`host_id` / `source_type` / `container_name` 不可改；镜像地址仅 `image` 来源可改；Git 仓库/分支/凭据/构建配置与 `image` 的 `registry_vault_id`/`ci_repo`/`auto_deploy` 均可通过该接口更新。`template_params`（`{KEY: value}` 全量替换）仅 `template` 来源可传，保存前用与部署相同的 `ResolveTemplate` 校验（必填缺失 / server_url 非法 / DERP 地址非法返回 400），改完需重新部署生效；非 `template` 来源传入返回 400 |
 | DELETE | `/apps/:id?purge=` | 删除应用（可选清除容器、镜像与 `/var/lib/watchman/apps/:id` 工作目录） |
 | POST | `/apps/:id/deploy?force=` | 触发部署（`force=true` 支持终止在途任务并重新部署） |
 | POST | `/apps/:id/upgrade` | 升级应用：先拉取最新镜像再重新部署（单条部署记录，`trigger=upgrade`；见 `AGENTS.md` §3.7「应用升级」） |

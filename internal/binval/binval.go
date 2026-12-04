@@ -185,7 +185,11 @@ func SmokeTest(ctx context.Context, path string, targetOS, targetArch string, ex
 	outputStr := strings.TrimSpace(string(out))
 
 	if err != nil {
-		return outputStr, fmt.Errorf("二进制试运行自检失败 (-version 异常): %w (输出: %s)", err, outputStr)
+		// Name the staged file, not runPath: on Windows runPath is a temporary
+		// .exe sibling that the deferred cleanup has already removed by the time
+		// anyone reads this error, so pointing at it sends the operator hunting
+		// for a file that no longer exists.
+		return outputStr, fmt.Errorf("二进制试运行自检失败 (%s, -version 异常): %w (输出: %s)", path, err, outputStr)
 	}
 
 	if expectedKeyword != "" && !strings.Contains(outputStr, expectedKeyword) {

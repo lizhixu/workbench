@@ -295,6 +295,25 @@ install_from_mirrors() {
 
     # Mirror order: Aliyun first (best reachability in mainland China), then
     # Huawei Cloud, then Tsinghua TUNA. The first success wins.
+    #
+    # Both installers overwrite these two files, so keep whatever the host
+    # already had: an operator may have configured a docker-ce repo before the
+    # daemon was installed, and a failed run must not delete it.
+    APT_LIST=/etc/apt/sources.list.d/docker.list
+    YUM_REPO=/etc/yum.repos.d/docker-ce.repo
+    if [ -f "$APT_LIST" ]; then cp -p "$APT_LIST" "$APT_LIST.watchman-bak" || true; fi
+    if [ -f "$YUM_REPO" ]; then cp -p "$YUM_REPO" "$YUM_REPO.watchman-bak" || true; fi
+    mirror_ok() {
+        rm -f "$APT_LIST.watchman-bak" "$YUM_REPO.watchman-bak"
+        log "installed from $1"
+        return 0
+    }
+    restore_repo_files() {
+        if [ -f "$APT_LIST.watchman-bak" ]; then mv -f "$APT_LIST.watchman-bak" "$APT_LIST"
+        else rm -f "$APT_LIST"; fi
+        if [ -f "$YUM_REPO.watchman-bak" ]; then mv -f "$YUM_REPO.watchman-bak" "$YUM_REPO"
+        else rm -f "$YUM_REPO"; fi
+    }
     for mirror in \
         "https://mirrors.aliyun.com/docker-ce" \
         "https://mirrors.huaweicloud.com/docker-ce" \
@@ -302,11 +321,12 @@ install_from_mirrors() {
     do
         log "trying docker-ce mirror: ${mirror}"
         case "$repo_distro" in
-            ubuntu|debian) install_apt "$mirror" "$repo_distro" && { log "installed from ${mirror}"; return 0; } ;;
-            *) install_rpm "$mirror" "$repo_distro" && { log "installed from ${mirror}"; return 0; } ;;
+            ubuntu|debian) install_apt "$mirror" "$repo_distro" && { mirror_ok "$mirror"; return 0; } ;;
+            *) install_rpm "$mirror" "$repo_distro" && { mirror_ok "$mirror"; return 0; } ;;
         esac
         log "mirror failed, trying the next one"
     done
+    restore_repo_files
     return 1
 }
 
@@ -316,7 +336,7 @@ install_from_official() {
         log "cannot download https://get.docker.com (DNS blocked or unreachable)"
         return 1
     fi
-    sh /tmp/watchman-get-docker.sh || return 1
+    sh /tmp/watchman-get-docker.sh || { rm -f /tmp/watchman-get-docker.sh; return 1; }
     rm -f /tmp/watchman-get-docker.sh
     return 0
 }

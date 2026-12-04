@@ -290,6 +290,31 @@ func (h *AppHandlers) meshForwardConflict(appID, entryHostID string, entryPort i
 	return nil
 }
 
+// validateTemplateParams runs the deploy-time template resolver against a
+// throwaway copy of the app, so a bad parameter is rejected where it is typed
+// instead of being persisted into a state the next deploy cannot render.
+//
+// Create and update both go through here: the update path already rejected bad
+// values, while create stored them and only failed once the deploy ran
+// ResolveTemplate, leaving an app record behind for a form that never worked.
+func validateTemplateParams(base *Application, params map[string]string) error {
+	probe := *base
+	probe.TemplateParams = make(map[string]string, len(params))
+	for k, v := range params {
+		probe.TemplateParams[k] = v
+	}
+	if len(probe.EnvVars) > 0 {
+		// ResolveTemplate writes resolved env fields into the map; copy it so
+		// the stored record is never mutated by a validation pass.
+		env := make(map[string]string, len(probe.EnvVars))
+		for k, v := range probe.EnvVars {
+			env[k] = v
+		}
+		probe.EnvVars = env
+	}
+	return ResolveTemplate(&probe)
+}
+
 func (h *AppHandlers) createApp(c *gin.Context) {
 	var req createAppReq
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -377,6 +402,16 @@ func (h *AppHandlers) createApp(c *gin.Context) {
 		AdoptContainer:        strings.TrimSpace(req.AdoptContainer),
 		AdoptComposeProject:   strings.TrimSpace(req.AdoptComposeProject),
 		CreatedAt:             time.Now(),
+	}
+
+	if srcType == "template" {
+		// Same resolver the deploy runs, so an invalid server_url / DERP map /
+		// missing required field is a 400 here instead of a record that gets
+		// created and then fails its very first deploy.
+		if err := validateTemplateParams(app, app.TemplateParams); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 	}
 
 	if err := h.store.PutApp(app); err != nil {
@@ -474,21 +509,7 @@ func (h *AppHandlers) updateApp(c *gin.Context) {
 		// Resolve a throwaway copy so the catalog rules that run at deploy
 		// (required server_url, DERP map shape) reject a bad value now instead
 		// of letting the app be saved into a state its next deploy cannot render.
-		probe := *oldApp
-		probe.TemplateParams = make(map[string]string, len(*req.TemplateParams))
-		for k, v := range *req.TemplateParams {
-			probe.TemplateParams[k] = v
-		}
-		if len(probe.EnvVars) > 0 {
-			// ResolveTemplate writes resolved env fields into the map; copy it so
-			// the stored record is never mutated by a validation pass.
-			env := make(map[string]string, len(probe.EnvVars))
-			for k, v := range probe.EnvVars {
-				env[k] = v
-			}
-			probe.EnvVars = env
-		}
-		if err := ResolveTemplate(&probe); err != nil {
+		if err := validateTemplateParams(oldApp, *req.TemplateParams); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}

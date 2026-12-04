@@ -25,6 +25,11 @@ export function appStateLabel(state?: string): string {
       return '删除中'
     case 'undeployed':
       return '未部署'
+    // UI-derived, never sent by the API: an app that has no container and no
+    // successful deploy looks identical to "never deployed", so the detail
+    // page promotes it to this state when the newest deploy record failed.
+    case 'deploy_failed':
+      return '部署失败'
     case 'unknown':
     case '':
     case undefined:
@@ -49,6 +54,7 @@ export function appStateTagType(state?: string): AppStateTagType {
     case 'missing':
     case 'dead':
     case 'exited':
+    case 'deploy_failed':
       return 'error'
     default:
       return 'default'

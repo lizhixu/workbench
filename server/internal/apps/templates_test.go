@@ -5,6 +5,33 @@ import (
 	"testing"
 )
 
+func TestValidateTemplateParams(t *testing.T) {
+	base := &Application{SourceType: "template", TemplateID: "headscale"}
+
+	if err := validateTemplateParams(base, map[string]string{"SERVER_URL": "http://203.0.113.10:18090"}); err != nil {
+		t.Errorf("valid params rejected: %v", err)
+	}
+	if err := validateTemplateParams(base, map[string]string{"SERVER_URL": "ftp://203.0.113.10"}); err == nil {
+		t.Error("non-http(s) server_url must be rejected")
+	}
+	if err := validateTemplateParams(base, nil); err == nil {
+		t.Error("missing required server_url must be rejected")
+	}
+	if err := validateTemplateParams(base, map[string]string{
+		"SERVER_URL": "http://203.0.113.10:18090",
+		"DERP_MAPS":  "not-a-url",
+	}); err == nil {
+		t.Error("malformed DERP map must be rejected")
+	}
+
+	// The validation pass must not leak resolved fields into the record it
+	// borrows: the stored app has to stay exactly as the caller built it.
+	if base.EnvVars != nil || base.TemplateParams != nil || base.Ports != nil ||
+		base.Volumes != nil || base.Command != nil || base.HealthcheckURL != "" || base.Image != "" {
+		t.Errorf("validation mutated the base record: %+v", base)
+	}
+}
+
 func TestGetTemplateHeadscale(t *testing.T) {
 	tpl, ok := GetTemplate("headscale")
 	if !ok {
@@ -322,7 +349,7 @@ func TestHealLegacyHealthcheckURL(t *testing.T) {
 		{
 			name: "non-template app untouched",
 			app: &Application{
-				SourceType: "image",
+				SourceType:     "image",
 				HealthcheckURL: "http://127.0.0.1:18090/key",
 			},
 			want: "http://127.0.0.1:18090/key",

@@ -1056,8 +1056,9 @@ function buildEditPatch() {
   if (cur.source_type === 'template') {
     const fields = editTemplateFields.value
     if (fields.length > 0) {
-      // 按目录字段全量提交（服务端整体替换持久化），只提交真改过的，避免每次
-      // 保存都把存储里模板已下线的旧键顺手抹掉。
+      // 目录字段全量提交（服务端整体替换），只有真改过才提交，避免每次保存
+      // 都写一遍相同参数。目录外的旧键会随整体替换一起消失——模板渲染只读
+      // 目录字段（缺失的回落 catalog 默认值），不影响 config.yaml 生成。
       const next: Record<string, string> = {}
       for (const f of fields) next[f.key] = (editForm.value.template_params[f.key] ?? '').trim()
       const prev = cur.template_params ?? {}
@@ -1372,6 +1373,16 @@ const dockerMissingFailed = computed(() =>
   newestDeployment.value?.status === 'failed' &&
   (newestDeployment.value.error ?? '').includes(DOCKER_MISSING_MARK),
 )
+
+// 首部署失败（无容器 + current_commit 为空 + 最新记录 failed）在服务端口径里
+// 与「从未部署」完全相同。这里把它升格成独立展示态，否则用户看到的是
+// 「未部署」配一个「部署」按钮，完全看不出上一次已经跑过并失败了。
+const displayState = computed(() => {
+  const st = status.value
+  if (!st) return undefined
+  if (st.state !== 'undeployed') return st.state
+  return newestDeployment.value?.status === 'failed' ? 'deploy_failed' : st.state
+})
 
 // ---- 部署进行中的自动刷新 ----
 // 部署历史过去只在 status.deploying 为真时刷新，而前置检查类失败
@@ -3372,8 +3383,8 @@ onUnmounted(() => {
         </NButton>
         <h2 class="page-title">{{ app.name }}</h2>
         <NTag v-if="deploying" type="info" size="small">部署中</NTag>
-        <NTag v-else-if="status" :type="status.agent_online ? appStateTagType(status.state) : 'error'" size="small">
-          {{ status.agent_online ? appStateLabel(status.state) : '主机离线' }}
+        <NTag v-else-if="status" :type="status.agent_online ? appStateTagType(displayState) : 'error'" size="small">
+          {{ status.agent_online ? appStateLabel(displayState) : '主机离线' }}
         </NTag>
       </NSpace>
       <NSpace v-if="canWrite">
@@ -3392,7 +3403,7 @@ onUnmounted(() => {
           <template #icon>
             <NIcon><CloudUploadOutline /></NIcon>
           </template>
-          {{ statusLoaded && status?.state !== 'undeployed' ? '重新部署' : '部署' }}
+          {{ statusLoaded && displayState !== 'undeployed' ? '重新部署' : '部署' }}
         </NButton>
         <NButton v-if="app.source_type !== 'git'" size="small" :loading="acting" :disabled="!statusLoaded || deploying" @click="doUpgrade">
           <template #icon>

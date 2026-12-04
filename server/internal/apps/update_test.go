@@ -298,6 +298,59 @@ func TestLoadAppsBackfillsUpdatedAt(t *testing.T) {
 	}
 }
 
+// createApp must run the same template resolver the deploy runs: a bad
+// server_url used to be persisted here and only fail once the app had already
+// been created and its first deploy had started.
+func TestCreateAppRejectsInvalidTemplateParams(t *testing.T) {
+	store, err := NewStore(t.TempDir(), slog.Default())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	reg := rpc.NewRegistry(t.TempDir(), nil)
+	h := NewAppHandlers(reg, store, nil)
+
+	token := reg.IssueEnrollToken()
+	_, resp, err := reg.Register(t.Context(), &agentpb.RegisterRequest{
+		EnrollToken: token,
+		Os:          "linux",
+		Hostname:    "box",
+	}, "")
+	if err != nil || resp == nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		params map[string]string
+	}{
+		{"server_url 非法", map[string]string{"SERVER_URL": "ftp://203.0.113.10"}},
+		{"缺少必填 server_url", map[string]string{}},
+		{"DERP 地址非法", map[string]string{"SERVER_URL": "http://203.0.113.10:18090", "DERP_MAPS": "not-a-url"}},
+	}
+	gin.SetMode(gin.TestMode)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]any{
+				"name": "hs", "host_id": resp.GetAgentId(),
+				"source_type": "template", "template_id": "headscale",
+				"template_params": tc.params,
+			})
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/apps", strings.NewReader(string(raw)))
+			c.Request.Header.Set("Content-Type", "application/json")
+			h.createApp(c)
+
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400, body %s", w.Code, w.Body.String())
+			}
+			if apps := store.ListApps(); len(apps) != 0 {
+				t.Errorf("rejected create persisted %d app(s)", len(apps))
+			}
+		})
+	}
+}
+
 // TestCreateAppStartsDeployment: creating an app queues its first deployment
 // (trigger=create) and returns the record. With no agent attached the
 // pipeline fails asynchronously — the create response must still be a success

@@ -565,6 +565,11 @@ func volumeMultiBackupScript(pkgDir, archivePath, manifestJSON string, items []V
 	sb.WriteString(fmt.Sprintf("echo %s | base64 -d > %s/manifest.json\n", shellQuote(b64), shellQuote(pkgDir)))
 	for i, it := range items {
 		volSubdir := fmt.Sprintf("%s/volumes/vol_%d", pkgDir, i)
+		// A missing source used to reach tar as a dangling symlink and fail with
+		// "volumes/vol_N: File removed before we read it" — an error that names
+		// the staging entry, never the host path the operator has to fix.
+		sb.WriteString(fmt.Sprintf("if [ ! -e %s ]; then echo %s >&2; exit 1; fi\n",
+			shellQuote(it.HostPath), shellQuote("挂载源不存在: "+it.HostPath)))
 		sb.WriteString(fmt.Sprintf("ln -s %s %s\n", shellQuote(it.HostPath), shellQuote(volSubdir)))
 	}
 	sb.WriteString(fmt.Sprintf("tar -C %s -czhf %s manifest.json volumes\n", shellQuote(pkgDir), shellQuote(archivePath)))
@@ -613,6 +618,26 @@ if tar -tf %s 2>/dev/null | grep -qE '^(\./)?manifest\.json$'; then
 fi
 `, shellQuote(archivePath)))
 
+	// A bare tar is the only evidence of a single-file mount when the source
+	// kind was never probed (backup-time volkind failure, operator upload). One
+	// listing up front lets the per-target block recognise the unmistakable
+	// shape: exactly one regular member, no directory member, and that member's
+	// basename equal to the destination's. Anything else stays a directory —
+	// guessing "file" for a real directory would rm -rf it and plant a file.
+	sb.WriteString(fmt.Sprintf(`TAR_LIST=""
+N_DIR=0
+N_FILE=0
+MEMBER_BASE=""
+if [ "$IS_SNAPSHOT" -eq 0 ]; then
+  TAR_LIST="/tmp/watchman-restore-members-$$"
+  if tar -tf %s > "$TAR_LIST" 2>/dev/null; then
+    N_DIR=$(grep -c '/$' "$TAR_LIST" || true)
+    N_FILE=$(grep -vc '/$' "$TAR_LIST" || true)
+    MEMBER_BASE=$(grep -v '/$' "$TAR_LIST" | head -n 1 | sed 's#.*/##' || true)
+  fi
+fi
+`, shellQuote(archivePath)))
+
 	for _, t := range targets {
 		destDirQ := shellQuote(t.DestDir)
 		safetyFileQ := shellQuote(path.Join(safetyDir, fmt.Sprintf("pre-restore-%d.tar.gz", t.Index)))
@@ -656,6 +681,8 @@ if [ "$IS_SNAPSHOT" -eq 1 ]; then
     d) IS_FILE=0 ;;
   esac
 elif [ -f %[6]s ] && [ ! -d %[6]s ]; then
+  IS_FILE=1
+elif [ "$N_DIR" -eq 0 ] && [ "$N_FILE" -eq 1 ] && [ -n "$MEMBER_BASE" ] && [ "$MEMBER_BASE" = "$(basename %[6]s)" ]; then
   IS_FILE=1
 fi
 
@@ -720,6 +747,7 @@ else
 fi
 `, destDirQ, shellQuote(archivePath), shellQuote(volPattern), bareExtract))
 	}
+	sb.WriteString("if [ -n \"$TAR_LIST\" ]; then rm -f \"$TAR_LIST\"; fi\n")
 	return sb.String()
 }
 
@@ -1269,33 +1297,36 @@ func (e *Engine) runBackupAppSnapshot(app *Application, opts BackupSnapshotOptio
 		tarPath = arch.StoragePath
 	}
 
-	res, err := execOnAgent(nil, hub, "volbk-"+arch.ID, volumeMultiBackupScript(pkgDir, tarPath, string(manifestJSON), items), volumeS3OpTimeout, 0, nil)
-	if err != nil {
-		e.failVolumeArchive(hub, arch, staging, err.Error())
+	// The package dir (manifest + per-volume symlinks) is only removed by the
+	// script's success path. A failed run leaves it behind — with dangling
+	// symlinks when a source has vanished — so every failure branch drops it.
+	failBackup := func(msg string, cause error) (*VolumeArchive, error) {
+		e.failVolumeArchive(hub, arch, staging, msg)
 		if isLocal {
 			e.cleanupHostPaths(hub, arch.StoragePath)
 		}
-		return arch, fmt.Errorf("备份执行失败: %v", err)
+		e.cleanupHostPaths(hub, pkgDir)
+		if cause != nil {
+			return arch, cause
+		}
+		return arch, fmt.Errorf("%s", msg)
+	}
+
+	res, err := execOnAgent(nil, hub, "volbk-"+arch.ID, volumeMultiBackupScript(pkgDir, tarPath, string(manifestJSON), items), volumeS3OpTimeout, 0, nil)
+	if err != nil {
+		return failBackup(err.Error(), fmt.Errorf("备份执行失败: %v", err))
 	}
 	if res.GetExitCode() != 0 {
 		msg := strings.TrimSpace(string(res.GetStderr()))
 		if msg == "" {
 			msg = fmt.Sprintf("备份失败 (exit %d)", res.GetExitCode())
 		}
-		e.failVolumeArchive(hub, arch, staging, msg)
-		if isLocal {
-			e.cleanupHostPaths(hub, arch.StoragePath)
-		}
-		return arch, fmt.Errorf("%s", msg)
+		return failBackup(msg, nil)
 	}
 
 	size, sha := parseVolumeArchiveMeta(res.GetStdout())
 	if err := validateVolumeArchiveMeta(size, sha); err != nil {
-		e.failVolumeArchive(hub, arch, staging, err.Error())
-		if isLocal {
-			e.cleanupHostPaths(hub, arch.StoragePath)
-		}
-		return arch, err
+		return failBackup(err.Error(), err)
 	}
 	arch.Size = size
 	arch.SHA256 = sha

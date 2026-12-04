@@ -41,6 +41,45 @@ func TestZstaticProvinceCode(t *testing.T) {
 	}
 }
 
+// IsMainlandLocation decides the Docker install path (domestic mirror set vs
+// the official script), so it must not mistake an overseas region or a
+// special administrative region for a mainland host — and a failed geo lookup
+// ("") must stay unknown rather than be silently classified as domestic.
+func TestIsMainlandLocation(t *testing.T) {
+	cases := map[string]bool{
+		"浙江省-杭州市":       true,
+		"浙江 杭州":         true,
+		"广东省深圳市":        true,
+		"新疆维吾尔自治区-乌鲁木齐": true,
+		"中国":            true,
+		"中国 北京":         true,
+		"中国大陆":          true,
+		// ip-api localizes the country but not the region name, so mainland
+		// hosts commonly report pinyin ("Zhejiang-杭州") instead.
+		"Zhejiang-杭州":       true,
+		"Zhejiang":           true,
+		"Inner Mongolia":     true,
+		"Guangxi Zhuang":     true,
+		"Xinjiang Uygur":     true,
+		"中国香港":          false,
+		"香港":            false,
+		"Hong Kong":      false,
+		"台湾":            false,
+		"":              false,
+		"   ":           false,
+		"Tokyo":         false,
+		"东京":            false,
+		"Singapore":     false,
+		"California":    false,
+		"Atlantis":      false,
+	}
+	for location, want := range cases {
+		if got := IsMainlandLocation(location); got != want {
+			t.Errorf("IsMainlandLocation(%q) = %v, want %v", location, got, want)
+		}
+	}
+}
+
 // DefaultProbeTargets builds one Zstatic node per carrier for the host's
 // province, falling back to Beijing for unknown locations.
 func TestDefaultProbeTargets(t *testing.T) {

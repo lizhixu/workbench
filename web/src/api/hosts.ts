@@ -327,14 +327,22 @@ export interface DockerInstallResult {
   stderr: string
 }
 
+// Which repository the installer should use:
+//   auto     — decide from the host's registered region (mainland → mirrors,
+//              overseas → official, unknown → mirrors then official)
+//   official — get.docker.com only（境外主机推荐：国内镜像对它必然是三次超时）
+//   mirror   — domestic docker-ce mirrors only（不能访问官方脚本的主机）
+export type DockerInstallSource = 'auto' | 'official' | 'mirror'
+
 // installDocker runs the server-side one-click Docker install script on the
 // host. The script is defined on the server, not sent by the client, so the
-// command that actually runs cannot be tampered with from the browser.
-// The timeout must exceed the server-side exec budget (600s): the script may
-// walk several docker-ce mirrors before the official fallback.
-export function installDocker(hostId: string) {
+// command that actually runs cannot be tampered with from the browser; the
+// client only picks one of the allowlisted sources.
+// The timeout must exceed the server-side exec budget (600s): the auto path
+// may still walk more than one repository before giving up.
+export function installDocker(hostId: string, source: DockerInstallSource = 'auto') {
   return unwrap<DockerInstallResult>(
-    http.post(`/hosts/${hostId}/docker/install-script`, {}, { timeout: 630000 }),
+    http.post(`/hosts/${hostId}/docker/install-script`, { source }, { timeout: 630000 }),
   )
 }
 

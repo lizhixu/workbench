@@ -7,6 +7,7 @@ import {
   NButton,
   NCheckbox,
   NDataTable,
+  NDropdown,
   NTabs,
   NTabPane,
   NTag,
@@ -29,6 +30,7 @@ import {
   TerminalOutline,
   ConstructOutline,
   AddOutline,
+  ChevronDownOutline,
   SpeedometerOutline,
 } from '@vicons/ionicons5'
 import {
@@ -40,6 +42,7 @@ import {
   dockerSetMirrors,
   getHost,
   installDocker,
+  type DockerInstallSource,
 } from '../../api/hosts'
 import { listApps, type AppEntity } from '../../api/apps'
 import TerminalPane from '../../components/host/TerminalPane.vue'
@@ -866,11 +869,30 @@ async function pullImage() {
   }
 }
 
+// 一键安装 Docker 的安装源由用户选：境外主机走国内镜像全是必然超时，
+// 境内主机又常常连不上 get.docker.com。默认 auto 按主机登记的地理位置
+// 选路（国内走镜像、国外走官方，判定不出才退回镜像→官方），也可指定只走某一条。
+const installSource = ref<DockerInstallSource>('auto')
+const installSourceOptions = [
+  { label: '自动（国内走镜像，国外走官方）', key: 'auto' },
+  { label: '官方源 get.docker.com（境外主机推荐）', key: 'official' },
+  { label: '国内镜像源（阿里云 / 华为云 / 清华）', key: 'mirror' },
+]
+const installSourceLabel = computed(
+  () => installSourceOptions.find((o) => o.key === installSource.value)?.label ?? '自动',
+)
+
+function pickInstallSource(key: string | number) {
+  installSource.value = String(key) as DockerInstallSource
+  showInstallModal.value = true
+  void startInstallDocker()
+}
+
 async function startInstallDocker() {
   installing.value = true
-  installOutput.value = '>>> 正在下发服务端内置的 Docker 一键安装脚本（优先使用国内 docker-ce 镜像源，全部不可用时回退官方脚本）...\n'
+  installOutput.value = `>>> 正在下发服务端内置的 Docker 一键安装脚本（安装源：${installSourceLabel.value}）...\n`
   try {
-    const res = await installDocker(hostId)
+    const res = await installDocker(hostId, installSource.value)
     if (res.ok) {
       installOutput.value += '\n>>> 安装执行完成！\n' + (res.stdout || '')
       message.success('Docker 安装完成，正在重新加载...')
@@ -1274,17 +1296,20 @@ onActivated(() => {
       class="docker-alert"
     >
       <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 4px">
-        <span v-if="canInstall">当前主机可能尚未安装 Docker 引擎或守护进程未启动。点击右侧按钮可通过自动化脚本一键安装配置 Docker 环境（国内镜像源优先，官方源兜底）。</span>
+        <span v-if="canInstall">当前主机可能尚未安装 Docker 引擎或守护进程未启动。点击右侧按钮可通过自动化脚本一键安装配置 Docker 环境（可选安装源：自动 / 官方源 / 国内镜像源，境外主机建议直接选官方源）。</span>
         <span v-else>当前主机可能尚未安装 Docker 引擎或守护进程未启动。安装需要管理员或运维角色，请联系管理员处理。</span>
-        <NButton
+        <NDropdown
           v-if="canInstall"
-          type="warning"
-          size="small"
-          @click="showInstallModal = true; startInstallDocker()"
+          trigger="click"
+          :options="installSourceOptions"
+          @select="pickInstallSource"
         >
-          <template #icon><NIcon :component="ConstructOutline" /></template>
-          一键安装 Docker
-        </NButton>
+          <NButton type="warning" size="small" :loading="installing">
+            <template #icon><NIcon :component="ConstructOutline" /></template>
+            一键安装 Docker
+            <NIcon :component="ChevronDownOutline" style="margin-left: 2px" />
+          </NButton>
+        </NDropdown>
       </div>
     </NAlert>
 
@@ -1315,14 +1340,17 @@ onActivated(() => {
                     <NCheckbox v-model:checked="showStopped" size="small" @update:checked="onShowStoppedChange">
                       显示已停止容器
                     </NCheckbox>
-                    <NButton
+                    <NDropdown
                       v-if="dockerNotInstalled && canInstall"
-                      size="small"
-                      type="warning"
-                      @click="showInstallModal = true; startInstallDocker()"
+                      trigger="click"
+                      :options="installSourceOptions"
+                      @select="pickInstallSource"
                     >
-                      一键安装 Docker
-                    </NButton>
+                      <NButton size="small" type="warning" :loading="installing">
+                        一键安装 Docker
+                        <NIcon :component="ChevronDownOutline" style="margin-left: 2px" />
+                      </NButton>
+                    </NDropdown>
                   </NSpace>
                 </NSpace>
                 <!-- 容器批量操作栏：仅 admin/operator 可见，有勾选时出现，执行期间按钮禁用、状态列逐台显示进度 -->

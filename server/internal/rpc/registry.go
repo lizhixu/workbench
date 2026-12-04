@@ -783,18 +783,62 @@ var zstaticProvinceSuffixes = []string{
 	"特别行政区", "壮族自治区", "回族自治区", "维吾尔自治区", "自治区", "省", "市",
 }
 
+// mainlandProvinceAliases maps the English/pinyin province names ip-api
+// returns when the translation has no entry for the region ("Zhejiang",
+// "Inner Mongolia") to the same Zstatic codes. The country name is already
+// localized ("中国"), but regionName is not, so a mainland host commonly
+// reports "Zhejiang-杭州" and must still count as domestic.
+var mainlandProvinceAliases = map[string]string{
+	"beijing": "bj", "tianjin": "tj", "shanghai": "sh", "chongqing": "cq",
+	"hebei": "he", "shanxi": "sx", "shaanxi": "sn", "liaoning": "ln",
+	"jilin": "jl", "heilongjiang": "hl", "jiangsu": "js", "zhejiang": "zj",
+	"anhui": "ah", "fujian": "fj", "jiangxi": "jx", "shandong": "sd",
+	"henan": "ha", "hubei": "hb", "hunan": "hn", "guangdong": "gd",
+	"hainan": "hi", "sichuan": "sc", "guizhou": "gz", "yunnan": "yn",
+	"gansu": "gs", "qinghai": "qh", "inner mongolia": "nm", "nei mongol": "nm",
+	"guangxi": "gx", "guangxi zhuang": "gx", "tibet": "xz", "xizang": "xz",
+	"ningxia": "nx", "ningxia hui": "nx", "xinjiang": "xj", "xinjiang uygur": "xj",
+}
+
+// mainlandProvinceSuffixesEN are trimmed from an English region name before
+// the alias lookup ("Inner Mongolia Autonomous Region").
+var mainlandProvinceSuffixesEN = []string{
+	" autonomous region", " province", " municipality", " sheng", " shi", " sar",
+}
+
+// mainlandRegionAlias resolves an English/pinyin region name to a Zstatic
+// province code, tolerating case and administrative suffixes.
+func mainlandRegionAlias(region string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(region))
+	if code, ok := mainlandProvinceAliases[s]; ok {
+		return code, true
+	}
+	for _, suffix := range mainlandProvinceSuffixesEN {
+		s = strings.TrimSuffix(s, suffix)
+	}
+	if code, ok := mainlandProvinceAliases[s]; ok {
+		return code, true
+	}
+	return "", false
+}
+
 // probeHostRe matches a DNS hostname label sequence (IPv6 literals are
 // accepted separately via net.ParseIP).
 var probeHostRe = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$`)
 
-// zstaticProvinceCode resolves the Zstatic province code from a host location
-// string such as "浙江省-杭州市", "浙江 杭州" or "黑龙江省". Unrecognized
-// (or empty) locations fall back to Beijing ("bj"), whose nodes are reachable
-// from every carrier.
-func zstaticProvinceCode(location string) string {
+// mainlandProvinceCode resolves the Zstatic province code from a host location
+// string such as "浙江省-杭州市", "浙江 杭州" or "黑龙江省". ok is false when the
+// string does not denote a mainland-China province — a foreign region ("Tokyo"),
+// a special administrative region ("香港") or text that is not a place at all.
+func mainlandProvinceCode(location string) (code string, ok bool) {
 	s := strings.TrimSpace(location)
 	if s == "" {
-		return "bj"
+		return "", false
+	}
+	// Multi-word English names ("Inner Mongolia") must be matched before the
+	// separator split below cuts them at the first space.
+	if code, ok := mainlandRegionAlias(s); ok {
+		return code, true
 	}
 	// Keep the leading province segment before any city separator.
 	for _, sep := range []string{"-", "–", " ", ",", "，", "/"} {
@@ -804,7 +848,7 @@ func zstaticProvinceCode(location string) string {
 		}
 	}
 	if code, ok := zstaticProvinceCodes[s]; ok {
-		return code
+		return code, true
 	}
 	// Strip administrative suffixes ("内蒙古自治区" → "内蒙古"), re-checking
 	// after each strip ("广西壮族自治区" keeps "广西").
@@ -818,7 +862,7 @@ func zstaticProvinceCode(location string) string {
 			}
 		}
 		if code, ok := zstaticProvinceCodes[s]; ok {
-			return code
+			return code, true
 		}
 		if !trimmed {
 			break
@@ -827,8 +871,51 @@ func zstaticProvinceCode(location string) string {
 	// Concatenated forms ("广东深圳", "浙江杭州"): match the leading name.
 	for name, code := range zstaticProvinceCodes {
 		if strings.HasPrefix(s, name) {
-			return code
+			return code, true
 		}
+	}
+	// English/pinyin forms ("Zhejiang", "Inner Mongolia"): ip-api localizes the
+	// country name but not the region name, so a mainland host usually arrives
+	// here as "Zhejiang-杭州" rather than "浙江省-杭州市".
+	if code, ok := mainlandRegionAlias(s); ok {
+		return code, true
+	}
+	return "", false
+}
+
+// IsMainlandLocation reports whether the registration location string denotes a
+// mainland-China host. The agent stores the ip-api region/city ("浙江省-杭州市")
+// and falls back to the localized country name ("中国") when the region is
+// empty, so both shapes are accepted. Hong Kong/Macao/Taiwan are deliberately
+// treated as non-mainland: they reach get.docker.com fine, so the domestic
+// mirror set is not the right first choice there.
+func IsMainlandLocation(location string) bool {
+	if _, ok := mainlandProvinceCode(location); ok {
+		return true
+	}
+	s := strings.TrimSpace(location)
+	for _, prefix := range []string{"中国大陆", "中国内地", "中国", "China", "Mainland China"} {
+		if !strings.HasPrefix(s, prefix) {
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimPrefix(s, prefix))
+		for _, region := range []string{"香港", "澳门", "澳門", "台湾", "臺灣", "Hong Kong", "Macau", "Macao", "Taiwan"} {
+			if strings.HasPrefix(rest, region) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// zstaticProvinceCode resolves the Zstatic province code from a host location
+// string such as "浙江省-杭州市", "浙江 杭州" or "黑龙江省". Unrecognized
+// (or empty) locations fall back to Beijing ("bj"), whose nodes are reachable
+// from every carrier.
+func zstaticProvinceCode(location string) string {
+	if code, ok := mainlandProvinceCode(location); ok {
+		return code
 	}
 	return "bj"
 }

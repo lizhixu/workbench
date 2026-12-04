@@ -4,7 +4,9 @@ package apps
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"watchman/proto/agentpb"
@@ -37,16 +39,111 @@ func (h *Handlers) getCatalog(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": Catalog})
 }
 
-// dockerInstallScript is the one-click Docker installer pushed to the agent.
+// dockerInstallSource is the install path the caller picked:
+//   - auto: decide from where the host actually is — mainland-China hosts use
+//     the domestic docker-ce mirrors (get.docker.com is routinely unreachable
+//     there), overseas hosts use the official convenience script (the three
+//     domestic mirrors are three guaranteed timeouts from there)
+//   - official: get.docker.com only
+//   - mirror: domestic docker-ce mirrors only, for hosts that must not reach
+//     get.docker.com
+//
+// The value comes from a fixed allowlist; the script text is still entirely
+// server-side, so a client can choose a path but can never inject commands.
+type dockerInstallSource string
+
+const (
+	dockerInstallSourceAuto     dockerInstallSource = "auto"
+	dockerInstallSourceOfficial dockerInstallSource = "official"
+	dockerInstallSourceMirror   dockerInstallSource = "mirror"
+)
+
+// dockerInstallRegion is where the host sits, as far as the panel can tell.
+// auto dispatches on it: mainland → mirrors, overseas → official, unknown →
+// the historic mirrors-then-official fallback (a host with no registration
+// geo data is more often a mainland box than an overseas one, and the official
+// script has never been the safer first bet there).
+type dockerInstallRegion string
+
+const (
+	dockerInstallRegionCN      dockerInstallRegion = "cn"
+	dockerInstallRegionIntl    dockerInstallRegion = "intl"
+	dockerInstallRegionUnknown dockerInstallRegion = "unknown"
+)
+
+// dockerInstallRegionOf classifies the registration location string the agent
+// stored ("浙江省-杭州市" inland, "Tokyo" overseas, "" when the geo lookup
+// failed). Only a recognized mainland province/country counts as domestic —
+// an unrecognized name is treated as overseas, because ip-api always answers
+// with a real region name and the mainland names are a closed set.
+func dockerInstallRegionOf(location string) dockerInstallRegion {
+	loc := strings.TrimSpace(location)
+	if loc == "" {
+		return dockerInstallRegionUnknown
+	}
+	if rpc.IsMainlandLocation(loc) {
+		return dockerInstallRegionCN
+	}
+	return dockerInstallRegionIntl
+}
+
+// parseDockerInstallSource normalizes the optional request value. An absent
+// value keeps the auto path, so older clients and direct API callers still get
+// the region-aware choice.
+func parseDockerInstallSource(raw string) (dockerInstallSource, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", string(dockerInstallSourceAuto):
+		return dockerInstallSourceAuto, nil
+	case string(dockerInstallSourceOfficial):
+		return dockerInstallSourceOfficial, nil
+	case string(dockerInstallSourceMirror):
+		return dockerInstallSourceMirror, nil
+	default:
+		return "", fmt.Errorf("安装源非法: %q（可选 auto / official / mirror）", raw)
+	}
+}
+
+// buildDockerInstallScript returns the installer with the chosen source and
+// the host region baked in. Only allowlisted keywords are substituted — never
+// caller text.
+func buildDockerInstallScript(src dockerInstallSource, region dockerInstallRegion) string {
+	if src == "" {
+		src = dockerInstallSourceAuto
+	}
+	if region == "" {
+		region = dockerInstallRegionUnknown
+	}
+	r := strings.NewReplacer(
+		"{{SOURCE}}", string(src),
+		"{{REGION}}", string(region),
+	)
+	return r.Replace(dockerInstallScriptTemplate)
+}
+
+// dockerInstallScript is the default (auto, unknown region) script, kept for
+// callers/tests that just want the unmodified installer text.
+var dockerInstallScript = buildDockerInstallScript(dockerInstallSourceAuto, dockerInstallRegionUnknown)
+
+// dockerInstallScriptTemplate is the one-click Docker installer pushed to the
+// agent. The source selector and the host region at the bottom are filled in
+// by buildDockerInstallScript.
 //
 // Domestic hosts frequently cannot even resolve get.docker.com (blocked or
-// hijacked DNS), so the official convenience script alone is not a usable
-// path there: the domestic docker-ce mirrors are tried first and the official
-// script is the last resort. The script always runs on the target host, never
-// in the browser, so the commands executed cannot be tampered with by clients.
-var dockerInstallScript = `#!/bin/sh
+// hijacked DNS); overseas hosts pay three guaranteed timeouts on the domestic
+// mirrors before the attempt that works. `auto` therefore dispatches on where
+// the host sits (decided by the panel from the registration geo data, not by
+// a hardcoded priority): mainland → mirrors, overseas → official, unknown →
+// the historic mirrors-then-official fallback. The script always runs on the
+// target host, never in the browser, so the commands executed cannot be
+// tampered with by clients.
+var dockerInstallScriptTemplate = `#!/bin/sh
 # Watchman one-click Docker installer.
 set -u
+
+# Server-substituted allowlisted values: auto | official | mirror, and the host
+# region cn | intl | unknown (only read by the auto path).
+DOCKER_INSTALL_SOURCE="{{SOURCE}}"
+DOCKER_INSTALL_REGION="{{REGION}}"
 
 if command -v docker >/dev/null 2>&1; then
     echo "Docker is already installed."
@@ -205,12 +302,8 @@ install_from_mirrors() {
     do
         log "trying docker-ce mirror: ${mirror}"
         case "$repo_distro" in
-            ubuntu|debian)
-                install_apt "$mirror" "$repo_distro" && { log "installed from ${mirror}"; return 0; }
-                ;;
-            *)
-                install_rpm "$mirror" "$repo_distro" && { log "installed from ${mirror}"; return 0; }
-                ;;
+            ubuntu|debian) install_apt "$mirror" "$repo_distro" && { log "installed from ${mirror}"; return 0; } ;;
+            *) install_rpm "$mirror" "$repo_distro" && { log "installed from ${mirror}"; return 0; } ;;
         esac
         log "mirror failed, trying the next one"
     done
@@ -228,16 +321,67 @@ install_from_official() {
     return 0
 }
 
-log "starting one-click Docker installation"
-if ! install_from_mirrors; then
-    log "all domestic mirrors were unusable, falling back to the official script"
-    if ! install_from_official; then
-        log "ERROR: Docker could not be installed."
-        log "Neither the docker-ce mirrors nor get.docker.com were reachable from this host."
-        log "Check the host DNS/proxy settings, or install Docker manually:"
-        log "  https://docs.docker.com/engine/install/"
-        exit 1
-    fi
+log "starting one-click Docker installation (source: ${DOCKER_INSTALL_SOURCE})"
+installed=0
+case "$DOCKER_INSTALL_SOURCE" in
+    official)
+        log "using the official convenience script only"
+        install_from_official && installed=1
+        ;;
+    mirror)
+        log "using the domestic docker-ce mirrors only"
+        install_from_mirrors && installed=1
+        ;;
+    *)
+        # auto: dispatch on where this host actually is, so neither side pays
+        # the other path's timeouts. Unknown region keeps the historic
+        # mirrors-then-official order.
+        case "$DOCKER_INSTALL_REGION" in
+            cn)
+                log "auto: mainland-China host, using the domestic docker-ce mirrors"
+                install_from_mirrors && installed=1
+                if [ "$installed" != "1" ]; then
+                    log "the domestic mirrors failed, falling back to the official script"
+                    install_from_official && installed=1
+                fi
+                ;;
+            intl)
+                log "auto: overseas host, using the official convenience script"
+                install_from_official && installed=1
+                if [ "$installed" != "1" ]; then
+                    log "the official script failed, falling back to the domestic mirrors"
+                    install_from_mirrors && installed=1
+                fi
+                ;;
+            *)
+                log "auto: host region unknown, trying the domestic mirrors first"
+                if install_from_mirrors; then
+                    installed=1
+                else
+                    log "all domestic mirrors were unusable, falling back to the official script"
+                    install_from_official && installed=1
+                fi
+                ;;
+        esac
+        ;;
+esac
+
+if [ "$installed" != "1" ]; then
+    log "ERROR: Docker could not be installed."
+    case "$DOCKER_INSTALL_SOURCE" in
+        official)
+            log "get.docker.com was unreachable from this host. Check DNS/proxy, or retry with the domestic mirror source."
+            ;;
+        mirror)
+            log "None of the docker-ce mirrors were reachable from this host. Retry with the official source (get.docker.com), or install Docker manually."
+            ;;
+        *)
+            log "Neither the docker-ce mirrors nor get.docker.com were usable from this host."
+            ;;
+    esac
+    log "Check the host DNS/proxy settings, or install Docker manually:"
+    log "  https://docs.docker.com/engine/install/"
+    exit 1
 fi
 
 start_docker
@@ -260,7 +404,23 @@ func (h *Handlers) installDockerScript(c *gin.Context) {
 		return
 	}
 
-	installScript := dockerInstallScript
+	// Body is optional so older clients (which post nothing) keep working.
+	var body struct {
+		Source string `json:"source"`
+	}
+	_ = c.ShouldBindJSON(&body)
+	source, err := parseDockerInstallSource(body.Source)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	// auto needs to know whether this host sits in mainland China; the
+	// registration geo data is the only region signal the panel owns.
+	location := ""
+	if agent := h.reg.GetAgent(hostID); agent != nil {
+		location = agent.Location
+	}
+	installScript := buildDockerInstallScript(source, dockerInstallRegionOf(location))
 
 	opID := "dk-inst-" + randomToken(4)
 	resultCh := make(chan *agentpb.ExecResult, 1)

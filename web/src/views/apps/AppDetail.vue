@@ -34,7 +34,7 @@ import {
   bindProxy, getCertCover, listCerts, unbindProxy,
   type CertCover, type Certificate, type ProxyBindDomain,
 } from '../../api/certs'
-import { dockerAll, installDocker, listHosts } from '../../api/hosts'
+import { dockerAll, installDocker, listHosts, type DockerInstallSource } from '../../api/hosts'
 import { listNetworkNodes } from '../../api/network'
 import {
   getGitHubAppStatus,
@@ -1429,6 +1429,18 @@ const installingDocker = ref(false)
 const dockerInstallOutput = ref('')
 const dockerInstallDone = ref<'success' | 'failed' | null>(null)
 const dockerLogRef = ref<HTMLPreElement | null>(null)
+// 安装源可选：境外主机走国内镜像只会连续超时，境内主机又常连不上官方脚本。
+// 默认 auto 按主机登记的地理位置选路（国内走镜像、国外走官方），失败后用户
+// 可直接换源重试。
+const dockerInstallSource = ref<DockerInstallSource>('auto')
+const dockerInstallSourceOptions = [
+  { label: '自动（国内走镜像，国外走官方）', value: 'auto' },
+  { label: '官方源 get.docker.com（境外主机推荐）', value: 'official' },
+  { label: '国内镜像源（阿里云 / 华为云 / 清华）', value: 'mirror' },
+]
+const dockerInstallSourceLabel = computed(
+  () => dockerInstallSourceOptions.find((o) => o.value === dockerInstallSource.value)?.label ?? '自动',
+)
 // 安装输出是一次性整段追加的，追加后跟到日志底部，否则用户看到的是
 // 几分钟前的开头几行，还得自己往下滚。
 watch(dockerInstallOutput, async () => {
@@ -1462,9 +1474,9 @@ async function startInstallDockerFromPrompt() {
   if (!app.value) return
   installingDocker.value = true
   dockerInstallDone.value = null
-  dockerInstallOutput.value = '>>> 正在下发服务端内置的 Docker 一键安装脚本（优先使用国内 docker-ce 镜像源，全部不可用时回退官方脚本）...\n'
+  dockerInstallOutput.value = `>>> 正在下发服务端内置的 Docker 一键安装脚本（安装源：${dockerInstallSourceLabel.value}）...\n`
   try {
-    const res = await installDocker(app.value.host_id)
+    const res = await installDocker(app.value.host_id, dockerInstallSource.value)
     if (res.ok) {
       dockerInstallDone.value = 'success'
       dockerInstallOutput.value += '\n>>> 安装执行完成！\n' + (res.stdout || '')
@@ -4812,9 +4824,17 @@ onUnmounted(() => {
           <p class="docker-install-lead">
             本次部署在前置检查就失败了：目标主机上没有 Docker，无法拉起任何容器。是否立即为该主机安装 Docker？
           </p>
-          <div class="docker-install-cmd"><code>国内 docker-ce 镜像源优先，get.docker.com 兜底</code></div>
+          <div class="docker-install-source">
+            <span class="docker-install-source-label">安装源</span>
+            <NSelect
+              v-model:value="dockerInstallSource"
+              :options="dockerInstallSourceOptions"
+              size="small"
+              style="width: 320px"
+            />
+          </div>
           <p class="docker-install-hint">
-            将执行服务端内置的一键安装脚本：依次尝试阿里云 / 华为云 / 清华源，全部不可用时回退官方脚本。依赖网络下载，通常需要 1~3 分钟。
+            将执行服务端内置的一键安装脚本，走所选安装源。境外主机选官方源可直接跳过国内镜像的三次必然超时；依赖网络下载，通常需要 1~3 分钟。
           </p>
         </template>
         <template v-else>
@@ -4829,8 +4849,17 @@ onUnmounted(() => {
             </template>
             <template v-else>
               <NTag type="error" size="small" :bordered="false">安装失败</NTag>
-              <span>请检查下方输出，或到主机详情 Docker 页签手动安装。</span>
+              <span>请检查下方输出，或换一个安装源重试（下方可选）。</span>
             </template>
+          </div>
+          <div v-if="dockerInstallDone === 'failed' && !installingDocker" class="docker-install-source">
+            <span class="docker-install-source-label">安装源</span>
+            <NSelect
+              v-model:value="dockerInstallSource"
+              :options="dockerInstallSourceOptions"
+              size="small"
+              style="width: 320px"
+            />
           </div>
           <pre ref="dockerLogRef" class="docker-install-log">{{ dockerInstallOutput }}</pre>
         </template>
@@ -5840,6 +5869,20 @@ onUnmounted(() => {
     color: #e2e8f0;
     white-space: nowrap;
   }
+}
+
+/* 安装源选择行：与上方说明、下方提示保持同一节奏 */
+.docker-install-source {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 10px;
+}
+
+.docker-install-source-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .docker-install-hint {

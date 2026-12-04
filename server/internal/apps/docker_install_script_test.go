@@ -7,38 +7,121 @@ import (
 
 // The one-click Docker installer must not depend on get.docker.com alone:
 // mainland-China hosts routinely cannot resolve that name, which turned the
-// button into a guaranteed failure. Pin the mirror-first ordering and the
-// official fallback so a future edit cannot silently regress it.
-func TestDockerInstallScriptMirrorFirst(t *testing.T) {
-	script := dockerInstallScript
+// button into a guaranteed failure. Keep all three mirrors and the official
+// script in the script, and make auto dispatch on the host's region instead of
+// a hardcoded priority (a fixed "mirrors first" order made every overseas
+// install wait through three guaranteed timeouts).
+func TestDockerInstallScriptAutoByRegion(t *testing.T) {
+	cn := buildDockerInstallScript(dockerInstallSourceAuto, dockerInstallRegionCN)
+	intl := buildDockerInstallScript(dockerInstallSourceAuto, dockerInstallRegionIntl)
+	unknown := dockerInstallScript
 
-	for _, mirror := range []string{
-		"https://mirrors.aliyun.com/docker-ce",
-		"https://mirrors.huaweicloud.com/docker-ce",
-		"https://mirrors.tuna.tsinghua.edu.cn/docker-ce",
-	} {
-		if !strings.Contains(script, mirror) {
-			t.Errorf("install script is missing the mirror %s", mirror)
+	for name, script := range map[string]string{"cn": cn, "intl": intl, "unknown": unknown} {
+		for _, mirror := range []string{
+			"https://mirrors.aliyun.com/docker-ce",
+			"https://mirrors.huaweicloud.com/docker-ce",
+			"https://mirrors.tuna.tsinghua.edu.cn/docker-ce",
+		} {
+			if !strings.Contains(script, mirror) {
+				t.Errorf("%s script is missing the mirror %s", name, mirror)
+			}
+		}
+		if !strings.Contains(script, "get.docker.com") {
+			t.Errorf("%s script lost the official fallback", name)
+		}
+		if !strings.Contains(script, `case "$DOCKER_INSTALL_REGION" in`) {
+			t.Errorf("%s script has no region dispatcher; auto must branch on where the host is", name)
+		}
+		if strings.Contains(script, "{{") {
+			t.Errorf("%s script has an unreplaced placeholder", name)
 		}
 	}
-	if !strings.Contains(script, "get.docker.com") {
-		t.Error("install script lost the official fallback")
+
+	if !strings.Contains(cn, `DOCKER_INSTALL_REGION="cn"`) {
+		t.Error("mainland script did not carry the cn region")
+	}
+	if !strings.Contains(intl, `DOCKER_INSTALL_REGION="intl"`) {
+		t.Error("overseas script did not carry the intl region")
+	}
+	if !strings.Contains(unknown, `DOCKER_INSTALL_REGION="unknown"`) {
+		t.Error("default script must leave the region unknown, not pretend to know it")
 	}
 
-	// The official script must only run after the mirrors failed, otherwise a
-	// domestic host still pays the DNS timeout first on every attempt.
-	mirrorIdx := strings.Index(script, "install_from_mirrors")
-	officialIdx := strings.Index(script, "install_from_official()")
-	if mirrorIdx < 0 || officialIdx < 0 {
-		t.Fatal("install script is missing the install_from_mirrors/install_from_official functions")
+	// Mainland goes straight to the mirror set; overseas goes straight to the
+	// official script. Neither may try the other path first.
+	cnBranch := cn[strings.Index(cn, "cn)\n"):]
+	cnBranch = cnBranch[:strings.Index(cnBranch, ";;")]
+	if strings.Index(cnBranch, "install_from_mirrors") > strings.Index(cnBranch, "install_from_official") {
+		t.Error("mainland hosts must try the domestic mirrors before the official script")
 	}
-	callMirrors := strings.Index(script, "if ! install_from_mirrors; then")
-	callOfficial := strings.Index(script, "if ! install_from_official; then")
-	if callMirrors < 0 || callOfficial < 0 {
-		t.Fatal("install script does not call the mirror path before the official path")
+	intlBranch := intl[strings.Index(intl, "intl)\n"):]
+	intlBranch = intlBranch[:strings.Index(intlBranch, ";;")]
+	if strings.Index(intlBranch, "install_from_official") > strings.Index(intlBranch, "install_from_mirrors") {
+		t.Error("overseas hosts must try the official script before the domestic mirrors")
 	}
-	if callMirrors > callOfficial {
-		t.Error("the official script is attempted before the domestic mirrors")
+	// Both paths still fall back to the other one when the chosen installer
+	// itself fails, otherwise a host with a stale geo record has no recovery.
+	if strings.Count(cn, "falling back to the official script") < 1 ||
+		strings.Count(intl, "falling back to the domestic mirrors") < 1 {
+		t.Error("auto must fall back across paths when the chosen one fails")
+	}
+}
+
+// The region decides the auto path, so the classification table is pinned:
+// only a recognized mainland province/country is domestic, everything else
+// (overseas region, SAR, empty geo lookup) is not.
+func TestDockerInstallRegionOf(t *testing.T) {
+	cases := map[string]dockerInstallRegion{
+		"浙江省-杭州市":       dockerInstallRegionCN,
+		"浙江 杭州":         dockerInstallRegionCN,
+		"Zhejiang-杭州":    dockerInstallRegionCN,
+		"Inner Mongolia": dockerInstallRegionCN,
+		"广东省深圳市":        dockerInstallRegionCN,
+		"中国":            dockerInstallRegionCN,
+		"中国大陆":          dockerInstallRegionCN,
+		"Tokyo":         dockerInstallRegionIntl,
+		"东京":            dockerInstallRegionIntl,
+		"Singapore":     dockerInstallRegionIntl,
+		"香港":            dockerInstallRegionIntl,
+		"中国香港":          dockerInstallRegionIntl,
+		"":              dockerInstallRegionUnknown,
+		"   ":           dockerInstallRegionUnknown,
+	}
+	for location, want := range cases {
+		if got := dockerInstallRegionOf(location); got != want {
+			t.Errorf("dockerInstallRegionOf(%q) = %q, want %q", location, got, want)
+		}
+	}
+}
+
+// The caller picks the install path; the substitution must stay a keyword and
+// never become caller text spliced into the script.
+func TestDockerInstallScriptSourceSelection(t *testing.T) {
+	if !strings.Contains(dockerInstallScript, `DOCKER_INSTALL_SOURCE="auto"`) {
+		t.Error("default script must default to the auto source")
+	}
+	if !strings.Contains(dockerInstallScript, `case "$DOCKER_INSTALL_SOURCE" in`) {
+		t.Fatal("install script has no source dispatcher")
+	}
+	officialScript := buildDockerInstallScript(dockerInstallSourceOfficial, dockerInstallRegionUnknown)
+	if !strings.Contains(officialScript, `DOCKER_INSTALL_SOURCE="official"`) {
+		t.Error("official source was not substituted into the script")
+	}
+	if strings.Contains(officialScript, "{{SOURCE}}") || strings.Contains(officialScript, "{{REGION}}") {
+		t.Error("placeholder was left unreplaced")
+	}
+	mirrorScript := buildDockerInstallScript(dockerInstallSourceMirror, dockerInstallRegionUnknown)
+	if !strings.Contains(mirrorScript, `DOCKER_INSTALL_SOURCE="mirror"`) {
+		t.Error("mirror source was not substituted into the script")
+	}
+
+	for _, raw := range []string{"", "auto", "AUTO", " official ", "mirror"} {
+		if _, err := parseDockerInstallSource(raw); err != nil {
+			t.Errorf("parseDockerInstallSource(%q) = %v, want it accepted", raw, err)
+		}
+	}
+	if _, err := parseDockerInstallSource("aliyun"); err == nil {
+		t.Error("unknown install source must be rejected instead of silently falling back")
 	}
 }
 

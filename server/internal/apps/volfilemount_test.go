@@ -189,10 +189,32 @@ func TestVolumeMultiRestoreScriptFileTargetBareTar(t *testing.T) {
 	if err := os.WriteFile(arch, writeTestTar(t, map[string]string{"app.toml": "new = 1\n"}), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// A flat archive (single root-level member) restores with Strip 0:
+	// the scan only ever emits Strip > 0 for a single top-level
+	// directory (see restoreStripComponents). GNU tar silently drops
+	// members with fewer components than --strip-components (exit 0),
+	// so Strip 1 here would delete the only member and the restore
+	// would see 0 files.
 	script := volumeMultiRestoreScript(arch, filepath.Join(dir, "safety"), true,
-		[]RestoreTarget{{Index: 0, DestDir: dest, Spec: dest + ":/app/app.toml", Strip: 1, DestIsFile: true}})
+		[]RestoreTarget{{Index: 0, DestDir: dest, Spec: dest + ":/app/app.toml", Strip: 0, DestIsFile: true}})
 	if out, err := exec.Command("sh", "-c", script).CombinedOutput(); err != nil {
 		t.Fatalf("bare-tar file restore failed: %v\n%s", err, out)
+	}
+	if got, err := os.ReadFile(dest); err != nil || string(got) != "new = 1\n" {
+		t.Fatalf("restored bytes = %q, err = %v", got, err)
+	}
+
+	// A wrapper directory is the real Strip 1 case for a file target:
+	// the scan strips one component only when the archive has exactly
+	// one top-level directory.
+	wrap := filepath.Join(dir, "wrap.tar")
+	if err := os.WriteFile(wrap, writeTestTar(t, map[string]string{"conf/app.toml": "new = 1\n"}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script = volumeMultiRestoreScript(wrap, filepath.Join(dir, "safety"), true,
+		[]RestoreTarget{{Index: 0, DestDir: dest, Spec: dest + ":/app/app.toml", Strip: 1, DestIsFile: true}})
+	if out, err := exec.Command("sh", "-c", script).CombinedOutput(); err != nil {
+		t.Fatalf("wrapped-tar file restore failed: %v\n%s", err, out)
 	}
 	if got, err := os.ReadFile(dest); err != nil || string(got) != "new = 1\n" {
 		t.Fatalf("restored bytes = %q, err = %v", got, err)

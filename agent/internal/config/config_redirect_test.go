@@ -72,7 +72,7 @@ func TestRedirectStateRoundTrip(t *testing.T) {
 	if !reloaded.RedirectCoolingDown("203.0.113.10:9090", now) {
 		t.Fatalf("failed target should be in cooldown")
 	}
-	if reloaded.RedirectCoolingDown("35.212.206.46:9090", now) {
+	if reloaded.RedirectCoolingDown("203.0.113.46:9090", now) {
 		t.Fatalf("different target should not be in cooldown")
 	}
 	// After the cooldown the failure clears itself from reports.
@@ -158,7 +158,7 @@ func TestSyncAgentConf(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat agent.conf: %v", err)
 	}
-	if err := cfg.SyncAgentConf("35.212.206.46:9090"); err != nil {
+	if err := cfg.SyncAgentConf("203.0.113.46:9090"); err != nil {
 		t.Fatalf("SyncAgentConf: %v", err)
 	}
 	if infoAfter, err := os.Stat(confPath); err != nil || infoAfter.Mode().Perm() != infoBefore.Mode().Perm() {

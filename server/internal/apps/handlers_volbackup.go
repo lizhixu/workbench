@@ -903,7 +903,7 @@ func (h *AppHandlers) commitVolumeUploadRestore(c *gin.Context) {
 						out = VolumeItemArchive{
 							VolumeSpec: ch.Spec, VolumeType: ch.VolumeType,
 							HostPath: ch.HostPath, ContainerPath: ch.ContainerPath,
-							Service: it.Service,
+							Service: it.Service, IsFile: it.IsFile || ch.IsFile,
 						}
 						break
 					}
@@ -920,6 +920,7 @@ func (h *AppHandlers) commitVolumeUploadRestore(c *gin.Context) {
 			arch.VolumeSpec = p.chosen[0].Spec
 			arch.HostPath = p.chosen[0].HostPath
 			arch.ContainerPath = p.chosen[0].ContainerPath
+			arch.HostPathIsFile = p.chosen[0].IsFile
 			// Carry the scan's bare-tar layout verdict onto the record so
 			// the restore unpacks the wrapper instead of nesting it.
 			arch.StripComponents = sc.StripBySpec[p.chosen[0].Spec]

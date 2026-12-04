@@ -274,6 +274,8 @@ export interface DiscoveredVolume {
   container_path: string
   service?: string
   read_only?: boolean
+  /** 宿主路径形态："dir" 目录 | "file" 单文件；空 = 未探测 */
+  source_kind?: 'dir' | 'file' | ''
 }
 
 /** 归档内单个卷元数据 */
@@ -283,6 +285,8 @@ export interface VolumeItemArchive {
   host_path?: string
   container_path?: string
   service?: string
+  /** 单文件 bind 挂载（如 /host/app.toml:/app/app.toml） */
+  is_file?: boolean
   size?: number
   sha256?: string
 }

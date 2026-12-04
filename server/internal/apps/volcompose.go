@@ -12,16 +12,28 @@ import (
 	"watchman/server/internal/rpc"
 )
 
+// Source kinds of a bind mount's host path. A bind source is not necessarily a
+// directory: single-file mounts (`/etc/app/app.toml:/app/app.toml`) are legal
+// and common (config files, certs, sqlite files). Every consumer that creates,
+// archives or wipes the host path must honor the kind — treating a file as a
+// directory either fails the operation or, worse, plants a directory at the
+// config file's path so the container mounts a directory over it.
+const (
+	VolumeSourceDir  = "dir"  // host path is a directory
+	VolumeSourceFile = "file" // host path is a regular file
+)
+
 // DiscoveredVolume represents an active volume mount discovered from an
 // application (either declared on a single-container app or inspected from
 // a Docker Compose project).
 type DiscoveredVolume struct {
-	VolumeSpec    string `json:"volume_spec"`       // e.g. /host:/container or volname:/container
-	VolumeType    string `json:"volume_type"`       // "bind" | "volume"
-	HostPath      string `json:"host_path"`         // resolved host directory or volume mountpoint
-	ContainerPath string `json:"container_path"`    // mount path inside container
-	Service       string `json:"service,omitempty"` // compose service name when applicable
-	ReadOnly      bool   `json:"read_only"`         // read-only flag (:ro)
+	VolumeSpec    string `json:"volume_spec"`           // e.g. /host:/container or volname:/container
+	VolumeType    string `json:"volume_type"`           // "bind" | "volume"
+	HostPath      string `json:"host_path"`             // resolved host path or volume mountpoint
+	ContainerPath string `json:"container_path"`        // mount path inside container
+	Service       string `json:"service,omitempty"`     // compose service name when applicable
+	ReadOnly      bool   `json:"read_only"`             // read-only flag (:ro)
+	SourceKind    string `json:"source_kind,omitempty"` // "dir" | "file"; empty = not probed
 }
 
 // isComposeApp reports whether an application is managed by Docker Compose.
@@ -71,13 +83,19 @@ docker volume ls --filter "label=com.docker.compose.project=$PROJECT" --format '
   echo "NAMED_VOL|$vname|$mp"
 done
 
-# 2. Inspect containers and their mounts belonging to the compose project
+# 2. Inspect containers and their mounts belonging to the compose project.
+#    The host path's kind is probed here: a bind source may be a single file
+#    (config/cert/sqlite mount), and the restore path must never mkdir it.
 docker ps -a --filter "label=com.docker.compose.project=$PROJECT" --format '{{.ID}}' 2>/dev/null | while read -r cid; do
   [ -z "$cid" ] && continue
   svc=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' "$cid" 2>/dev/null || true)
-  docker inspect --format '{{range .Mounts}}{{println .Type "|" .Name "|" .Source "|" .Destination "|" .RW}}{{end}}' "$cid" 2>/dev/null | while IFS='|' read -r mtype mname msrc mdst mrw; do
+  docker inspect --format '{{range .Mounts}}{{println (printf "%%s|%%s|%%s|%%s|%%v" .Type .Name .Source .Destination .RW)}}{{end}}' "$cid" 2>/dev/null | while IFS='|' read -r mtype mname msrc mdst mrw; do
     [ -z "$mdst" ] && continue
-    echo "CONTAINER_MOUNT|$svc|$mtype|$mname|$msrc|$mdst|$mrw"
+    kind=-
+    if [ -n "$msrc" ]; then
+      if [ -d "$msrc" ]; then kind=d; elif [ -f "$msrc" ]; then kind=f; fi
+    fi
+    echo "CONTAINER_MOUNT|$svc|$mtype|$mname|$msrc|$mdst|$mrw|$kind"
   done
 done`, shellQuote(project))
 }
@@ -450,6 +468,17 @@ func parseComposeDiscoverOutput(stdout []byte) []DiscoveredVolume {
 			msrc := strings.TrimSpace(parts[4])
 			mdst := strings.TrimSpace(parts[5])
 			mrw := strings.TrimSpace(parts[6])
+			// Optional 8th field: d = directory, f = regular file, - = unknown
+			// (older agents emit no field at all, which is the same as unknown).
+			sourceKind := ""
+			if len(parts) >= 8 {
+				switch strings.TrimSpace(parts[7]) {
+				case "d":
+					sourceKind = VolumeSourceDir
+				case "f":
+					sourceKind = VolumeSourceFile
+				}
+			}
 
 			if isIgnoredInternalMount(mdst) {
 				continue
@@ -495,6 +524,12 @@ func parseComposeDiscoverOutput(stdout []byte) []DiscoveredVolume {
 			}
 			seen[key] = true
 
+			// Only a bind source can be a file; a named volume's mountpoint is
+			// always a directory, so it carries no file/dir verdict.
+			if volType != "bind" {
+				sourceKind = ""
+			}
+
 			out = append(out, DiscoveredVolume{
 				VolumeSpec:    spec,
 				VolumeType:    volType,
@@ -502,6 +537,7 @@ func parseComposeDiscoverOutput(stdout []byte) []DiscoveredVolume {
 				ContainerPath: mdst,
 				Service:       svc,
 				ReadOnly:      isRO,
+				SourceKind:    sourceKind,
 			})
 		}
 	}
@@ -552,9 +588,13 @@ func (e *Engine) DiscoverAppVolumes(app *Application) ([]DiscoveredVolume, error
 		return disc, nil
 	}
 
-	// Single-container app
+	// Single-container app. Bind sources are probed once (dir vs file): the
+	// declared spec alone cannot tell a config file from a data directory,
+	// and every downstream step (archive, clean wipe, "打开文件夹") depends
+	// on it.
+	bindKinds := probeVolumeSourceKinds(hub, app)
 	var out []DiscoveredVolume
-	for _, spec := range app.Volumes {
+	for i, spec := range app.Volumes {
 		src, dst, mode, ok := parseVolumeSpec(spec)
 		if !ok {
 			continue
@@ -572,15 +612,96 @@ func (e *Engine) DiscoverAppVolumes(app *Application) ([]DiscoveredVolume, error
 				}
 			}
 		}
+		kind := ""
+		if volType == "bind" {
+			kind = bindKinds[i]
+		}
 		out = append(out, DiscoveredVolume{
 			VolumeSpec:    spec,
 			VolumeType:    volType,
 			HostPath:      hostDir,
 			ContainerPath: dst,
 			ReadOnly:      mode == "ro",
+			SourceKind:    kind,
 		})
 	}
 	return out, nil
+}
+
+// volumeSourceKindsScript prints one "<index>|<dir|file|->" line per source.
+// Index-keyed so a path containing "|" or spaces cannot shift the parse.
+func volumeSourceKindsScript(sources []string) string {
+	var sb strings.Builder
+	sb.WriteString("set +e\n")
+	for i, src := range sources {
+		sb.WriteString(fmt.Sprintf(`p=%s
+if [ -d "$p" ]; then echo "%d|dir"
+elif [ -f "$p" ]; then echo "%d|file"
+else echo "%d|-"
+fi
+`, shellQuote(src), i, i, i))
+	}
+	return sb.String()
+}
+
+func parseVolumeSourceKinds(stdout []byte) map[int]string {
+	out := make(map[int]string)
+	for _, line := range strings.Split(string(stdout), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		rawIdx, rawKind, ok := strings.Cut(line, "|")
+		if !ok {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(rawIdx))
+		if err != nil {
+			continue
+		}
+		switch strings.TrimSpace(rawKind) {
+		case "dir":
+			out[n] = VolumeSourceDir
+		case "file":
+			out[n] = VolumeSourceFile
+		}
+	}
+	return out
+}
+
+// probeVolumeSourceKinds classifies every parseable bind source of a
+// single-container app in one agent round trip. The returned map is keyed by
+// the source's index in app.Volumes. A probe failure degrades to "unknown"
+// (empty map) — it must never fail the volume listing itself.
+func probeVolumeSourceKinds(hub *rpc.Hub, app *Application) map[int]string {
+	if hub == nil || app == nil {
+		return nil
+	}
+	var sources []string
+	var positions []int
+	for i, spec := range app.Volumes {
+		src, _, _, ok := parseVolumeSpec(spec)
+		if !ok || !volumeIsBindMount(src) {
+			continue
+		}
+		sources = append(sources, src)
+		positions = append(positions, i)
+	}
+	if len(sources) == 0 {
+		return nil
+	}
+	res, err := execOnAgent(nil, hub, "volkind-"+randomToken(4), volumeSourceKindsScript(sources), 15, deployStallSec, nil)
+	if err != nil || res.GetExitCode() != 0 {
+		return nil
+	}
+	parsed := parseVolumeSourceKinds(res.GetStdout())
+	out := make(map[int]string, len(parsed))
+	for local, kind := range parsed {
+		if local >= 0 && local < len(positions) {
+			out[positions[local]] = kind
+		}
+	}
+	return out
 }
 
 // ---- Application Container Lifecycle Control ----

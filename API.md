@@ -251,7 +251,7 @@ Body `{domains: [{domain, cert_id?, https?, force_https?}], mode: local|gateway,
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/apps/:id/volumes` | 应用当前挂载卷清单。单容器取声明卷并补挂载点，Compose 取 Agent 在线动态发现；动态发现失败且静态解析无结果时返回错误而非空列表；只读 |
+| GET | `/apps/:id/volumes` | 应用当前挂载卷清单。单容器取声明卷并补挂载点，Compose 取 Agent 在线动态发现；动态发现失败且静态解析无结果时返回错误而非空列表；每条含 `source_kind`（`dir` 目录 / `file` 单文件 bind / 空=未探测），供前端区分「宿主机目录 / 宿主机文件」；只读 |
 | GET | `/apps/:id/volume-backups?volume=&offset=&page_size=` | 挂载卷备份归档列表（登录即可；含 `last_restore_at` / `status` / `error` 与 `s3:{ready, target_id, target_name, bucket}` 去向块） |
 | POST | `/apps/:id/volume-backups` | 备份挂载卷。202 异步；见下 |
 | GET | `/apps/:id/volume-backups/:archiveID/download` | 下载归档（只读、免审计；仅 success，302 到 15 分钟预签名 S3 GET，目标已删除 410） |

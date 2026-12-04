@@ -1584,6 +1584,8 @@ interface ParsedVolume {
   dst: string
   mode: string
   bind: boolean
+  // 宿主路径形态：目录 / 单文件（如 clewdr.toml 这类配置挂载）/ 未探测
+  kind: 'dir' | 'file' | ''
   service?: string
 }
 
@@ -1605,6 +1607,7 @@ const parsedVolumes = computed<ParsedVolume[]>(() => {
       dst: v.container_path,
       mode: v.read_only ? 'ro' : '',
       bind: v.volume_type === 'bind',
+      kind: v.source_kind === 'dir' || v.source_kind === 'file' ? v.source_kind : '',
       service: v.service,
     }))
   }
@@ -1618,7 +1621,7 @@ const parsedVolumes = computed<ParsedVolume[]>(() => {
     const dst = body.length >= 2 ? body[body.length - 1] : ''
     const src = body.slice(0, Math.max(body.length - 1, 1)).join(':')
     if (!src || !dst.startsWith('/')) continue
-    out.push({ spec, src, dst, mode, bind: src.startsWith('/') || /^[A-Za-z]:[\\/]/.test(src) })
+    out.push({ spec, src, dst, mode, kind: '', bind: src.startsWith('/') || /^[A-Za-z]:[\\/]/.test(src) })
   }
   return out
 })
@@ -2423,7 +2426,16 @@ const volumeColumns = computed<DataTableColumns<ParsedVolume>>(() => {
       render: (r) => h(
         NTag,
         { size: 'small', bordered: false, type: r.bind ? 'info' : 'success' },
-        { default: () => (r.bind ? '宿主机目录' : 'Docker 具名卷') },
+        {
+          default: () => {
+            if (!r.bind) return 'Docker 具名卷'
+            // bind 源可能是单文件（配置/证书挂载），一律写「宿主机目录」
+            // 会让人以为平台把文件当成目录处理；未探测到时只报路径。
+            if (r.kind === 'file') return '宿主机文件'
+            if (r.kind === 'dir') return '宿主机目录'
+            return '宿主机路径'
+          },
+        },
       ),
     },
     {
@@ -2453,7 +2465,9 @@ const volumeColumns = computed<DataTableColumns<ParsedVolume>>(() => {
           { size: 'small', disabled: !openable, onClick: () => openVolumeInFiles(r) },
           {
             icon: () => h(NIcon, { component: FolderOpenOutline }),
-            default: () => '打开文件夹',
+            // 单文件挂载没有「文件夹」可开，进它所在的目录（文件管理页
+            // 收到文件路径时本来就会落到父目录，这里只把按钮文案说准）。
+            default: () => (r.kind === 'file' ? '打开所在目录' : '打开文件夹'),
           },
         )
         if (openable) return btn

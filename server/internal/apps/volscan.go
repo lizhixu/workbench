@@ -71,6 +71,9 @@ type volumeScanCandidate struct {
 	HostPath      string // bind source path; empty for named volumes until commit resolves them
 	Service       string
 	VolumeType    string
+	// IsFile marks a single-file bind source; the restore writes the file's
+	// bytes back instead of unpacking into a directory at that path.
+	IsFile bool
 }
 
 // tarScanResult is what reading one staged archive yielded.
@@ -266,12 +269,22 @@ func volumeScanCandidates(h *AppHandlers, app *Application) ([]volumeScanCandida
 			cands = append(cands, volumeScanCandidate{
 				Spec: d.VolumeSpec, ContainerPath: d.ContainerPath,
 				HostPath: d.HostPath, Service: d.Service, VolumeType: d.VolumeType,
+				IsFile: d.SourceKind == VolumeSourceFile,
 			})
 		}
 		return cands, nil
 	}
+	// Declared volumes carry no host-path kind; probe it once so a file bind
+	// is restored as a file rather than unpacked into a directory planted at
+	// the file's path.
+	var kinds map[int]string
+	if h.engine != nil {
+		if hub := h.engine.volumeHub(app); hub != nil {
+			kinds = probeVolumeSourceKinds(hub, app)
+		}
+	}
 	cands := make([]volumeScanCandidate, 0, len(app.Volumes))
-	for _, v := range app.Volumes {
+	for i, v := range app.Volumes {
 		spec := strings.TrimSpace(v)
 		if spec == "" {
 			continue
@@ -282,10 +295,15 @@ func volumeScanCandidates(h *AppHandlers, app *Application) ([]volumeScanCandida
 		}
 		host := ""
 		vType := "volume"
+		isFile := false
 		if volumeIsBindMount(src) {
 			host, vType = src, "bind"
+			isFile = kinds[i] == VolumeSourceFile
 		}
-		cands = append(cands, volumeScanCandidate{Spec: spec, ContainerPath: dst, HostPath: host, VolumeType: vType})
+		cands = append(cands, volumeScanCandidate{
+			Spec: spec, ContainerPath: dst, HostPath: host,
+			VolumeType: vType, IsFile: isFile,
+		})
 	}
 	return cands, nil
 }

@@ -126,11 +126,16 @@ const (
 type VolumeItemArchive struct {
 	VolumeSpec    string `json:"volume_spec"`       // e.g. /host:/container[:ro] or named:/container
 	VolumeType    string `json:"volume_type"`       // "bind" | "volume"
-	HostPath      string `json:"host_path"`         // resolved host dir or volume mountpoint
+	HostPath      string `json:"host_path"`         // resolved host path or volume mountpoint
 	ContainerPath string `json:"container_path"`    // path inside the container
 	Service       string `json:"service,omitempty"` // compose service name when applicable
-	Size          int64  `json:"size,omitempty"`    // extracted volume size in bytes
-	SHA256        string `json:"sha256,omitempty"`
+	// IsFile marks a bind source that is a regular file rather than a
+	// directory (`/host/app.toml:/app/app.toml`). Restore must write the
+	// file's bytes back to that exact path instead of mkdir-ing a directory
+	// there and unpacking into it.
+	IsFile bool   `json:"is_file,omitempty"`
+	Size   int64  `json:"size,omitempty"` // extracted volume size in bytes
+	SHA256 string `json:"sha256,omitempty"`
 }
 
 // VolumeArchive is one tar.gz backup of an application volume or entire app snapshot.
@@ -142,6 +147,10 @@ type VolumeArchive struct {
 	VolumeSpec    string `json:"volume_spec"`    // original "host:container[:ro]" spec, or "ALL" for multi-volume snapshot
 	HostPath      string `json:"host_path"`      // resolved data dir (bind path or volume mountpoint)
 	ContainerPath string `json:"container_path"` // path inside the container
+	// HostPathIsFile records a single-file bind source on records that carry
+	// no per-volume items (legacy single-volume archives and upload-restore
+	// records). Multi-volume snapshots express the same fact per item.
+	HostPathIsFile bool `json:"host_path_is_file,omitempty"`
 	// Volumes contains the detailed volume items in this archive (supports multi-volume snapshots).
 	Volumes []VolumeItemArchive `json:"volumes,omitempty"`
 	// ConsistencyMode records the mode used ("online" | "pause" | "stop").
@@ -272,6 +281,7 @@ func NewVolumeStore(dataDir string, log *slog.Logger) (*VolumeStore, error) {
 					VolumeType:    vType,
 					HostPath:      a.HostPath,
 					ContainerPath: a.ContainerPath,
+					IsFile:        a.HostPathIsFile,
 					Size:          a.Size,
 					SHA256:        a.SHA256,
 				},
@@ -574,6 +584,11 @@ type RestoreTarget struct {
 	// Strip is how many leading path components a bare-tar unpack removes
 	// (0 = direct extract). Snapshots ignore it.
 	Strip int `json:"strip,omitempty"`
+	// DestIsFile marks a single-file bind mount: the destination is the file
+	// itself, so the unpack writes its bytes back instead of mkdir-ing a
+	// directory there. A snapshot archive overrides this hint with the real
+	// tar member type; a bare tar falls back to it (and to a live `-f` test).
+	DestIsFile bool `json:"dest_is_file,omitempty"`
 }
 
 // volumeMultiRestoreScript generates the agent shell script to unpack one or more volumes
@@ -601,14 +616,12 @@ fi
 	for _, t := range targets {
 		destDirQ := shellQuote(t.DestDir)
 		safetyFileQ := shellQuote(path.Join(safetyDir, fmt.Sprintf("pre-restore-%d.tar.gz", t.Index)))
-		sb.WriteString(fmt.Sprintf("\n# Restore target: %s (index %d)\n", t.Spec, t.Index))
-		sb.WriteString(fmt.Sprintf("mkdir -p %s\n", destDirQ))
-		// Safety copy of current contents before overwrite
-		sb.WriteString(fmt.Sprintf("tar -C %s -czf %s . 2>/dev/null || true\n", destDirQ, safetyFileQ))
-		if cleanRestore {
-			// Wipe child entries while keeping root directory and its inode intact
-			sb.WriteString(fmt.Sprintf("find %s -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || rm -rf %s/* %s/.[!.]* 2>/dev/null || true\n",
-				destDirQ, destDirQ, destDirQ))
+		// A file destination keeps only the pre-restore bytes, not a tar: the
+		// single file is its own (much cheaper) safety copy.
+		fileSafetyQ := shellQuote(path.Join(safetyDir, fmt.Sprintf("pre-restore-%d.orig", t.Index)))
+		wantFile := "0"
+		if t.DestIsFile {
+			wantFile = "1"
 		}
 		volPattern := fmt.Sprintf("volumes/vol_%d", t.Index)
 		bareExtract := fmt.Sprintf("tar -C %s -xf %s", destDirQ, shellQuote(archivePath))
@@ -621,10 +634,89 @@ fi
 			// or mixed tar keeps the direct extract below.
 			bareExtract = fmt.Sprintf("tar -C %s -xf %s --strip-components=%d", destDirQ, shellQuote(archivePath), t.Strip)
 		}
-		sb.WriteString(fmt.Sprintf(`if [ "$IS_SNAPSHOT" -eq 1 ]; then
-  tar -C %s -xf %s --strip-components=2 %s
+		bareExtractFile := fmt.Sprintf("tar -xf %s -C \"$TMPD\"", shellQuote(archivePath))
+		if t.Strip > 0 {
+			bareExtractFile = fmt.Sprintf("tar -xf %s -C \"$TMPD\" --strip-components=%d", shellQuote(archivePath), t.Strip)
+		}
+		// Whether the target is a file or a directory is decided before any
+		// filesystem mutation:
+		//   1. a snapshot archive knows its member type (-tvf first column),
+		//   2. a bare tar trusts the record's hint,
+		//   3. an existing file at the destination is authoritative either way.
+		// Treating a file path as a directory used to mkdir a directory at the
+		// config file's location (docker then mounts that directory over the
+		// container's config file) or fail outright on "File exists".
+		sb.WriteString(fmt.Sprintf(`
+# Restore target: %[1]s (index %[2]d)
+IS_FILE=%[3]s
+if [ "$IS_SNAPSHOT" -eq 1 ]; then
+  MTYPE=$(tar -tvf %[4]s %[5]s 2>/dev/null | awk 'NR==1{print substr($1,1,1)}')
+  case "$MTYPE" in
+    -) IS_FILE=1 ;;
+    d) IS_FILE=0 ;;
+  esac
+elif [ -f %[6]s ] && [ ! -d %[6]s ]; then
+  IS_FILE=1
+fi
+
+if [ "$IS_FILE" -eq 1 ]; then
+  # 单文件 bind 挂载：只重建父目录，内容写回文件本身，绝不 mkdir 该文件的路径。
+  mkdir -p "$(dirname %[6]s)"
+  if [ -d %[6]s ]; then
+`, t.Spec, t.Index, wantFile, shellQuote(archivePath), shellQuote(volPattern), destDirQ))
+		if cleanRestore {
+			// A kind flip (directory mount replaced by a file mount) leaves a
+			// directory where the file must go; clean restore may remove it,
+			// a preserving restore must refuse rather than dump a file into it.
+			sb.WriteString(fmt.Sprintf("    rm -rf %s\n", destDirQ))
+		} else {
+			sb.WriteString(fmt.Sprintf("    echo %s >&2; exit 1\n", shellQuote("目标路径当前是目录，无法按单文件挂载恢复: "+t.DestDir)))
+		}
+		sb.WriteString(fmt.Sprintf(`  fi
+  if [ -f %[1]s ]; then cp -p %[1]s %[2]s 2>/dev/null || true; fi
+  TMPD=%[3]s/.restore-%[4]d-$$
+  rm -rf "$TMPD"
+  mkdir -p "$TMPD"
+  if [ "$IS_SNAPSHOT" -eq 1 ]; then
+    tar -xf %[5]s -C "$TMPD" %[6]s
+    SRC="$TMPD/%[6]s"
+  else
+    %[7]s
+    COUNT=$(find "$TMPD" -type f | wc -l | tr -d ' ')
+    if [ "$COUNT" -ne 1 ]; then
+      echo "归档包含 $COUNT 个文件，无法恢复到单文件挂载 %[1]s" >&2
+      rm -rf "$TMPD"
+      exit 1
+    fi
+    SRC=$(find "$TMPD" -type f | head -n 1)
+  fi
+  mv -f "$SRC" %[1]s
+  rm -rf "$TMPD"
 else
-  %s
+`, destDirQ, fileSafetyQ, shellQuote(safetyDir), t.Index, shellQuote(archivePath), volPattern, bareExtractFile))
+		// Directory destination: the previous behaviour, with one guard for the
+		// opposite kind flip (a file sitting where a directory must go).
+		sb.WriteString(fmt.Sprintf(`  if [ -f %[1]s ] && [ ! -d %[1]s ]; then
+`, destDirQ))
+		if cleanRestore {
+			sb.WriteString(fmt.Sprintf("    rm -f %s\n", destDirQ))
+		} else {
+			sb.WriteString(fmt.Sprintf("    echo %s >&2; exit 1\n", shellQuote("目标路径当前是文件，无法按目录挂载恢复: "+t.DestDir)))
+		}
+		sb.WriteString(fmt.Sprintf(`  fi
+  mkdir -p %[1]s
+  tar -C %[1]s -czf %[2]s . 2>/dev/null || true
+`, destDirQ, safetyFileQ))
+		if cleanRestore {
+			// Wipe child entries while keeping root directory and its inode intact
+			sb.WriteString(fmt.Sprintf("  find %s -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || rm -rf %s/* %s/.[!.]* 2>/dev/null || true\n",
+				destDirQ, destDirQ, destDirQ))
+		}
+		sb.WriteString(fmt.Sprintf(`  if [ "$IS_SNAPSHOT" -eq 1 ]; then
+    tar -C %s -xf %s --strip-components=2 %s
+  else
+    %s
+  fi
 fi
 `, destDirQ, shellQuote(archivePath), shellQuote(volPattern), bareExtract))
 	}
@@ -634,16 +726,26 @@ fi
 // volumeBackupScript packs the volume's data dir into one tar.gz in the host's
 // staging area, then prints the size/sha markers the engine parses (same
 // contract as the snapshot engine's buildScript).
-func volumeBackupScript(hostDir, archivePath string) string {
+//
+// srcPath may be a single file: `tar -C <file> .` fails outright there, so the
+// file is archived by basename from its parent directory — the member lands at
+// the archive root and unpacks back onto the same path.
+func volumeBackupScript(srcPath, archivePath string) string {
 	return fmt.Sprintf(`set -e
-mkdir -p %s
-tar -C %s -czf %s .
-SIZE=$(stat -c %%s %s 2>/dev/null || stat -f %%z %s)
-SHA=$(sha256sum %s | awk '{print $1}')
+mkdir -p %[1]s
+if [ -d %[2]s ]; then
+  tar -C %[2]s -czf %[3]s .
+elif [ -f %[2]s ]; then
+  tar -C "$(dirname %[2]s)" -czf %[3]s "$(basename %[2]s)"
+else
+  echo "挂载源不存在: %[2]s" >&2
+  exit 1
+fi
+SIZE=$(stat -c %%s %[3]s 2>/dev/null || stat -f %%z %[3]s)
+SHA=$(sha256sum %[3]s | awk '{print $1}')
 echo "WATCHMAN_SIZE=$SIZE"
 echo "WATCHMAN_SHA256=$SHA"`,
-		shellQuote(path.Dir(archivePath)), shellQuote(hostDir), shellQuote(archivePath),
-		shellQuote(archivePath), shellQuote(archivePath), shellQuote(archivePath))
+		shellQuote(path.Dir(archivePath)), shellQuote(srcPath), shellQuote(archivePath))
 }
 
 // volumeUploadScript streams the staged archive to a pre-signed S3 PUT URL.
@@ -1112,6 +1214,7 @@ func (e *Engine) runBackupAppSnapshot(app *Application, opts BackupSnapshotOptio
 			HostPath:      d.HostPath,
 			ContainerPath: d.ContainerPath,
 			Service:       d.Service,
+			IsFile:        d.SourceKind == VolumeSourceFile,
 		}
 	}
 
@@ -1441,6 +1544,7 @@ func (e *Engine) resolveRestoreDestinations(hub *rpc.Hub, app *Application, arch
 				VolumeType:    vType,
 				HostPath:      arch.HostPath,
 				ContainerPath: arch.ContainerPath,
+				IsFile:        arch.HostPathIsFile,
 			},
 		}
 	}
@@ -1466,12 +1570,22 @@ func (e *Engine) resolveRestoreDestinations(hub *rpc.Hub, app *Application, arch
 		}
 
 		destDir := ""
+		destIsFile := item.IsFile
 		if isComposeApp(app) {
 			disc, err := e.DiscoverAppVolumes(app)
 			if err == nil {
 				for _, d := range disc {
 					if d.VolumeSpec == item.VolumeSpec || (d.ContainerPath == item.ContainerPath && (d.Service == item.Service || item.Service == "")) {
 						destDir = d.HostPath
+						// Live discovery is the freshest verdict: a bind source
+						// that is now a file must be restored as a file even if
+						// the archive was recorded before the kind was tracked.
+						switch d.SourceKind {
+						case VolumeSourceFile:
+							destIsFile = true
+						case VolumeSourceDir:
+							destIsFile = false
+						}
 						break
 					}
 				}
@@ -1540,10 +1654,11 @@ func (e *Engine) resolveRestoreDestinations(hub *rpc.Hub, app *Application, arch
 		}
 
 		targets = append(targets, RestoreTarget{
-			Index:   idx,
-			DestDir: destDir,
-			Spec:    item.VolumeSpec,
-			Strip:   arch.StripComponents,
+			Index:      idx,
+			DestDir:    destDir,
+			Spec:       item.VolumeSpec,
+			Strip:      arch.StripComponents,
+			DestIsFile: destIsFile,
 		})
 	}
 

@@ -1020,14 +1020,32 @@ func resolveVolumeDir(hub *rpc.Hub, src string) (string, error) {
 }
 
 // ensureVolumeDir prepares the destination on the target: named volumes are
-// created (idempotent) and resolved to their mountpoint; bind-mount directories
-// are created. Returns the host directory to unpack into.
+// created (idempotent) and resolved to their mountpoint; bind-mount paths are
+// created. Returns the host directory to unpack into.
+//
+// A bind source that is a regular file is never mkdir'd: its parent directory
+// is ensured and returned, so the archive (which holds the file by basename)
+// unpacks back onto the exact same path. mkdir-ing the file path would plant a
+// directory there and hand the container a directory instead of its config.
 func ensureVolumeDir(hub *rpc.Hub, src string) (string, error) {
 	if volumeIsBindMount(src) {
-		if _, err := execOnAgent(nil, hub, "mig-mkdir-"+randomToken(4), fmt.Sprintf("mkdir -p %s", shellQuote(src)), 30, deployStallSec, nil); err != nil {
+		q := shellQuote(src)
+		script := fmt.Sprintf(`if [ -d %[1]s ]; then echo %[1]s
+elif [ -f %[1]s ]; then mkdir -p "$(dirname %[1]s)" && dirname %[1]s
+else mkdir -p %[1]s && echo %[1]s
+fi`, q)
+		res, err := execOnAgent(nil, hub, "mig-mkdir-"+randomToken(4), script, 30, deployStallSec, nil)
+		if err != nil {
 			return "", err
 		}
-		return src, nil
+		if res.GetExitCode() != 0 {
+			return "", fmt.Errorf("目标主机准备挂载路径 %s 失败: %s", src, strings.TrimSpace(string(res.GetStderr())))
+		}
+		dir := strings.TrimSpace(string(res.GetStdout()))
+		if dir == "" {
+			return "", fmt.Errorf("目标主机挂载路径 %s 为空", src)
+		}
+		return dir, nil
 	}
 	script := fmt.Sprintf("docker volume create %s >/dev/null && %s", shellQuote(src), volumeResolveMountpointScript(src))
 	res, err := execOnAgent(nil, hub, "mig-vol-create-"+randomToken(4), script, 30, deployStallSec, nil)

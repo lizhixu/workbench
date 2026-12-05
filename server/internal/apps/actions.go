@@ -54,21 +54,48 @@ func resolveActionsImageMeta(app *Application) actionsImageMeta {
 	}
 }
 
-// buildActionsWorkflowYAML builds `.github/workflows/watchman-deploy.yml`
-// aligned with the frontend workflow template modal. An empty dockerfile
-// means the repo-root Dockerfile (no `file:` line); otherwise the path is
-// emitted as the build step's `file:` (repo-relative, validated by
-// normalizeActionsDockerfilePath).
-func buildActionsWorkflowYAML(app *Application, branch, dockerfile string) string {
+// DefaultActionsWorkflowPath is the workflow file committed when the caller
+// does not pick one. Kept stable so existing repos keep updating the same file.
+const DefaultActionsWorkflowPath = ".github/workflows/watchman-deploy.yml"
+
+// DefaultActionsSecretPrefix is the repository-secret namespace used when the
+// caller does not pick one. The webhook URL/token secrets are emitted as
+// `<prefix>WEBHOOK_URL` / `<prefix>WEBHOOK_TOKEN`.
+const DefaultActionsSecretPrefix = "WATCHMAN_"
+
+// buildActionsWorkflowYAML builds the Actions workflow committed by the
+// one-click setup. An empty dockerfile means the repo-root Dockerfile (no
+// `file:` line); otherwise the path is emitted as the build step's `file:`
+// (repo-relative, validated by normalizeActionsDockerfilePath). secretPrefix
+// namespaces the webhook secrets so several apps can share one repository
+// without overwriting each other's `WATCHMAN_WEBHOOK_*`; buildArgs are
+// emitted as `with: build-args: |` lines (KEY=VALUE each) and are needed by
+// repos whose Dockerfile defaults to in-China mirrors while building on
+// GitHub-hosted runners.
+func buildActionsWorkflowYAML(app *Application, branch, dockerfile, secretPrefix string, buildArgs []string) string {
 	meta := resolveActionsImageMeta(app)
 	br := strings.TrimSpace(branch)
 	if br == "" {
 		br = "main"
 	}
+	if p := strings.TrimSpace(secretPrefix); p != "" {
+		secretPrefix = p
+	}
+	if secretPrefix == "" {
+		secretPrefix = DefaultActionsSecretPrefix
+	}
 	fileLine := ""
 	if df := strings.TrimSpace(dockerfile); df != "" {
 		fileLine = fmt.Sprintf("\n          file: %s", df)
 	}
+	buildArgsBlock := ""
+	if len(buildArgs) > 0 {
+		buildArgsBlock = "\n          build-args: |"
+		for _, arg := range buildArgs {
+			buildArgsBlock += "\n            " + arg
+		}
+	}
+	cacheScope := actionsCacheScope(meta.ImgRepo)
 	permsBlock := "permissions:\n  contents: read"
 	if meta.IsGHCR {
 		permsBlock += "\n  packages: write"
@@ -111,14 +138,37 @@ jobs:
           tags: |
             %s:sha-${{ github.sha }}
             %s:latest
+          cache-from: type=gha,scope=%s
+          cache-to: type=gha,mode=max,scope=%s%s
 
       - name: Trigger Watchman Deploy
         run: |
-          curl -fsS -X POST "${{ secrets.WATCHMAN_WEBHOOK_URL }}" \
-            -H "Authorization: Bearer ${{ secrets.WATCHMAN_WEBHOOK_TOKEN }}" \
+          curl -fsS -X POST "${{ secrets.%sWEBHOOK_URL }}" \
+            -H "Authorization: Bearer ${{ secrets.%sWEBHOOK_TOKEN }}" \
             -H "Content-Type: application/json" \
             -d %s
-`, br, permsBlock, loginBlock, fileLine, meta.ImgRepo, meta.ImgRepo, webhookBody)
+`, br, permsBlock, loginBlock, fileLine, meta.ImgRepo, meta.ImgRepo, cacheScope, cacheScope, buildArgsBlock, secretPrefix, secretPrefix, webhookBody)
+}
+
+// actionsCacheScope derives a stable per-image GHA cache scope from the image
+// repo, so a repository that builds several images (backend / edge / ...) does
+// not let them overwrite each other's layers.
+func actionsCacheScope(imgRepo string) string {
+	s := strings.ToLower(strings.TrimSpace(imgRepo))
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		return "watchman-app"
+	}
+	return out
 }
 
 // normalizeActionsDockerfilePath normalizes a repo-relative Dockerfile path
@@ -150,6 +200,82 @@ func normalizeActionsDockerfilePath(raw string) (string, error) {
 		return "", fmt.Errorf("Dockerfile 路径格式无效: %q", raw)
 	}
 	return strings.Join(kept, "/"), nil
+}
+
+// normalizeActionsWorkflowPath validates the workflow file the one-click setup
+// commits. Empty keeps the historical default so existing repos keep updating
+// the same file; a repo that builds several images gives each app its own
+// filename instead of fighting over one path.
+func normalizeActionsWorkflowPath(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return DefaultActionsWorkflowPath, nil
+	}
+	if strings.ContainsAny(s, "\\ \t\r\n") {
+		return "", fmt.Errorf("工作流路径不能包含空格或反斜杠: %q", raw)
+	}
+	if strings.Contains(s, "..") {
+		return "", fmt.Errorf("工作流路径不能包含 ..: %q", raw)
+	}
+	if !strings.HasPrefix(s, ".github/workflows/") {
+		return "", fmt.Errorf("工作流路径必须位于 .github/workflows/ 下: %q", raw)
+	}
+	if !strings.HasSuffix(s, ".yml") && !strings.HasSuffix(s, ".yaml") {
+		return "", fmt.Errorf("工作流路径必须以 .yml 或 .yaml 结尾: %q", raw)
+	}
+	name := strings.TrimPrefix(s, ".github/workflows/")
+	if name == "" || strings.HasPrefix(name, "/") || strings.Contains(name, "/") {
+		return "", fmt.Errorf("工作流路径必须是 .github/workflows/ 下的单个文件: %q", raw)
+	}
+	return s, nil
+}
+
+// normalizeActionsSecretPrefix validates and canonicalizes the repository
+// secret namespace. Several apps sharing one repository need distinct
+// prefixes, otherwise the second push overwrites the first app's webhook
+// URL/token and one of the apps silently stops deploying.
+func normalizeActionsSecretPrefix(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return DefaultActionsSecretPrefix, nil
+	}
+	s = strings.ToUpper(s)
+	if !regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,40}$`).MatchString(s) {
+		return "", fmt.Errorf("Secrets 前缀只能包含字母、数字与下划线，且以字母开头: %q", raw)
+	}
+	if strings.HasPrefix(s, "GITHUB_") {
+		return "", fmt.Errorf("Secrets 前缀不能使用 GitHub 保留的 GITHUB_ 命名空间: %q", raw)
+	}
+	if !strings.HasSuffix(s, "_") {
+		s += "_"
+	}
+	return s, nil
+}
+
+// parseActionsBuildArgs parses the optional multi-line KEY=VALUE list that
+// becomes `with: build-args:`. Blank lines and `#` comments are skipped.
+func parseActionsBuildArgs(raw string) ([]string, error) {
+	var out []string
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimRight(line, "\r")
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		key = strings.TrimSpace(key)
+		if !ok || key == "" {
+			return nil, fmt.Errorf("构建参数需为 KEY=VALUE 形式: %q", line)
+		}
+		if !regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]*$`).MatchString(key) {
+			return nil, fmt.Errorf("构建参数名格式无效: %q", key)
+		}
+		out = append(out, key+"="+strings.TrimSpace(value))
+	}
+	if len(out) > 50 {
+		return nil, fmt.Errorf("构建参数过多（最多 50 条）")
+	}
+	return out, nil
 }
 
 func isValidActionsBranch(branch string) bool {
@@ -201,6 +327,9 @@ func (h *AppHandlers) setupActions(c *gin.Context) {
 		Repo                   string `json:"repo"`
 		Branch                 string `json:"branch"`
 		Dockerfile             string `json:"dockerfile"`
+		WorkflowPath           string `json:"workflow_path"`
+		SecretPrefix           string `json:"secret_prefix"`
+		BuildArgs              string `json:"build_args"`
 		WriteSecrets           *bool  `json:"write_secrets"`
 		WriteWorkflow          *bool  `json:"write_workflow"`
 		OverwriteWorkflow      *bool  `json:"overwrite_workflow"`
@@ -232,6 +361,24 @@ func (h *AppHandlers) setupActions(c *gin.Context) {
 		return
 	}
 
+	workflowPath, err := normalizeActionsWorkflowPath(req.WorkflowPath)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	secretPrefix, err := normalizeActionsSecretPrefix(req.SecretPrefix)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	buildArgs, err := parseActionsBuildArgs(req.BuildArgs)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
 	repoInput := strings.TrimSpace(req.Repo)
 	if repoInput == "" {
 		repoInput = strings.TrimSpace(app.CIRepo)
@@ -250,8 +397,8 @@ func (h *AppHandlers) setupActions(c *gin.Context) {
 
 	secretsMap := map[string]string{}
 	if writeSecrets {
-		secretsMap["WATCHMAN_WEBHOOK_URL"] = webhookURL
-		secretsMap["WATCHMAN_WEBHOOK_TOKEN"] = app.WebhookToken
+		secretsMap[secretPrefix+"WEBHOOK_URL"] = webhookURL
+		secretsMap[secretPrefix+"WEBHOOK_TOKEN"] = app.WebhookToken
 		if includeRegistry {
 			role, _ := c.Get("role")
 			if role != "admin" {
@@ -278,10 +425,12 @@ func (h *AppHandlers) setupActions(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 45*time.Second)
 	defer cancel()
 	result, err := h.actionsSetup.SetupActions(ctx, githubapp.ActionsSetupRequest{
-		RepoFullName:  repoInput,
-		Branch:        branch,
-		WorkflowPath:  ".github/workflows/watchman-deploy.yml",
-		BuildWorkflow: func(resolvedBranch string) string { return buildActionsWorkflowYAML(app, resolvedBranch, dockerfile) },
+		RepoFullName: repoInput,
+		Branch:       branch,
+		WorkflowPath: workflowPath,
+		BuildWorkflow: func(resolvedBranch string) string {
+			return buildActionsWorkflowYAML(app, resolvedBranch, dockerfile, secretPrefix, buildArgs)
+		},
 		WriteSecrets:  writeSecrets,
 		WriteWorkflow: writeWorkflow,
 		Overwrite:     overwriteWorkflow,

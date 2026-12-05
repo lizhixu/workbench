@@ -61,7 +61,7 @@ func setupAppsActionsRouter(t *testing.T, role string, vaultFn ImageVaultFunc, r
 
 func TestBuildActionsWorkflowYAML(t *testing.T) {
 	ghcrApp := &Application{SourceType: "image", Image: "ghcr.io/acme/web:latest"}
-	y1 := buildActionsWorkflowYAML(ghcrApp, "master", "")
+	y1 := buildActionsWorkflowYAML(ghcrApp, "master", "", DefaultActionsSecretPrefix, nil)
 	if !strings.Contains(y1, "branches: [master]") || !strings.Contains(y1, "packages: write") ||
 		!strings.Contains(y1, "secrets.GITHUB_TOKEN") || !strings.Contains(y1, "ghcr.io/acme/web:sha-${{ github.sha }}") {
 		t.Fatalf("unexpected GHCR workflow YAML:\n%s", y1)
@@ -69,22 +69,45 @@ func TestBuildActionsWorkflowYAML(t *testing.T) {
 	if strings.Contains(y1, "file:") {
 		t.Fatalf("repo-root Dockerfile must not emit a file: line:\n%s", y1)
 	}
-	y1df := buildActionsWorkflowYAML(ghcrApp, "main", "edge/Dockerfile")
+	y1df := buildActionsWorkflowYAML(ghcrApp, "main", "edge/Dockerfile", DefaultActionsSecretPrefix, nil)
 	if !strings.Contains(y1df, "file: edge/Dockerfile") || !strings.Contains(y1df, "context: .") {
 		t.Fatalf("workflow with custom Dockerfile must emit file: edge/Dockerfile:\n%s", y1df)
 	}
 
 	privApp := &Application{SourceType: "image", Image: "registry.example.com:5000/team/api:v1"}
-	y2 := buildActionsWorkflowYAML(privApp, "main", "")
+	y2 := buildActionsWorkflowYAML(privApp, "main", "", DefaultActionsSecretPrefix, nil)
 	if strings.Contains(y2, "packages: write") || !strings.Contains(y2, "registry: registry.example.com:5000") ||
 		!strings.Contains(y2, "secrets.REGISTRY_USERNAME") || !strings.Contains(y2, "secrets.REGISTRY_PASSWORD") {
 		t.Fatalf("unexpected custom registry workflow YAML:\n%s", y2)
 	}
 
 	cmpApp := &Application{SourceType: "raw_compose", ComposeContent: "services:\n  app:\n    image: docker.io/acme/svc:1.0\n"}
-	y3 := buildActionsWorkflowYAML(cmpApp, "", "")
+	y3 := buildActionsWorkflowYAML(cmpApp, "", "", DefaultActionsSecretPrefix, nil)
 	if !strings.Contains(y3, `{\"actor\":\"${{ github.actor }}\"}`) || strings.Contains(y3, `"tag"`) {
 		t.Fatalf("raw_compose workflow must not override tag:\n%s", y3)
+	}
+
+	// Multi-image repo support: per-image cache scope, custom secret prefix and
+	// build args so two apps sharing one repository never collide.
+	yPrefixed := buildActionsWorkflowYAML(ghcrApp, "main", "backend/Dockerfile", "WATCHMAN_BACKEND_", []string{
+		"NPM_REGISTRY=https://registry.npmjs.org/",
+		"APT_MIRROR=deb.debian.org",
+	})
+	for _, want := range []string{
+		"secrets.WATCHMAN_BACKEND_WEBHOOK_URL",
+		"secrets.WATCHMAN_BACKEND_WEBHOOK_TOKEN",
+		"build-args: |",
+		"NPM_REGISTRY=https://registry.npmjs.org/",
+		"APT_MIRROR=deb.debian.org",
+		"cache-from: type=gha,scope=ghcr-io-acme-web",
+		"cache-to: type=gha,mode=max,scope=ghcr-io-acme-web",
+	} {
+		if !strings.Contains(yPrefixed, want) {
+			t.Fatalf("workflow missing %q:\n%s", want, yPrefixed)
+		}
+	}
+	if strings.Contains(yPrefixed, "secrets.WATCHMAN_WEBHOOK_URL") {
+		t.Fatalf("custom prefix must replace the default secret namespace:\n%s", yPrefixed)
 	}
 }
 
@@ -106,6 +129,65 @@ func TestNormalizeActionsDockerfilePath(t *testing.T) {
 	for _, in := range invalid {
 		if got, err := normalizeActionsDockerfilePath(in); err == nil {
 			t.Fatalf("normalizeActionsDockerfilePath(%q) = %q, nil; want error", in, got)
+		}
+	}
+}
+
+func TestNormalizeActionsWorkflowPath(t *testing.T) {
+	got, err := normalizeActionsWorkflowPath("")
+	if err != nil || got != DefaultActionsWorkflowPath {
+		t.Fatalf("empty workflow path should fall back to %q, got %q %v", DefaultActionsWorkflowPath, got, err)
+	}
+	custom, err := normalizeActionsWorkflowPath("  .github/workflows/watchman-deploy-edge.yml  ")
+	if err != nil || custom != ".github/workflows/watchman-deploy-edge.yml" {
+		t.Fatalf("valid workflow path rejected: %q %v", custom, err)
+	}
+	if _, err := normalizeActionsWorkflowPath(".github/workflows/watchman-deploy-edge.yaml"); err != nil {
+		t.Fatalf("yaml suffix should be accepted: %v", err)
+	}
+	for _, bad := range []string{
+		"watchman-deploy.yml",
+		".github/workflows/../../evil.yml",
+		".github/workflows/nested/deploy.yml",
+		".github/workflows/deploy.txt",
+		".github/workflows/deploy evil.yml",
+	} {
+		if got, err := normalizeActionsWorkflowPath(bad); err == nil {
+			t.Fatalf("workflow path %q should be rejected, got %q", bad, got)
+		}
+	}
+}
+
+func TestNormalizeActionsSecretPrefix(t *testing.T) {
+	got, err := normalizeActionsSecretPrefix("")
+	if err != nil || got != DefaultActionsSecretPrefix {
+		t.Fatalf("empty prefix should fall back to %q, got %q %v", DefaultActionsSecretPrefix, got, err)
+	}
+	if got, _ := normalizeActionsSecretPrefix("watchman_backend"); got != "WATCHMAN_BACKEND_" {
+		t.Fatalf("prefix should be uppercased and underscore-terminated, got %q", got)
+	}
+	if got, _ := normalizeActionsSecretPrefix("WATCHMAN_EDGE_"); got != "WATCHMAN_EDGE_" {
+		t.Fatalf("already terminated prefix changed: %q", got)
+	}
+	for _, bad := range []string{"1LEADING", "has space", "GITHUB_", "prefix-dash"} {
+		if got, err := normalizeActionsSecretPrefix(bad); err == nil {
+			t.Fatalf("prefix %q should be rejected, got %q", bad, got)
+		}
+	}
+}
+
+func TestParseActionsBuildArgs(t *testing.T) {
+	got, err := parseActionsBuildArgs("NPM_REGISTRY=https://registry.npmjs.org/\n\n# 注释跳过\nAPT_MIRROR=deb.debian.org\nEMPTY=\n")
+	if err != nil {
+		t.Fatalf("valid build args rejected: %v", err)
+	}
+	want := []string{"NPM_REGISTRY=https://registry.npmjs.org/", "APT_MIRROR=deb.debian.org", "EMPTY="}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("build args = %#v; want %#v", got, want)
+	}
+	for _, bad := range []string{"NOEQUALS", "=value", "1KEY=v", "KEY WITH SPACE=v"} {
+		if _, err := parseActionsBuildArgs(bad); err == nil {
+			t.Fatalf("build args %q should be rejected", bad)
 		}
 	}
 }
@@ -239,5 +321,47 @@ func TestSetupActionsHandler_ValidationAndSecrets(t *testing.T) {
 	rAdmin.ServeHTTP(wBad, reqBad)
 	if wBad.Code != http.StatusBadRequest {
 		t.Fatalf("dockerfile with .. should be rejected, got %d %s", wBad.Code, wBad.Body.String())
+	}
+
+	// 7. Second app in the same repository: custom workflow file, custom secret
+	// prefix and build args must flow through to the provider.
+	reqMulti := httptest.NewRequest(http.MethodPost, "/apps/app_ci/actions/setup", strings.NewReader(`{"workflow_path":".github/workflows/watchman-deploy-edge.yml","secret_prefix":"watchman_edge","build_args":"PIP_INDEX_URL=https://pypi.org/simple"}`))
+	reqMulti.Host = "panel.example.com"
+	wMulti := httptest.NewRecorder()
+	rAdmin.ServeHTTP(wMulti, reqMulti)
+	if wMulti.Code != http.StatusOK {
+		t.Fatalf("custom workflow setup failed: %d %s", wMulti.Code, wMulti.Body.String())
+	}
+	if fake.gotReq.WorkflowPath != ".github/workflows/watchman-deploy-edge.yml" {
+		t.Fatalf("workflow_path not forwarded: %q", fake.gotReq.WorkflowPath)
+	}
+	if fake.gotReq.Secrets["WATCHMAN_EDGE_WEBHOOK_TOKEN"] != "tok_abc" {
+		t.Fatalf("custom secret prefix not applied: %+v", fake.gotReq.Secrets)
+	}
+	if _, ok := fake.gotReq.Secrets["WATCHMAN_WEBHOOK_TOKEN"]; ok {
+		t.Fatalf("default prefix must not be written when a custom prefix is given: %+v", fake.gotReq.Secrets)
+	}
+	yMulti := fake.gotReq.BuildWorkflow("main")
+	for _, want := range []string{"secrets.WATCHMAN_EDGE_WEBHOOK_URL", "PIP_INDEX_URL=https://pypi.org/simple"} {
+		if !strings.Contains(yMulti, want) {
+			t.Fatalf("generated workflow missing %q:\n%s", want, yMulti)
+		}
+	}
+
+	// 8. Invalid workflow path / secret prefix / build args are rejected with 400.
+	for _, body := range []string{
+		`{"workflow_path":"../evil.yml"}`,
+		`{"workflow_path":".github/workflows/deploy.txt"}`,
+		`{"secret_prefix":"GITHUB_"}`,
+		`{"secret_prefix":"1bad"}`,
+		`{"build_args":"NOEQUALS"}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/apps/app_ci/actions/setup", strings.NewReader(body))
+		req.Host = "panel.example.com"
+		w := httptest.NewRecorder()
+		rAdmin.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("%s should be 400, got %d %s", body, w.Code, w.Body.String())
+		}
 	}
 }

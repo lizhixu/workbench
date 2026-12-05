@@ -651,6 +651,12 @@ export interface ActionsSetupReq {
   repo?: string
   branch?: string
   dockerfile?: string
+  /** 工作流文件路径，默认 .github/workflows/watchman-deploy.yml；同仓库多应用各自取不同文件名。 */
+  workflow_path?: string
+  /** Secrets 前缀，默认 WATCHMAN_；同仓库多应用各自取不同前缀，否则互相覆盖 webhook URL/token。 */
+  secret_prefix?: string
+  /** 多行 KEY=VALUE 构建参数，写进工作流的 with.build-args。 */
+  build_args?: string
   write_secrets?: boolean
   write_workflow?: boolean
   overwrite_workflow?: boolean

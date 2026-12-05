@@ -3,7 +3,7 @@ import { computed, h, nextTick, onActivated, onDeactivated, onMounted, onUnmount
 import { useRoute, useRouter } from 'vue-router'
 import {
   NAlert, NButton, NCard, NCheckbox, NCheckboxGroup, NCode, NCollapse, NCollapseItem, NDataTable, NDescriptions, NDescriptionsItem,
-  NDynamicInput, NEmpty, NForm, NFormItem, NIcon, NInput, NInputNumber, NModal, NPagination, NPopconfirm, NPopover, NRadio, NRadioGroup,
+  NDynamicInput, NDrawer, NDrawerContent, NEmpty, NForm, NFormItem, NIcon, NInput, NInputNumber, NModal, NPagination, NPopconfirm, NPopover, NRadio, NRadioGroup,
   NSelect, NSpace, NSpin, NSwitch, NTabPane, NTabs, NTooltip, NUpload,
   NTag, useMessage,
 } from 'naive-ui'
@@ -838,6 +838,7 @@ const vaultNameMap = computed(() => {
 })
 
 const triggerEvents = ref<TriggerEvent[]>([])
+const showTriggerDrawer = ref(false)
 const loadingTriggers = ref(false)
 async function loadTriggerEvents() {
   if (!appId.value) return
@@ -2738,6 +2739,9 @@ const showWorkflowModal = ref(false)
 const actionsPushRepo = ref<string | null>(null)
 const actionsPushBranch = ref<string | null>('main')
 const actionsDockerfile = ref('')
+const actionsWorkflowPath = ref('.github/workflows/watchman-deploy.yml')
+const actionsSecretPrefix = ref('WATCHMAN_')
+const actionsBuildArgs = ref('')
 const actionsWriteSecrets = ref(true)
 const actionsWriteWorkflow = ref(true)
 const actionsOverwriteWorkflow = ref(false)
@@ -2836,6 +2840,9 @@ function openWorkflowModal() {
   actionsPushRepo.value = normalizeRepoUrl(curRepo) || curRepo || null
   actionsPushBranch.value = 'main'
   actionsDockerfile.value = ''
+  actionsWorkflowPath.value = '.github/workflows/watchman-deploy.yml'
+  actionsSecretPrefix.value = 'WATCHMAN_'
+  actionsBuildArgs.value = ''
   actionsWriteSecrets.value = true
   actionsWriteWorkflow.value = true
   actionsOverwriteWorkflow.value = false
@@ -2871,6 +2878,9 @@ async function pushActionsToRepo() {
       repo: repoVal,
       branch: (actionsPushBranch.value || '').trim() || undefined,
       dockerfile: (actionsDockerfile.value || '').trim() || undefined,
+      workflow_path: (actionsWorkflowPath.value || '').trim() || undefined,
+      secret_prefix: (actionsSecretPrefix.value || '').trim() || undefined,
+      build_args: (actionsBuildArgs.value || '').trim() || undefined,
       write_secrets: actionsWriteSecrets.value,
       write_workflow: actionsWriteWorkflow.value,
       overwrite_workflow: actionsOverwriteWorkflow.value,
@@ -2935,6 +2945,26 @@ const actionsImageInfo = computed(() => {
     : 'docker.io'
   return { imgRepo, registry, isGHCR: registry === 'ghcr.io' }
 })
+const actionsSecretPrefixNormalized = computed(() => {
+  const raw = (actionsSecretPrefix.value || '').trim().toUpperCase()
+  if (!raw) return 'WATCHMAN_'
+  return raw.endsWith('_') ? raw : `${raw}_`
+})
+const actionsWorkflowFileName = computed(() => {
+  const p = (actionsWorkflowPath.value || '').trim() || '.github/workflows/watchman-deploy.yml'
+  return p.split('/').pop() || p
+})
+const actionsParsedBuildArgs = computed(() =>
+  (actionsBuildArgs.value || '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l !== '' && !l.startsWith('#')),
+)
+const actionsCacheScope = computed(() => {
+  const s = actionsImageInfo.value.imgRepo.toLowerCase()
+  const cleaned = s.replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '')
+  return cleaned || 'watchman-app'
+})
 const actionsWorkflowYAML = computed(() => {
   const { imgRepo, registry, isGHCR } = actionsImageInfo.value
   const permissionsBlock = isGHCR
@@ -2957,6 +2987,12 @@ const actionsWorkflowYAML = computed(() => {
   const triggerBranch = (actionsPushBranch.value || '').trim() || 'main'
   const dockerfile = (actionsDockerfile.value || '').trim()
   const fileLine = dockerfile ? `\n          file: ${dockerfile}` : ''
+  const prefix = actionsSecretPrefixNormalized.value
+  const buildArgs = actionsParsedBuildArgs.value
+  const buildArgsBlock = buildArgs.length > 0
+    ? `\n          build-args: |\n${buildArgs.map((a) => `            ${a}`).join('\n')}`
+    : ''
+  const scope = actionsCacheScope.value
   const webhookBody = app.value?.source_type === 'raw_compose'
     ? `"{\\"actor\\":\\"\${{ github.actor }}\\"}"`
     : `"{\\"tag\\":\\"sha-\${{ github.sha }}\\",\\"actor\\":\\"\${{ github.actor }}\\"}"`
@@ -2982,11 +3018,13 @@ ${loginBlock}
           tags: |
             ${imgRepo}:sha-\${{ github.sha }}
             ${imgRepo}:latest
+          cache-from: type=gha,scope=${scope}
+          cache-to: type=gha,mode=max,scope=${scope}${buildArgsBlock}
 
       - name: Trigger Watchman Deploy
         run: |
-          curl -fsS -X POST "\${{ secrets.WATCHMAN_WEBHOOK_URL }}" \\
-            -H "Authorization: Bearer \${{ secrets.WATCHMAN_WEBHOOK_TOKEN }}" \\
+          curl -fsS -X POST "\${{ secrets.${prefix}WEBHOOK_URL }}" \\
+            -H "Authorization: Bearer \${{ secrets.${prefix}WEBHOOK_TOKEN }}" \\
             -H "Content-Type: application/json" \\
             -d ${webhookBody}`
 })
@@ -4182,6 +4220,13 @@ onUnmounted(() => {
                 </span>
               </div>
               <NSpace :size="8" align="center">
+                <NButton
+                  v-if="triggerEvents.length > 0 || app?.auto_deploy"
+                  size="small"
+                  @click="showTriggerDrawer = true"
+                >
+                  触发诊断<template v-if="triggerEvents.length">（{{ triggerEvents.length }}）</template>
+                </NButton>
                 <NButton size="small" :loading="loading" @click="reloadDeployments">
                   <template #icon>
                     <NIcon><RefreshOutline /></NIcon>
@@ -4235,20 +4280,24 @@ onUnmounted(() => {
               </div>
             </NCard>
 
-            <NCollapse v-if="triggerEvents.length > 0 || app?.auto_deploy" style="flex-shrink: 0">
-              <NCollapseItem :title="`自动触发与跳过诊断日志 (${triggerEvents.length})`" name="triggers">
-                <template #header-extra>
-                  <NButton size="tiny" secondary :loading="loadingTriggers" @click.stop="loadTriggerEvents">刷新</NButton>
+            <NDrawer v-model:show="showTriggerDrawer" :width="560" placement="right">
+              <NDrawerContent closable>
+                <template #header>
+                  <NSpace align="center" justify="space-between" :size="8" style="width: 100%">
+                    <NSpace align="center" :size="8">
+                      <span>自动触发与跳过诊断日志</span>
+                      <NTag size="tiny" :bordered="false">{{ triggerEvents.length }}</NTag>
+                    </NSpace>
+                    <NButton size="tiny" secondary :loading="loadingTriggers" @click="loadTriggerEvents">
+                      刷新
+                    </NButton>
+                  </NSpace>
                 </template>
-                <div v-if="triggerEvents.length === 0" class="deploy-hint" style="padding: 8px 0">
-                  暂无推送或 CI Webhook 触发记录（收到 GitHub Push 或 Webhook 请求后自动记录触发/跳过原因）
+                <div v-if="triggerEvents.length === 0" class="deploy-hint">
+                  暂无推送或 CI Webhook 触发记录（收到 GitHub Push 或 Webhook 请求后自动记录触发 / 跳过原因）
                 </div>
-                <div v-else class="trigger-list" style="max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px">
-                  <div
-                    v-for="ev in triggerEvents"
-                    :key="ev.id"
-                    style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 10px;border:1px solid var(--border-color);border-radius:6px;font-size:12px"
-                  >
+                <div v-else class="trigger-list">
+                  <div v-for="ev in triggerEvents" :key="ev.id" class="trigger-row">
                     <NSpace align="center" :size="8" style="min-width: 0; flex: 1">
                       <NTag
                         size="tiny"
@@ -4260,7 +4309,7 @@ onUnmounted(() => {
                       <NTag size="tiny" :bordered="false">{{ ev.source }}</NTag>
                       <span v-if="ev.ref" class="mono">{{ ev.ref }}</span>
                       <span v-if="ev.commit" class="mono">{{ ev.commit }}</span>
-                      <span style="color: var(--text-secondary)">{{ ev.reason || '-' }}</span>
+                      <span class="trigger-reason">{{ ev.reason || '-' }}</span>
                     </NSpace>
                     <NSpace align="center" :size="8" style="flex-shrink: 0">
                       <span v-if="ev.actor" class="deploy-hint">{{ ev.actor }}</span>
@@ -4268,8 +4317,8 @@ onUnmounted(() => {
                     </NSpace>
                   </div>
                 </div>
-              </NCollapseItem>
-            </NCollapse>
+              </NDrawerContent>
+            </NDrawer>
           </div>
         </NTabPane>
 
@@ -5160,6 +5209,33 @@ onUnmounted(() => {
               </div>
             </div>
 
+            <div style="display:grid;grid-template-columns:1fr 220px;gap:10px">
+              <div v-if="actionsWriteWorkflow">
+                <div style="font-size:12px;color:var(--text-secondary);margin-bottom:4px">工作流文件路径</div>
+                <NInput
+                  v-model:value="actionsWorkflowPath"
+                  size="small"
+                  clearable
+                  placeholder=".github/workflows/watchman-deploy.yml"
+                />
+                <div style="font-size:11px;color:var(--text-muted);margin-top:4px">
+                  同一仓库部署多个应用时各自取不同文件名，避免互相覆盖
+                </div>
+              </div>
+              <div>
+                <div style="font-size:12px;color:var(--text-secondary);margin-bottom:4px">Secrets 前缀</div>
+                <NInput
+                  v-model:value="actionsSecretPrefix"
+                  size="small"
+                  clearable
+                  placeholder="WATCHMAN_"
+                />
+                <div style="font-size:11px;color:var(--text-muted);margin-top:4px">
+                  多应用共用一个仓库时改成 <code>WATCHMAN_BACKEND_</code> 这类前缀，否则会互相覆盖
+                </div>
+              </div>
+            </div>
+
             <div v-if="actionsWriteWorkflow">
               <div style="font-size:12px;color:var(--text-secondary);margin-bottom:4px">Dockerfile 路径</div>
               <NInput
@@ -5170,12 +5246,26 @@ onUnmounted(() => {
               />
             </div>
 
+            <div v-if="actionsWriteWorkflow">
+              <div style="font-size:12px;color:var(--text-secondary);margin-bottom:4px">构建参数（每行 KEY=VALUE，可选）</div>
+              <NInput
+                v-model:value="actionsBuildArgs"
+                size="small"
+                type="textarea"
+                :autosize="{ minRows: 2, maxRows: 5 }"
+                placeholder="NPM_REGISTRY=https://registry.npmjs.org/"
+              />
+              <div style="font-size:11px;color:var(--text-muted);margin-top:4px">
+                写入工作流的 <code>build-args</code>；Dockerfile 默认国内源时，境外 runner 需要在这里换成官方源
+              </div>
+            </div>
+
             <NSpace wrap :size="14">
               <NCheckbox v-model:checked="actionsWriteSecrets">
-                写入 Actions Secrets（WEBHOOK_URL / TOKEN）
+                写入 Actions Secrets（{{ actionsSecretPrefixNormalized }}WEBHOOK_URL / TOKEN）
               </NCheckbox>
               <NCheckbox v-model:checked="actionsWriteWorkflow">
-                提交工作流文件（.github/workflows/watchman-deploy.yml）
+                提交工作流文件（{{ actionsWorkflowFileName }}）
               </NCheckbox>
               <NCheckbox v-if="actionsWriteWorkflow" v-model:checked="actionsOverwriteWorkflow">
                 覆盖已有工作流文件
@@ -5281,16 +5371,16 @@ onUnmounted(() => {
         </div>
 
         <NAlert type="info" :show-icon="true">
-          如需手动配置，请在 GitHub 仓库的 <b>Settings → Secrets and variables → Actions</b> 添加以下 Repository secrets<span v-if="!actionsImageInfo.isGHCR">（非 GHCR 镜像源需额外配置 <code>REGISTRY_USERNAME</code> 与 <code>REGISTRY_PASSWORD</code>）</span>，然后将下方 YAML 保存到仓库的 <code>.github/workflows/watchman-deploy.yml</code>。
+          如需手动配置，请在 GitHub 仓库的 <b>Settings → Secrets and variables → Actions</b> 添加以下 Repository secrets<span v-if="!actionsImageInfo.isGHCR">（非 GHCR 镜像源需额外配置 <code>REGISTRY_USERNAME</code> 与 <code>REGISTRY_PASSWORD</code>）</span>，然后将下方 YAML 保存到仓库的 <code>{{ actionsWorkflowPath || '.github/workflows/watchman-deploy.yml' }}</code>。
         </NAlert>
         <NDescriptions :column="1" bordered size="small" label-placement="left">
-          <NDescriptionsItem label="WATCHMAN_WEBHOOK_URL">
+          <NDescriptionsItem :label="`${actionsSecretPrefixNormalized}WEBHOOK_URL`">
             <NSpace align="center" :size="8">
               <NCode :code="bearerWebhookURL" />
               <NButton size="tiny" @click="copyBearerWebhook">复制</NButton>
             </NSpace>
           </NDescriptionsItem>
-          <NDescriptionsItem label="WATCHMAN_WEBHOOK_TOKEN">
+          <NDescriptionsItem :label="`${actionsSecretPrefixNormalized}WEBHOOK_TOKEN`">
             <NSpace align="center" :size="8">
               <NCode :code="app?.webhook_token || ''" />
               <NButton size="tiny" @click="copyWebhookToken">复制</NButton>
@@ -5298,7 +5388,7 @@ onUnmounted(() => {
           </NDescriptionsItem>
         </NDescriptions>
         <div style="display:flex;align-items:center;justify-content:space-between">
-          <span style="font-size:13px;font-weight:600">.github/workflows/watchman-deploy.yml</span>
+          <span style="font-size:13px;font-weight:600">{{ actionsWorkflowPath || '.github/workflows/watchman-deploy.yml' }}</span>
           <NButton
             size="tiny"
             type="primary"
@@ -5463,6 +5553,30 @@ onUnmounted(() => {
 .deploy-hint {
   color: var(--text-muted);
   font-size: 12px;
+}
+
+/* 触发诊断抽屉（部署历史工具栏入口）：行式列表，单行内左诊断右上下文。 */
+.trigger-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.trigger-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.trigger-reason {
+  color: var(--text-secondary);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .mono {

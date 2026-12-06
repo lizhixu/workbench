@@ -394,7 +394,7 @@ Body `{domains: [{domain, cert_id?, https?, force_https?}], mode: local|gateway,
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/system/panel-cert` | 面板证书状态（`ssl_enabled` / `panel_domain` / `strict_domain` / `active` / `source` / `subject` / `issuer` / `dns_names` / `days_left` / `panel_http_port` / `standard_ports[{port, desired, listening, error?}]`） |
+| GET | `/system/panel-cert` | 面板证书状态（`ssl_enabled` / `panel_domain` / `strict_domain` / `active` / `source` / `subject` / `issuer` / `dns_names` / `days_left` / `panel_http_port`） |
 | POST | `/system/panel-cert/issue` | 启动异步签发 `{mode: domain\|ip, ip?, challenge?}`。202 返回 job |
 | GET | `/system/panel-cert/issue/:job_id` | 签发任务进度 `{status: running\|awaiting_dns\|done\|error, cert_id?, error?, pending_id?, dns_records?}` |
 | POST | `/system/panel-cert/issue/:job_id/confirm` | 手动 DNS-01 任务：管理员添加 TXT 解析后通知 CA 开始验证（异步 202；成功自动绑定面板并启用 HTTPS） |

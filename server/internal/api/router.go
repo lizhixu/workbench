@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -139,17 +140,17 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 	// ACME HTTP-01 challenge answering (infrastructure path). While an
 	// issuance is in flight, GET /.well-known/acme-challenge/<token> is
 	// answered from the cert hub's shared registry by the panel's own HTTP
-	// stack: a panel with a bound domain serves :80 itself (panelsec standard
-	// ports), so the issuance flow's temporary :80 listener can never bind and
-	// this is the only way the CA's fetch reaches the response. The middleware
-	// runs ahead of the security guards on purpose — the CA's fetch is always
-	// plain HTTP and carries whatever Host the validated identifier resolves
-	// to (an IP literal for IP certificates), so it must not be domain-gated,
-	// HTTPS-redirected or hidden behind the secure entry. Read-only and
-	// stateless, exempt from the operation audit (§7, same example as agent
-	// enroll / webhooks). Requests that match no active challenge fall through
-	// to the normal panel handling.
-	cert.SetSharedHTTP01Probe(func() bool { return panelsec.StandardPortListening(80) })
+	// stack on its primary port: the panel never listens on :80 (the
+	// application reverse proxy owns it), so the CA's fetch is routed here
+	// by the issuance flow's temporary :80 listener when that port is free,
+	// or by a serving-host forward vhost that proxies the challenge back to
+	// the panel. The middleware runs ahead of the security guards on purpose —
+	// the CA's fetch is always plain HTTP and carries whatever Host the
+	// validated identifier resolves to (an IP literal for IP certificates),
+	// so it must not be domain-gated, HTTPS-redirected or hidden behind the
+	// secure entry. Read-only and stateless, exempt from the operation audit
+	// (§7, same example as agent enroll / webhooks). Requests that match no
+	// active challenge fall through to the normal panel handling.
 	r.Use(func(c *gin.Context) {
 		if cert.ServeSharedHTTP01(c.Writer, c.Request) {
 			c.Abort()
@@ -304,6 +305,31 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 	// auto-deploy, rollback, build log). Mutations are audited; webhook
 	// endpoints are public with per-app token or HMAC authentication.
 	var proxyHandler *apps.ProxyHandler
+
+	// panelChallengeBase resolves the address a serving host's nginx must
+	// proxy http-01 challenge fetches back to. The panel serves only on its
+	// primary port, so the target is plain http://<panel-host public IP>:<primary
+	// port>: the serving host reaches the panel directly, bypassing any CDN
+	// in front of the panel domain (which does not forward the primary port).
+	// The challenge path is public by design and answered from the shared
+	// registry on any port the panel serves, so plain HTTP is enough. When
+	// the panel host is not enrolled (or has no public IP), fall back to the
+	// panel base URL — a domain that resolves directly at the panel still
+	// works. c may be nil (background renewals carry no request).
+	panelChallengeBase := func(c *gin.Context) (string, bool) {
+		if proxyHandler != nil {
+			if _, ip, ok := proxyHandler.PanelHost(); ok {
+				if port := settingsStore.PrimaryPort(); port != "" {
+					return "http://" + net.JoinHostPort(ip, port), true
+				}
+			}
+		}
+		base, ok := settings.RequestBaseURL(c, settingsStore)
+		if !ok || strings.TrimSpace(base) == "" {
+			return "", false
+		}
+		return base, true
+	}
 	if appStore != nil {
 		appWrite := authed.Group("", auth.RequireRole(auth.RoleAdmin, auth.RoleOperator), h.auditMutation())
 		appHandlers := apps.NewAppHandlers(reg, appStore, appEngine)
@@ -339,14 +365,14 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 			ph.SetLogger(log)
 			// Background async binds issue certificates without an HTTP
 			// request; http-01's serving-host forward needs the panel's
-			// externally reachable address, resolved the same way the
-			// certificate hub's renewal path does (bound panel domain only).
+			// address, resolved as a direct callback target (panel public
+			// IP + primary port) with the panel base URL as fallback.
 			ph.SetPanelBaseURLProvider(func() string {
-				base, _ := settingsStore.BaseURL("", "")
+				base, _ := panelChallengeBase(nil)
 				return base
 			})
 			ph.SetRequestBaseURLProvider(func(c *gin.Context) string {
-				base, _ := settings.RequestBaseURL(c, settingsStore)
+				base, _ := panelChallengeBase(c)
 				return base
 			})
 			ph.Register(appWrite)
@@ -433,26 +459,28 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 		// answered through a temporary forward vhost on that host (proxied
 		// back to the panel's shared challenge registry). The issue endpoint
 		// receives the serving host explicitly from the binding flow
-		// (proxy_host_id); renew / auto-renew resolve it from the bound apps.
+		// (proxy_host_id); renew / auto-renew resolve it from the bound apps
+		// — plus the bound panel domain, whose DNS points at the panel host.
 		if proxyHandler != nil {
 			certHandlers.SetHTTP01Forward(
 				proxyHandler.InstallHTTP01Forward,
 				func(c *gin.Context) string {
-					base, _ := settings.RequestBaseURL(c, settingsStore)
+					base, _ := panelChallengeBase(c)
 					return base
 				},
 			)
 			certHub.SetHTTP01ForwardFactory(func(domains []string) (func() (func(), error), bool) {
-				hostDomains := proxyHandler.ServingHostsForDomains(domains)
+				hostDomains := proxyHandler.ServingHostsForDomainsWithPanel(domains, settingsStore.PanelSecurity().PanelDomain)
 				if len(hostDomains) == 0 {
 					return nil, false
 				}
-				// Background renewals carry no request: only a bound panel
-				// domain yields an address the serving host can reliably
-				// reach. An unbound panel (IP access only) keeps http-01
+				// Background renewals carry no request: the challenge target
+				// must be an address the serving host can reach directly
+				// (panel public IP) or the panel base URL as a fallback. An
+				// unbound panel with an unknown panel host keeps http-01
 				// panel-local for renewals, exactly as before.
-				base, ok := settingsStore.BaseURL("", "")
-				if !ok || strings.TrimSpace(base) == "" {
+				base, ok := panelChallengeBase(nil)
+				if !ok {
 					return nil, false
 				}
 				return func() (func(), error) {
@@ -461,15 +489,15 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 			})
 			// Auto mode's http-01 preference is only workable when the CA's
 			// fetch can reach the panel. App-bound domains point at the serving
-			// host; with no panel domain bound there is no callback address for
-			// either side, so the challenge would sit pending for the whole
-			// 10-minute poll window. Tell the hub to start with dns-01 instead.
+			// host; with no callback address for either side, the challenge
+			// would sit pending for the whole 10-minute poll window. Tell the
+			// hub to start with dns-01 instead.
 			certHub.SetHTTP01LocalUnusable(func(domains []string) bool {
 				if _, found := proxyHandler.ServingHostForDomains(domains); !found {
 					return false
 				}
-				base, ok := settingsStore.BaseURL("", "")
-				return !ok || strings.TrimSpace(base) == ""
+				_, ok := panelChallengeBase(nil)
+				return !ok
 			})
 		}
 		certHandlers.Register(
@@ -669,6 +697,18 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 	// no reverse proxy needed to hide the pages.
 	web.NewHandler().RegisterRoutes(r)
 
+	// Startup reverse-proxy reconcile: the panel no longer holds :80/:443,
+	// so a proxy left deaf by the old conflict (nginx could not bind while
+	// the panel held the ports) is reloaded once so it picks the ports up.
+	// Delayed and best effort: it must never block startup, and an offline
+	// host is simply skipped until the next bind touches its proxy.
+	if proxyHandler != nil {
+		go func() {
+			time.Sleep(10 * time.Second)
+			proxyHandler.ReconcileLocalProxies()
+		}()
+	}
+
 	return r
 }
 
@@ -790,12 +830,9 @@ func (h *handlers) getPanelCertStatus(c *gin.Context) {
 		"force_https":   sec.ForceHTTPS,
 		"public_url":    publicBase,
 		"active":        false,
-		// Portless access: the primary panel port plus the health of the
-		// standard-port listeners (:80 while a domain is bound, :443 while
-		// panel SSL is on). The UI uses these for fallback links and to
-		// surface port conflicts (e.g. an app reverse proxy holding :80).
-		"panel_http_port": panelsec.PanelHTTPPort(),
-		"standard_ports":  panelsec.StandardPortStatus(),
+		// The panel serves only on its primary port; the UI builds the panel
+		// address as scheme://domain:<primary port> from this.
+		"panel_http_port": h.settings.PrimaryPort(),
 	}
 	if h.certHub != nil || sec.SSLMode == "custom" {
 		cp := panelsec.NewCertProvider(h.settings, h.certHub, nil, h.log)

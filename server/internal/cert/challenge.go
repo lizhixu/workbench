@@ -128,7 +128,8 @@ func (s *solverSet) applyPreference(p ChallengePreference) (*solverSet, error) {
 //     mode); forwarded=true swaps in the shared-registry-only solver used
 //     when a serving-host forward vhost will answer the CA's fetch instead —
 //     no local listener is attempted (the validated domain's DNS never
-//     points at the panel in that topology);
+//     points at the panel in that topology, and the panel itself never
+//     serves :80);
 //   - DNS-01 is available when dns-mng is configured and enabled.
 //
 // The caller must call stop() when done.
@@ -149,18 +150,12 @@ func (h *Hub) buildSolvers(forwarded bool) *solverSet {
 	}
 	hc := &http01Challenge{addr: http01ListenAddr}
 	if err := hc.start(); err != nil {
-		if sharedHTTP01Serving() {
-			// The panel's own HTTP stack is serving :80 and answers the
-			// challenge path from the shared registry, so http-01 stays
-			// usable even though the temporary bind failed — without this, a
-			// panel with a bound domain (its standard-port listener owns :80)
-			// could never validate http-01 and every auto issuance would be
-			// forced onto DNS-01.
-			h.log.Warn("http-01 temporary listener unavailable, challenges served by the panel port 80 listener", "err", err)
-			s.http = hc
-		} else {
-			h.log.Warn("http-01 challenge unavailable", "err", err)
-		}
+		// The temporary bind failed (usually the reverse proxy holds :80).
+		// HTTP-01 is then only usable through a serving-host forward vhost
+		// (the forwarded solver, installed by the HTTP01ForwardFactory);
+		// the panel itself never serves :80, so there is no shared-stack
+		// fallback to keep here.
+		h.log.Warn("http-01 challenge unavailable", "err", err)
 	} else {
 		s.http = hc
 	}

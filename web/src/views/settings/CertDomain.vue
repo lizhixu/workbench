@@ -126,78 +126,45 @@ async function detectIP(force = false) {
   }
 }
 
-const failedPorts = computed(() =>
-  (certStatus.value?.standard_ports || []).filter((p) => !p.listening),
-)
-
-// 当前可用的免端口入口：优先 HTTPS，其次 HTTP；都不可用时为空（主端口回退）。
-const activeEntryURL = computed(() => {
-  const domain = (certStatus.value?.panel_domain || '').trim()
-  if (!domain) return ''
-  const ports = certStatus.value?.standard_ports || []
-  if (certStatus.value?.ssl_enabled && ports.some((p) => p.port === 443 && p.listening)) {
-    return `https://${domain}`
-  }
-  if (ports.some((p) => p.port === 80 && p.listening)) return `http://${domain}`
-  return ''
-})
-
-// 标准端口监听失败时的可用入口：:443 不在监听时服务端会自动跳过强制 HTTPS
-// 跳转，避免把浏览器 301 到一个打不开的地址。
-const availableEntryHint = computed(() => {
-  const domain = (certStatus.value?.panel_domain || '').trim()
-  if (!domain || !failedPorts.value.length) return ''
-  if (activeEntryURL.value) {
-    const hint = `面板仍可通过 ${activeEntryURL.value} 访问`
-    return certStatus.value?.ssl_enabled && activeEntryURL.value.startsWith('http://')
-      ? `${hint}（:443 不可用，已跳过强制 HTTPS 跳转）`
-      : hint
-  }
-  return `免端口入口暂不可用，面板回退到 ${fallbackURL(domain)}`
-})
-
-// 绑定域名后标准端口（:80，面板 SSL 开启时含 :443）的免端口访问地址；
-// 主监听端口仅在标准端口不可用时作为回退（标准端口一旦监听，主端口对远程关闭）。
-function portlessURL(domain: string, scheme: 'http' | 'https' = 'http'): string {
-  return `${scheme}://${domain}`
-}
-
-function fallbackURL(domain: string, scheme: 'http' | 'https' = 'http'): string {
+// 面板只监听主端口：面板地址恒为 scheme://host:主端口（主端口恰好是 80/443
+// 时省略端口，面板默认跑 18789，一般都会带端口）。
+function panelURL(host: string, scheme: 'http' | 'https' = 'http'): string {
   const port = (certStatus.value?.panel_http_port || '').trim()
   if (!port || (scheme === 'http' && port === '80') || (scheme === 'https' && port === '443')) {
-    return `${scheme}://${domain}`
+    return `${scheme}://${host}`
   }
-  return `${scheme}://${domain}:${port}`
+  return `${scheme}://${host}:${port}`
 }
 
-// 关闭 HTTPS 后要引导到的地址：域名仍绑定且 :80 在监听时优先免端口地址，
-// 否则回落到「域名 + 主端口」（标准端口不可用时主端口才是合法回退）。
+// 当前面板地址：域名 + 主端口（scheme 跟面板 SSL）。
+const panelEntryURL = computed(() => {
+  const domain = (certStatus.value?.panel_domain || '').trim()
+  if (!domain) return ''
+  return panelURL(domain, certStatus.value?.ssl_enabled ? 'https' : 'http')
+})
+
+// 关闭 HTTPS 后要引导到的地址：域名仍绑定时用「域名 + 主端口」，
+// 否则用当前主机名 + 主端口。
 function preferredPanelURL(): string {
   const domain = (certStatus.value?.panel_domain || '').trim()
-  const port80 = (certStatus.value?.standard_ports || []).some((p) => p.port === 80 && p.listening)
-  if (domain && port80) return portlessURL(domain)
-  return fallbackURL(window.location.hostname)
+  if (domain) return panelURL(domain)
+  return panelURL(window.location.hostname)
 }
 
 // 绑定/解绑后当前地址立即失效（严格域名限制，旧地址的接口请求会被 403，
 // 无法再回读状态）或 TLS 已关闭，必须直接引导管理员到新地址，而不是留在
 // 旧页面里对着 403 / 连接失败发呆。
 function showMoveDialog(domain: string, opts: { title: string; sslReset?: boolean; ipCertPaused?: boolean }) {
-  const primary = portlessURL(domain)
-  const fallback = fallbackURL(domain)
+  const primary = panelURL(domain)
   const children = [
     h('p', `请使用以下地址重新打开面板：`),
     h('p', { style: 'margin-top:8px;font-family:monospace;font-size:13px' }, primary),
+    h(
+      'p',
+      { style: 'margin-top:6px;font-size:12px;color:var(--text-secondary)' },
+      `打不开时可在服务器本机用 ${panelURL('127.0.0.1')} 访问，或用解绑命令恢复 IP 访问。`,
+    ),
   ]
-  if (fallback !== primary) {
-    children.push(
-      h(
-        'p',
-        { style: 'margin-top:6px;font-size:12px;color:var(--text-secondary)' },
-        `打不开时可在服务器本机用 ${fallback} 访问，或用解绑命令恢复 IP 访问。`,
-      ),
-    )
-  }
   if (opts.sslReset) {
     children.push(
       h(
@@ -311,7 +278,7 @@ function unbindDomain() {
       h(
         'p',
         { style: 'margin-top:8px;color:#d03050' },
-        '解绑会同步关闭面板 SSL、清除证书绑定与强制 HTTPS，:443 HTTPS 监听也会停止。',
+        '解绑会同步关闭面板 SSL、清除证书绑定与强制 HTTPS。',
       ),
     )
   }
@@ -328,7 +295,7 @@ function unbindDomain() {
         message.success('已解绑，面板恢复 IP 访问')
         void detectIP()
         if (window.location.protocol === 'https:') {
-          const target = fallbackURL(window.location.hostname)
+          const target = panelURL(window.location.hostname)
           dialog.info({
             title: 'HTTPS 已关闭，请切换访问地址',
             content: () =>
@@ -589,28 +556,11 @@ onUnmounted(stopJobPoll)
               <template #icon><NIcon><CheckmarkCircleOutline /></NIcon></template>
               已绑定：{{ certStatus.panel_domain }}
             </NTag>
-            <NTag
-              v-for="p in certStatus.standard_ports || []"
-              :key="p.port"
-              size="small"
-              :type="p.listening ? 'success' : 'warning'"
-              :title="p.error || ''"
-            >
-              :{{ p.port }} {{ p.listening ? '已监听' : '监听失败' }}
-            </NTag>
             <NButton size="small" type="error" ghost @click="unbindDomain">解绑</NButton>
-
-            <NAlert v-if="failedPorts.length" type="warning" :show-icon="true" class="port-alert">
-              <template #header>标准端口监听失败</template>
-              <div v-for="p in failedPorts" :key="p.port">
-                <code>:{{ p.port }}</code> {{ p.error }}
-              </div>
-              <div v-if="availableEntryHint" class="port-error-hint">{{ availableEntryHint }}。</div>
-            </NAlert>
           </div>
           <p v-if="certStatus?.panel_domain" class="muted tip-hint bound-tip">
             仅可通过该域名访问（IP / 其他域名返回 403）。
-            <template v-if="activeEntryURL">免端口入口：<code>{{ activeEntryURL }}</code>。</template>
+            <template v-if="panelEntryURL">面板地址：<code>{{ panelEntryURL }}</code>。</template>
             Agent 安装包地址使用该域名，内网请确保能解析。
           </p>
           <NForm v-else label-placement="top" :show-feedback="false">
@@ -627,7 +577,7 @@ onUnmounted(stopJobPoll)
             </NFormItem>
           </NForm>
           <p class="muted tip-hint" style="margin: 8px 0 0">
-            自动提供 :80（HTTPS 开启时含 :443）免端口访问；更换域名会清除原证书绑定并关闭 HTTPS。
+            绑定后请用「域名:主端口」访问面板；更换域名会清除原证书绑定并关闭 HTTPS。
           </p>
 
           <NAlert type="warning" :show-icon="true" class="emergency-alert">
@@ -852,7 +802,7 @@ onUnmounted(stopJobPoll)
             </NFormItem>
           </NForm>
           <p class="muted tip-hint" style="margin: 8px 0 0; font-size: 12px">
-            启用后同时在 :443 提供免端口 HTTPS（需已绑定域名）；端口被占用时上方会显示占用进程。
+            启用后主端口提供 HTTPS（需已绑定域名并签发证书）。
           </p>
 
           <!-- 上传已有证书 -->
@@ -917,20 +867,6 @@ onUnmounted(stopJobPoll)
   gap: 12px;
   flex-wrap: wrap;
   margin-bottom: 4px;
-
-  .port-alert {
-    width: 100%;
-    margin-top: 4px;
-
-    code {
-      margin-right: 4px;
-    }
-  }
-
-  .port-error-hint {
-    margin-top: 6px;
-    font-size: 12px;
-  }
 }
 
 /* 绑定说明段落：普通块级段落，不再作为 .bound-row 的 flex 子项，

@@ -859,9 +859,9 @@ func (s *Store) SetOnAgentGRPCHostChange(fn func()) {
 }
 
 // SetServingStateProvider registers the callback BaseURL uses to learn what
-// the panel actually serves (standard-port listeners + primary port). It is
+// the panel actually serves (its primary port). It is
 // a callback, not a direct call, because settings cannot import the panel
-// security layer that owns the listeners (import cycle).
+// security layer that owns the listener (import cycle).
 func (s *Store) SetServingStateProvider(fn func() ServingState) {
 	s.mu.Lock()
 	s.servingProvider = fn

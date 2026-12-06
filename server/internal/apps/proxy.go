@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -2009,6 +2010,140 @@ func (h *ProxyHandler) ServingHostsForDomains(domains []string) map[string][]str
 		sort.Strings(list)
 	}
 	return out
+}
+
+// PanelHost resolves the host this panel itself runs on: the registered
+// agent whose hostname matches this process's OS hostname. It returns the
+// host id and the agent's public IP — the address a serving host can reach
+// the panel at directly (bypassing any CDN in front of the panel domain,
+// which does not forward the panel's primary port). ok=false when the panel
+// host is not enrolled or has no public IP; callers fall back to the panel
+// base URL. When several agents share the hostname, an online one wins.
+func (h *ProxyHandler) PanelHost() (hostID, publicIP string, ok bool) {
+	if h.reg == nil {
+		return "", "", false
+	}
+	hostname, err := os.Hostname()
+	if err != nil || hostname == "" {
+		return "", "", false
+	}
+	var fallbackID, fallbackIP string
+	for _, ag := range h.reg.ListAgents() {
+		if ag == nil || ag.Hostname != hostname {
+			continue
+		}
+		ip := strings.TrimSpace(ag.PublicIP)
+		if ip == "" {
+			continue
+		}
+		if ag.Status == "online" {
+			return ag.ID, ip, true
+		}
+		if fallbackID == "" {
+			fallbackID, fallbackIP = ag.ID, ip
+		}
+	}
+	if fallbackID != "" {
+		return fallbackID, fallbackIP, true
+	}
+	return "", "", false
+}
+
+// ServingHostsForDomainsWithPanel is ServingHostsForDomains plus the bound
+// panel domain: the panel domain's DNS points at the panel host, so its
+// http-01 forward vhost belongs on that host (the panel itself never
+// listens on :80). panelDomain "" disables the addition.
+func (h *ProxyHandler) ServingHostsForDomainsWithPanel(domains []string, panelDomain string) map[string][]string {
+	out := h.ServingHostsForDomains(domains)
+	domain := strings.ToLower(strings.TrimSpace(panelDomain))
+	if domain == "" {
+		return out
+	}
+	want := false
+	for _, d := range domains {
+		if strings.ToLower(strings.TrimSpace(d)) == domain {
+			want = true
+			break
+		}
+	}
+	if !want {
+		return out
+	}
+	hostID, _, ok := h.PanelHost()
+	if !ok {
+		return out
+	}
+	if out == nil {
+		out = make(map[string][]string)
+	}
+	for _, d := range out[hostID] {
+		if d == domain {
+			return out
+		}
+	}
+	out[hostID] = append(out[hostID], domain)
+	sort.Strings(out[hostID])
+	return out
+}
+
+// ReconcileLocalProxies re-binds the reverse proxy on every host that serves
+// application domains, once, at panel startup. The panel no longer holds
+// :80/:443, so a proxy left deaf by the old conflict (nginx could not bind
+// while the panel held the ports) must be reloaded once so it picks the ports
+// up; without this the app domains on the panel host stay dead until the
+// next bind/unbind/renewal touches the proxy. Best effort and log-only:
+// offline hosts are skipped, and a failure here never blocks startup.
+func (h *ProxyHandler) ReconcileLocalProxies() {
+	if h.store == nil || h.reg == nil {
+		return
+	}
+	seen := make(map[string]bool)
+	for _, a := range h.store.ListApps() {
+		if len(a.ProxyDomains) == 0 {
+			continue
+		}
+		mode := a.ProxyMode
+		if mode == "" {
+			mode = "local"
+		}
+		var hostID string
+		switch mode {
+		case "local":
+			hostID = a.HostID
+		case "gateway":
+			hostID = a.ProxyGatewayHostID
+		default:
+			continue
+		}
+		if hostID == "" || seen[hostID] {
+			continue
+		}
+		seen[hostID] = true
+		hub := h.reg.Hub(hostID)
+		if hub == nil {
+			h.log.Info("startup proxy reconcile skipped: host offline", "host_id", hostID)
+			continue
+		}
+		if ag := h.reg.GetAgent(hostID); ag != nil && strings.EqualFold(ag.OS, "windows") {
+			continue
+		}
+		h.pushMu.Lock()
+		ensureErr := h.ensureProxyNginx(hub)
+		var reloadErr error
+		if ensureErr == nil {
+			reloadErr = h.reloadNginx(hub)
+		}
+		h.pushMu.Unlock()
+		if ensureErr != nil {
+			h.log.Warn("startup proxy reconcile: ensure failed", "host_id", hostID, "error", ensureErr.Error())
+			continue
+		}
+		if reloadErr != nil {
+			h.log.Warn("startup proxy reconcile: reload failed", "host_id", hostID, "error", reloadErr.Error())
+			continue
+		}
+		h.log.Info("startup proxy reconcile: reverse proxy reloaded", "host_id", hostID)
+	}
 }
 
 // forwardUpstreamFor resolves the upstream (and websocket choice) of the single

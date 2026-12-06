@@ -846,45 +846,28 @@ func TestStoreBaseURLUsesServingState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// SSL off + request https + :80 serving: the actual entry is http,
-	// even though this request arrived over https on the primary port.
+	// The panel serves only on its primary port, so a bound domain always
+	// resolves to scheme://domain:primaryPort — the request scheme never
+	// decides it, even when the request arrived over https.
 	s.SetServingStateProvider(func() ServingState {
-		return ServingState{HTTPListening: true, PrimaryPort: "18789"}
+		return ServingState{PrimaryPort: "18789"}
 	})
-	if got, _ := s.BaseURL("https", "10.0.0.5:18789"); got != "http://panel.example.com" {
-		t.Fatalf("serving http = %q, want http://panel.example.com", got)
+	if got, _ := s.BaseURL("https", "10.0.0.5:18789"); got != "http://panel.example.com:18789" {
+		t.Fatalf("primary port (ssl off) = %q, want http://panel.example.com:18789", got)
+	}
+	if got := s.PrimaryPort(); got != "18789" {
+		t.Fatalf("PrimaryPort = %q, want 18789", got)
 	}
 
-	// SSL on + :443 serving: https, even though the request was http.
+	// Panel SSL flips the scheme; the port stays the primary port.
 	sslOn, _ := json.Marshal(true)
 	if err := s.SetMany(ScopeSystem, "", map[string]json.RawMessage{
 		"security.panel_ssl_enabled": sslOn,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s.SetServingStateProvider(func() ServingState {
-		return ServingState{HTTPSListening: true, HTTPListening: true, PrimaryPort: "18789"}
-	})
-	if got, _ := s.BaseURL("http", "10.0.0.5:18789"); got != "https://panel.example.com" {
-		t.Fatalf("serving https = %q, want https://panel.example.com", got)
-	}
-
-	// SSL on but :443 NOT serving, :80 serving: do not advertise https.
-	s.SetServingStateProvider(func() ServingState {
-		return ServingState{HTTPListening: true, PrimaryPort: "18789"}
-	})
-	if got, _ := s.BaseURL("https", "10.0.0.5:18789"); got != "http://panel.example.com" {
-		t.Fatalf("443 not serving = %q, want http://panel.example.com", got)
-	}
-
-	// Neither standard port serving: fall back to the primary port, with
-	// the scheme following panel SSL (the dynamic listener on it sniffs
-	// TLS when SSL is on).
-	s.SetServingStateProvider(func() ServingState {
-		return ServingState{PrimaryPort: "18789"}
-	})
 	if got, _ := s.BaseURL("http", "10.0.0.5:18789"); got != "https://panel.example.com:18789" {
-		t.Fatalf("primary fallback (ssl on) = %q, want https://panel.example.com:18789", got)
+		t.Fatalf("primary port (ssl on) = %q, want https://panel.example.com:18789", got)
 	}
 
 	sslOff, _ := json.Marshal(false)
@@ -894,13 +877,28 @@ func TestStoreBaseURLUsesServingState(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got, _ := s.BaseURL("https", "10.0.0.5:18789"); got != "http://panel.example.com:18789" {
-		t.Fatalf("primary fallback (ssl off) = %q, want http://panel.example.com:18789", got)
+		t.Fatalf("primary port (ssl off again) = %q, want http://panel.example.com:18789", got)
+	}
+
+	// A provider that reports no primary port falls back to the
+	// setting-only rule.
+	s.SetServingStateProvider(func() ServingState {
+		return ServingState{}
+	})
+	if got, _ := s.BaseURL("https", "10.0.0.5:18789"); got != "http://panel.example.com" {
+		t.Fatalf("empty primary port = %q, want http://panel.example.com", got)
+	}
+	if got := s.PrimaryPort(); got != "" {
+		t.Fatalf("PrimaryPort (empty) = %q, want empty", got)
 	}
 
 	// No provider at all: setting alone decides, still never the request.
 	s.SetServingStateProvider(nil)
 	if got, _ := s.BaseURL("https", "10.0.0.5:18789"); got != "http://panel.example.com" {
 		t.Fatalf("no provider = %q, want http://panel.example.com", got)
+	}
+	if got := s.PrimaryPort(); got != "" {
+		t.Fatalf("PrimaryPort (no provider) = %q, want empty", got)
 	}
 }
 

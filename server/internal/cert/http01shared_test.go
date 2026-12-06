@@ -49,11 +49,11 @@ func TestServeSharedHTTP01Scope(t *testing.T) {
 	}
 }
 
-// TestBuildSolversSharedHTTP01Fallback pins buildSolvers' probe behavior: when
-// the temporary :80 bind fails but an external stack is serving :80, the
-// http-01 solver must stay usable (a domain-bound panel owns :80 itself); with
-// no external stack the solver stays unavailable as before.
-func TestBuildSolversSharedHTTP01Fallback(t *testing.T) {
+// TestBuildSolversHTTP01UnavailableWhenBindFails pins buildSolvers' behavior
+// when the temporary :80 bind fails: there is no shared-stack fallback (the
+// panel never serves :80), so the http-01 solver stays unavailable and the
+// issuance must go through a serving-host forward vhost or DNS-01.
+func TestBuildSolversHTTP01UnavailableWhenBindFails(t *testing.T) {
 	// Occupy the port so the temporary listener cannot bind.
 	blocker, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -70,19 +70,9 @@ func TestBuildSolversSharedHTTP01Fallback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// No probe wired: unavailable, exactly like before the shared responder.
 	s := h.buildSolvers(false)
 	s.stop()
 	if s.hasAny() {
-		t.Fatal("solver set must be empty when the bind fails and no external stack serves :80")
-	}
-
-	SetSharedHTTP01Probe(func() bool { return true })
-	defer SetSharedHTTP01Probe(nil)
-
-	s = h.buildSolvers(false)
-	defer s.stop()
-	if s.http == nil {
-		t.Fatal("http-01 solver must stay usable while the external stack serves :80")
+		t.Fatal("solver set must be empty when the bind fails: no shared-stack fallback exists")
 	}
 }

@@ -686,43 +686,21 @@ func main() {
 	}
 	dynamicHTTPListener := panelsec.NewDynamicListener(httpLis, panelTLSConfig, settingsStore, log)
 
-	// Portless access: while a panel domain is bound, also serve the panel on
-	// :80 (and :443 when panel SSL is on), sharing the same handler. These
-	// listeners follow the domain/SSL settings live — started when the domain
-	// is bound, torn down when it is cleared — and retry on a timer so a port
-	// freed by another service is picked up without a restart. Bind failures
-	// (e.g. an app reverse proxy already holding :80) are reported via the
-	// panel cert status endpoint instead of failing the server.
+	// The panel serves only on its primary port and never listens on :80/:443:
+	// those belong to the application reverse proxy, and the panel holding
+	// them starved it of its listeners. A bound panel domain therefore
+	// resolves to scheme://domain:<primary port> (see settings/baseurl.go).
+	primaryPort := ""
 	if _, port, err := net.SplitHostPort(*httpAddr); err == nil {
-		panelsec.SetPanelHTTPPort(port)
+		primaryPort = port
 	}
-	stdPorts := panelsec.NewStandardPorts(settingsStore, hs.Handler, panelTLSConfig, *httpAddr, log)
-	panelsec.SetStandardPorts(stdPorts)
-	panelsec.SetContainerAppResolver(func(container string) string {
-		if app, ok := appStore.FindByContainer(container); ok {
-			return app.Name
-		}
-		return ""
-	})
-	stdPorts.Reconcile()
-	go stdPorts.Run(ctx)
-	settingsStore.SetOnChange(stdPorts.Reconcile)
-	// The panel's externally advertised address must follow what it
-	// actually serves, not how one request arrived (see settings/baseurl.go):
-	// bound-domain URLs come from the live standard-port listeners, with
-	// the primary port as fallback when neither standard port serves.
 	settingsStore.SetServingStateProvider(func() settings.ServingState {
-		return settings.ServingState{
-			HTTPSListening: panelsec.StandardPortListening(443),
-			HTTPListening:  panelsec.StandardPortListening(80),
-			PrimaryPort:    panelsec.PanelHTTPPort(),
-		}
+		return settings.ServingState{PrimaryPort: primaryPort}
 	})
 
-	// The standard-port listeners and the serving-state provider are wired
-	// before the primary listener starts serving, so the first request
-	// already sees the live serving state instead of the setting-only
-	// fallback for the panel's advertised address.
+	// The serving-state provider is wired before the primary listener starts
+	// serving, so the first request already sees the live serving state
+	// instead of the setting-only fallback for the panel's advertised address.
 	go func() {
 		log.Info("http/https server listening", "addr", *httpAddr)
 		if err := hs.Serve(dynamicHTTPListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -742,7 +720,6 @@ func main() {
 
 	// Cancel background worker tasks.
 	cancel()
-	stdPorts.Stop()
 
 	shutdownCtx, sc := context.WithTimeout(context.Background(), 5*time.Second)
 	defer sc()

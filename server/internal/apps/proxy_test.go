@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -1351,6 +1352,148 @@ func TestServingHostForDomains(t *testing.T) {
 	if _, ok := NewProxyHandler(nil, nil, nil).ServingHostForDomains([]string{"api.example.com"}); ok {
 		t.Error("nil store must not resolve a serving host")
 	}
+}
+
+// TestPanelHostResolvesByHostname pins the panel-host resolution the http-01
+// forward path depends on: the registered agent whose hostname matches this
+// process's OS hostname is the panel host, and its public IP is the address
+// a serving host can reach the panel at directly.
+func TestPanelHostResolvesByHostname(t *testing.T) {
+	hostname, err := os.Hostname()
+	if err != nil || hostname == "" {
+		t.Skip("no OS hostname in this environment")
+	}
+
+	// No registry: never resolves.
+	if _, _, ok := NewProxyHandler(nil, nil, nil).PanelHost(); ok {
+		t.Error("nil registry must not resolve a panel host")
+	}
+
+	reg := rpc.NewRegistry(t.TempDir(), nil)
+	ph := NewProxyHandler(reg, nil, nil)
+
+	// No agents yet: nothing to match.
+	if _, _, ok := ph.PanelHost(); ok {
+		t.Error("empty registry must not resolve a panel host")
+	}
+
+	// An agent with a different hostname is not the panel host.
+	tok := reg.IssueEnrollToken()
+	if _, _, err := reg.Register(context.Background(), &agentpb.RegisterRequest{
+		AgentId: "h_other", Hostname: "some-other-host", Os: "linux", PublicIp: "203.0.113.9",
+		EnrollToken: tok,
+	}, ""); err != nil {
+		t.Fatalf("Register other: %v", err)
+	}
+	if _, _, ok := ph.PanelHost(); ok {
+		t.Error("a differently-named agent must not resolve as the panel host")
+	}
+
+	// An agent with the panel hostname but no public IP is unusable for
+	// direct callbacks.
+	tok = reg.IssueEnrollToken()
+	if _, _, err := reg.Register(context.Background(), &agentpb.RegisterRequest{
+		AgentId: "h_noip", Hostname: hostname, Os: "linux",
+		EnrollToken: tok,
+	}, ""); err != nil {
+		t.Fatalf("Register no-ip: %v", err)
+	}
+	if _, _, ok := ph.PanelHost(); ok {
+		t.Error("panel host without a public IP must not resolve")
+	}
+
+	// The matching agent with a public IP resolves.
+	tok = reg.IssueEnrollToken()
+	if _, _, err := reg.Register(context.Background(), &agentpb.RegisterRequest{
+		AgentId: "h_panel", Hostname: hostname, Os: "linux", PublicIp: "203.0.113.45",
+		EnrollToken: tok,
+	}, ""); err != nil {
+		t.Fatalf("Register panel: %v", err)
+	}
+	hostID, ip, ok := ph.PanelHost()
+	if !ok || hostID != "h_panel" || ip != "203.0.113.45" {
+		t.Fatalf("PanelHost = (%q, %q, %v), want (h_panel, 203.0.113.45, true)", hostID, ip, ok)
+	}
+}
+
+// TestServingHostsForDomainsWithPanel pins the panel-domain addition to the
+// renewal-side host resolution: the panel domain's forward vhost belongs on
+// the panel host, app domains keep their own serving hosts, and the addition
+// only happens when the panel domain is actually being validated.
+func TestServingHostsForDomainsWithPanel(t *testing.T) {
+	hostname, err := os.Hostname()
+	if err != nil || hostname == "" {
+		t.Skip("no OS hostname in this environment")
+	}
+	reg := rpc.NewRegistry(t.TempDir(), nil)
+	tok := reg.IssueEnrollToken()
+	if _, _, err := reg.Register(context.Background(), &agentpb.RegisterRequest{
+		AgentId: "h_panel", Hostname: hostname, Os: "linux", PublicIp: "203.0.113.45",
+		EnrollToken: tok,
+	}, ""); err != nil {
+		t.Fatalf("Register panel: %v", err)
+	}
+
+	store := newTestStore(t)
+	if err := store.PutApp(&Application{
+		ID: "a_local", Name: "l", HostID: "h_app", ProxyMode: "local",
+		ProxyDomains: []DomainBinding{{Domain: "api.example.com"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ph := NewProxyHandler(reg, store, nil)
+
+	got := ph.ServingHostsForDomainsWithPanel([]string{"api.example.com", "panel.example.com"}, "panel.example.com")
+	if got["h_app"] == nil || len(got["h_app"]) != 1 || got["h_app"][0] != "api.example.com" {
+		t.Errorf("app domain: got %v, want h_app=[api.example.com]", got)
+	}
+	if got["h_panel"] == nil || len(got["h_panel"]) != 1 || got["h_panel"][0] != "panel.example.com" {
+		t.Errorf("panel domain: got %v, want h_panel=[panel.example.com]", got)
+	}
+
+	// Panel domain not in the requested set: no addition.
+	got = ph.ServingHostsForDomainsWithPanel([]string{"api.example.com"}, "panel.example.com")
+	if _, ok := got["h_panel"]; ok {
+		t.Errorf("panel domain not requested: got %v, want no h_panel entry", got)
+	}
+
+	// No panel domain configured: app-only resolution.
+	got = ph.ServingHostsForDomainsWithPanel([]string{"api.example.com", "panel.example.com"}, "")
+	if _, ok := got["h_panel"]; ok {
+		t.Errorf("empty panel domain: got %v, want no h_panel entry", got)
+	}
+
+	// Panel host not enrolled: the panel domain stays unresolved instead of
+	// guessing a host.
+	phNoReg := NewProxyHandler(nil, store, nil)
+	got = phNoReg.ServingHostsForDomainsWithPanel([]string{"panel.example.com"}, "panel.example.com")
+	if len(got) != 0 {
+		t.Errorf("no registry: got %v, want empty", got)
+	}
+}
+
+// TestReconcileLocalProxiesSkipsOfflineHosts pins the startup reconcile's
+// offline path: hosts with no live agent are skipped (log-only) and the call
+// never blocks startup or panics. The online reload path is exercised by
+// deployment, not unit tests — it needs a live agent hub.
+func TestReconcileLocalProxiesSkipsOfflineHosts(t *testing.T) {
+	store := newTestStore(t)
+	for _, a := range []*Application{
+		{ID: "a_local", Name: "l", HostID: "h_offline", ProxyMode: "local", ProxyDomains: []DomainBinding{{Domain: "api.example.com"}}},
+		{ID: "a_gw", Name: "g", HostID: "h_app2", ProxyMode: "gateway", ProxyGatewayHostID: "gw_offline", ProxyDomains: []DomainBinding{{Domain: "www.shop.org"}}},
+		{ID: "a_nodomain", Name: "n", HostID: "h_offline"},
+	} {
+		if err := store.PutApp(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg := rpc.NewRegistry(t.TempDir(), nil)
+	NewProxyHandler(reg, store, nil).ReconcileLocalProxies()
+
+	// Nil store / nil registry are equally safe.
+	NewProxyHandler(nil, nil, nil).ReconcileLocalProxies()
+	NewProxyHandler(nil, store, nil).ReconcileLocalProxies()
+	NewProxyHandler(reg, nil, nil).ReconcileLocalProxies()
 }
 
 // TestSamePendingBindingUsesSubmittedIntent pins the comparison used to reuse

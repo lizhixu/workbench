@@ -22,19 +22,17 @@ import (
 //
 // Precedence, highest first:
 //
-//  1. security.panel_domain — the bound panel domain. Its scheme and port
-//     come from what the panel actually serves, never from how this one
-//     request happened to arrive:
-//     - https://<domain> when panel SSL is on and :443 is actually
-//       listening (standard-port listener or the primary listener on :443);
-//     - http://<domain> when :80 is actually listening;
-//     - <scheme>://<domain>:<primary port> when neither standard port is
-//       serving — the primary port is the documented fallback entry then,
-//       and its scheme follows panel SSL (the dynamic listener sniffs
-//       TLS on it when SSL is on, plaintext otherwise);
-//     - without serving-state information (tests, embedded use) the
-//       setting alone decides: https when panel SSL is on, else http,
-//       on the standard ports.
+//  1. security.panel_domain — the bound panel domain. The panel serves
+//     only on its primary port (it never listens on :80/:443 — the
+//     reverse proxy owns those for application domains), so the address
+//     is always <scheme>://<domain>:<primary port>, with the scheme
+//     following panel SSL (the dynamic listener sniffs TLS on the
+//     primary port when SSL is on, plaintext otherwise). The primary
+//     port comes from the serving state provider (see ServingState);
+//     without serving-state information (tests, embedded use) the
+//     setting alone decides: https when panel SSL is on, else http,
+//     on the standard ports — a fallback for that case only, production
+//     always wires the provider.
 //     The request's scheme must NOT decide this: a bound-domain URL
 //     carries no port, so it always means the standard ports, and a
 //     request that arrived over https on the primary port proves nothing
@@ -43,7 +41,8 @@ import (
 //     the outermost service by design, so no reverse proxy in front of
 //     it is assumed: X-Forwarded-Proto is never trusted anywhere in this
 //     file, and a proxy that terminates TLS is not inferred from it — to
-//     advertise https, enable panel SSL so the panel itself serves :443.
+//     advertise https, enable panel SSL so the panel itself serves TLS
+//     on its primary port.
 //  2. the inbound request's scheme://Host — an unbound panel is reached by
 //     IP, so that address is what external parties get. This is the only
 //     case where the request scheme is used, and it means direct TLS
@@ -57,17 +56,13 @@ import (
 // where an agent downloads a backup).
 
 // ServingState describes what the panel actually serves right now. It is
-// supplied by the panel security layer (which owns the listeners) through
+// supplied by the panel security layer (which owns the listener) through
 // SetServingStateProvider; settings cannot import that layer (import cycle),
 // so the state arrives as a callback instead of a direct call.
 type ServingState struct {
-	// HTTPSListening reports whether :443 is currently serving the panel
-	// (standard-port listener, or the primary listener when it is :443).
-	HTTPSListening bool
-	// HTTPListening reports whether :80 is currently serving the panel.
-	HTTPListening bool
 	// PrimaryPort is the panel's primary listen port ("" when unknown).
-	// It is the fallback entry when neither standard port serves.
+	// The panel serves only on this port, so it is the only entry a
+	// bound domain ever resolves to.
 	PrimaryPort string
 }
 
@@ -111,12 +106,6 @@ func (s *Store) BaseURL(reqScheme, reqHost string) (string, bool) {
 	}
 	if provider := s.servingStateProvider(); provider != nil {
 		st := provider()
-		if sec.SSLEnabled && st.HTTPSListening {
-			return "https://" + domain, true
-		}
-		if st.HTTPListening {
-			return "http://" + domain, true
-		}
 		if st.PrimaryPort != "" {
 			scheme := "http"
 			if sec.SSLEnabled {
@@ -126,6 +115,19 @@ func (s *Store) BaseURL(reqScheme, reqHost string) (string, bool) {
 		}
 	}
 	return sec.BaseURL(reqScheme, reqHost)
+}
+
+// PrimaryPort reports the panel's primary listen port from the serving
+// state provider ("" when no provider is registered). The panel serves
+// only on this port, so it is the address every bound-domain URL carries.
+func (s *Store) PrimaryPort() string {
+	if s == nil {
+		return ""
+	}
+	if provider := s.servingStateProvider(); provider != nil {
+		return provider().PrimaryPort
+	}
+	return ""
 }
 
 // RequestBaseURL resolves the panel base URL for an inbound request. The

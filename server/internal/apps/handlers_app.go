@@ -35,6 +35,11 @@ type AppHandlers struct {
 	repoInspector      RepoInspectFunc
 	containerInspector ContainerInspectFunc
 	actionsSetup       ActionsSetupProvider
+	// Network preset wiring (injected by the router): read the global control
+	// plane URL / whether a preset key exists, and write the preset key.
+	// Nil = 组网配置不可用.
+	readNetworkPreset  func() (serverURL string, authKeySet bool)
+	saveNetworkAuthKey func(key string) error
 }
 
 // NewAppHandlers creates the application management handlers.
@@ -50,6 +55,17 @@ func (h *AppHandlers) SetActionsSetup(p ActionsSetupProvider) {
 // SetSettings supplies the trusted public URL used for upload restore callbacks.
 func (h *AppHandlers) SetSettings(s *settings.Store) {
 	h.settings = s
+}
+
+// SetNetworkPreset injects the global 组网预设 reader/writer (wired to
+// network.Store by the router): read yields the control-plane URL and whether
+// a preset key exists, save persists a new preset key.
+func (h *AppHandlers) SetNetworkPreset(
+	read func() (serverURL string, authKeySet bool),
+	save func(key string) error,
+) {
+	h.readNetworkPreset = read
+	h.saveNetworkAuthKey = save
 }
 
 // SetAI injects the AI assistant for deployment failure diagnosis.
@@ -95,6 +111,11 @@ func (h *AppHandlers) RegisterAppRoutes(readRG, writeRG, public *gin.RouterGroup
 	writeRG.POST("/apps/:id/start", h.startApp)
 	writeRG.POST("/apps/:id/restart", h.restartApp)
 	writeRG.POST("/apps/:id/actions/setup", h.setupActions)
+	// Headscale pre-auth keys are credentials: the command runs inside the app
+	// container (users create + preauthkeys create), so it rides the audited
+	// write group. The key is returned to the caller only and never persisted.
+	writeRG.POST("/apps/:id/headscale/preauthkey", h.generateHeadscalePreAuthKey)
+	writeRG.POST("/apps/:id/headscale/preauthkey/apply", h.applyHeadscalePreAuthKeyToNetwork)
 	// Service migration: moving an app across hosts (optionally with its
 	// volumes) is a high-risk mutation, so it rides the audited write group.
 	// The precheck only probes readiness and stays on the read group.

@@ -66,13 +66,18 @@ const DefaultActionsSecretPrefix = "WATCHMAN_"
 // buildActionsWorkflowYAML builds the Actions workflow committed by the
 // one-click setup. An empty dockerfile means the repo-root Dockerfile (no
 // `file:` line); otherwise the path is emitted as the build step's `file:`
-// (repo-relative, validated by normalizeActionsDockerfilePath). secretPrefix
+// (repo-relative, validated by normalizeActionsDockerfilePath). buildContext
+// is the build step's `context:` and must match what the panel itself uses
+// when deploying (Application.BuildContext): a subdirectory Dockerfile
+// (edge/Dockerfile) that copies paths relative to its own directory needs
+// `context: edge`, otherwise BuildKit resolves those COPY sources against the
+// repository root and fails with `"/scripts": not found`. secretPrefix
 // namespaces the webhook secrets so several apps can share one repository
 // without overwriting each other's `WATCHMAN_WEBHOOK_*`; buildArgs are
 // emitted as `with: build-args: |` lines (KEY=VALUE each) and are needed by
 // repos whose Dockerfile defaults to in-China mirrors while building on
 // GitHub-hosted runners.
-func buildActionsWorkflowYAML(app *Application, branch, dockerfile, secretPrefix string, buildArgs []string) string {
+func buildActionsWorkflowYAML(app *Application, branch, dockerfile, buildContext, secretPrefix string, buildArgs []string) string {
 	meta := resolveActionsImageMeta(app)
 	br := strings.TrimSpace(branch)
 	if br == "" {
@@ -87,6 +92,10 @@ func buildActionsWorkflowYAML(app *Application, branch, dockerfile, secretPrefix
 	fileLine := ""
 	if df := strings.TrimSpace(dockerfile); df != "" {
 		fileLine = fmt.Sprintf("\n          file: %s", df)
+	}
+	ctx := strings.TrimSpace(buildContext)
+	if ctx == "" {
+		ctx = "."
 	}
 	buildArgsBlock := ""
 	if len(buildArgs) > 0 {
@@ -133,7 +142,7 @@ jobs:
 
       - uses: docker/build-push-action@v6
         with:
-          context: .%s
+          context: %s%s
           push: true
           tags: |
             %s:sha-${{ github.sha }}
@@ -147,7 +156,7 @@ jobs:
             -H "Authorization: Bearer ${{ secrets.%sWEBHOOK_TOKEN }}" \
             -H "Content-Type: application/json" \
             -d %s
-`, br, permsBlock, loginBlock, fileLine, meta.ImgRepo, meta.ImgRepo, cacheScope, cacheScope, buildArgsBlock, secretPrefix, secretPrefix, webhookBody)
+`, br, permsBlock, loginBlock, ctx, fileLine, meta.ImgRepo, meta.ImgRepo, cacheScope, cacheScope, buildArgsBlock, secretPrefix, secretPrefix, webhookBody)
 }
 
 // actionsCacheScope derives a stable per-image GHA cache scope from the image
@@ -198,6 +207,38 @@ func normalizeActionsDockerfilePath(raw string) (string, error) {
 	}
 	if len(kept) == 0 {
 		return "", fmt.Errorf("Dockerfile 路径格式无效: %q", raw)
+	}
+	return strings.Join(kept, "/"), nil
+}
+
+// normalizeActionsBuildContext normalizes the repo-relative build context used
+// by the generated Actions workflow. Empty and "." both mean the repository
+// root. The value must stay a repo-relative directory (no absolute path, no
+// backslash, no `..`) because it is committed into a workflow that builds
+// whatever the repository contains.
+func normalizeActionsBuildContext(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "." {
+		return ".", nil
+	}
+	if strings.Contains(s, "\\") {
+		return "", fmt.Errorf("构建上下文不能包含反斜杠: %q", raw)
+	}
+	if strings.HasPrefix(s, "/") {
+		return "", fmt.Errorf("构建上下文必须为仓库相对路径: %q", raw)
+	}
+	var kept []string
+	for _, seg := range strings.Split(s, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			return "", fmt.Errorf("构建上下文不能包含 ..: %q", raw)
+		}
+		kept = append(kept, seg)
+	}
+	if len(kept) == 0 {
+		return ".", nil
 	}
 	return strings.Join(kept, "/"), nil
 }
@@ -327,6 +368,7 @@ func (h *AppHandlers) setupActions(c *gin.Context) {
 		Repo                   string `json:"repo"`
 		Branch                 string `json:"branch"`
 		Dockerfile             string `json:"dockerfile"`
+		BuildContext           string `json:"build_context"`
 		WorkflowPath           string `json:"workflow_path"`
 		SecretPrefix           string `json:"secret_prefix"`
 		BuildArgs              string `json:"build_args"`
@@ -356,6 +398,18 @@ func (h *AppHandlers) setupActions(c *gin.Context) {
 	}
 
 	dockerfile, err := normalizeActionsDockerfilePath(req.Dockerfile)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	// Build context 默认沿用应用自身的构建上下文：面板部署与 CI 构建必须指向
+	// 同一个目录，否则子目录 Dockerfile 里的 COPY 会在 CI 上解析到仓库根而失败。
+	ctxInput := strings.TrimSpace(req.BuildContext)
+	if ctxInput == "" {
+		ctxInput = strings.TrimSpace(app.BuildContext)
+	}
+	buildContext, err := normalizeActionsBuildContext(ctxInput)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -429,7 +483,7 @@ func (h *AppHandlers) setupActions(c *gin.Context) {
 		Branch:       branch,
 		WorkflowPath: workflowPath,
 		BuildWorkflow: func(resolvedBranch string) string {
-			return buildActionsWorkflowYAML(app, resolvedBranch, dockerfile, secretPrefix, buildArgs)
+			return buildActionsWorkflowYAML(app, resolvedBranch, dockerfile, buildContext, secretPrefix, buildArgs)
 		},
 		WriteSecrets:  writeSecrets,
 		WriteWorkflow: writeWorkflow,

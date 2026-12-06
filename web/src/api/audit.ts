@@ -131,6 +131,8 @@ export const actionLabels: Record<string, string> = {
   github_app_disconnect: '断开 GitHub App',
   github_app_install_sync: '同步 GitHub App 安装',
   app_actions_setup: '推送 Actions 工作流与密钥',
+  app_headscale_preauthkey: '生成 Headscale 预授权密钥',
+  app_headscale_preauthkey_apply: '写入组网预设 Auth Key',
   app_migrate: '迁移应用',
   app_volume_backup: '备份应用挂载卷',
   app_volume_restore: '恢复应用挂载卷',

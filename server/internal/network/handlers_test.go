@@ -94,8 +94,9 @@ func TestValidateServerURL(t *testing.T) {
 	}
 }
 
-// TestProbeControlPlane: TCP proves something listens, GET /key proves
-// it is a Headscale (the endpoint tailscaled itself fetches, no auth).
+// TestProbeControlPlane: TCP proves something listens; the Headscale
+// fingerprint comes from the anonymous /key (with the capability version a
+// real client sends) or /health endpoints.
 func TestProbeControlPlane(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -118,7 +119,45 @@ func TestProbeControlPlane(t *testing.T) {
 		t.Errorf("latency must be >= 0, got %d", h.LatencyMs)
 	}
 
-	// Something else listens but has no /key: reachable, not a Headscale.
+	// A real Headscale rejects a bare GET /key with 400 ("requested version
+	// not supported") and only answers when the capability version is in the
+	// query. Probing without it used to label every live Headscale as
+	// "reachable, not a Headscale"; the probe must therefore carry ?v=.
+	strict := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/key" {
+			if r.URL.Query().Get("v") == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"publicKey":"abc"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer strict.Close()
+	h = probeControlPlane(ctx, strict.URL)
+	if !h.Reachable || !h.IsHeadscale {
+		t.Errorf("strict headscale (400 on bare /key): reachable=%v is_headscale=%v, want both true (%+v)", h.Reachable, h.IsHeadscale, h)
+	}
+
+	// Headscale builds that reject our capability version still answer the
+	// unauthenticated /health liveness endpoint.
+	healthOnly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"Pass"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer healthOnly.Close()
+	h = probeControlPlane(ctx, healthOnly.URL)
+	if !h.Reachable || !h.IsHeadscale {
+		t.Errorf("health-only headscale: reachable=%v is_headscale=%v, want both true (%+v)", h.Reachable, h.IsHeadscale, h)
+	}
+
+	// Something else listens but answers neither endpoint: reachable, not a Headscale.
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	}))

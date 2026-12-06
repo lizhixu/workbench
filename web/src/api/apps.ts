@@ -651,6 +651,8 @@ export interface ActionsSetupReq {
   repo?: string
   branch?: string
   dockerfile?: string
+  /** 构建上下文（仓库相对目录，默认 .）；与面板部署的 build_context 保持一致。 */
+  build_context?: string
   /** 工作流文件路径，默认 .github/workflows/watchman-deploy.yml；同仓库多应用各自取不同文件名。 */
   workflow_path?: string
   /** Secrets 前缀，默认 WATCHMAN_；同仓库多应用各自取不同前缀，否则互相覆盖 webhook URL/token。 */
@@ -684,4 +686,47 @@ export function setupAppActions(id: string, req: ActionsSetupReq) {
   return unwrap<ActionsSetupResponse>(
     http.post(`/apps/${id}/actions/setup`, req, { timeout: 45000 }),
   )
+}
+
+/** Headscale 预授权密钥：仅 template 来源且 template_id=headscale 的应用可用。 */
+export interface HeadscalePreAuthKeyReq {
+  /** Headscale 用户名，缺省 watchman */
+  user?: string
+  /** 可复用密钥（可被多台节点重复使用），缺省 true */
+  reusable?: boolean
+  /** 有效期（形如 24h / 720h），缺省 24h */
+  expiry?: string
+}
+
+export interface HeadscalePreAuthKeyResp {
+  key: string
+  user: string
+  user_id?: number
+  reusable: boolean
+  expiry: string
+  container: string
+}
+
+export function generateHeadscalePreAuthKey(id: string, req: HeadscalePreAuthKeyReq) {
+  // 三次 docker exec（user ensure / users list / preauthkeys create），放长超时。
+  return unwrap<{ data: HeadscalePreAuthKeyResp }>(
+    http.post(`/apps/${id}/headscale/preauthkey`, req, { timeout: 90000 }),
+  ).then((r) => r.data)
+}
+
+export interface HeadscalePreAuthKeyApplyResp {
+  auth_key_set: boolean
+  /** 组网当前的控制面地址（未配置为空） */
+  control_plane_url?: string
+  /** 本应用模板参数里的 SERVER_URL */
+  app_server_url?: string
+  /** 两者是否指向同一实例（按 host 比较；任一为空视为未知、不告警） */
+  server_url_match?: boolean
+}
+
+/** 把生成（或粘贴）的密钥写成组网全局预设 Auth Key。 */
+export function applyHeadscalePreAuthKeyToNetwork(id: string, key: string) {
+  return unwrap<{ data: HeadscalePreAuthKeyApplyResp }>(
+    http.post(`/apps/${id}/headscale/preauthkey/apply`, { key }),
+  ).then((r) => r.data)
 }

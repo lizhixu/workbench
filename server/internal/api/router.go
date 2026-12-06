@@ -308,6 +308,21 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 		appWrite := authed.Group("", auth.RequireRole(auth.RoleAdmin, auth.RoleOperator), h.auditMutation())
 		appHandlers := apps.NewAppHandlers(reg, appStore, appEngine)
 		appHandlers.SetSettings(settingsStore)
+		// Headscale 预授权密钥可在应用详情页一键写入组网预设；写入只改
+		// 全局 auth_key，不动控制面地址，因此不需要重跑控制面探测。
+		if networkStore != nil {
+			appHandlers.SetNetworkPreset(
+				func() (string, bool) {
+					cfg := networkStore.GetConfig()
+					return cfg.ServerURL, strings.TrimSpace(cfg.AuthKey) != ""
+				},
+				func(key string) error {
+					cfg := networkStore.GetConfig()
+					cfg.AuthKey = key
+					return networkStore.UpdateConfig(cfg)
+				},
+			)
+		}
 		appHandlers.SetProbers(registry.Inspect, repoInspector.InspectRepo)
 		var imgVaultFn apps.ImageVaultFunc
 		if vaultStore != nil {
@@ -2636,6 +2651,10 @@ func deriveAllMutationRules() []mutationRule {
 		{http.MethodDelete, "/api/v1/github-app", "github_app_disconnect", "system", "", audit.RiskHigh, "断开 GitHub App"},
 		{http.MethodPost, "/api/v1/github-app/installations/sync", "github_app_install_sync", "system", "", "", "同步 GitHub App 安装"},
 		{http.MethodPost, "/api/v1/apps/:id/actions/setup", "app_actions_setup", "app", "id", audit.RiskHigh, "推送 GitHub Actions 工作流与密钥到仓库"},
+		// Headscale pre-auth key generation mints a network credential inside the
+		// app container (users create + preauthkeys create) — high-risk.
+		{http.MethodPost, "/api/v1/apps/:id/headscale/preauthkey", "app_headscale_preauthkey", "app", "id", audit.RiskHigh, "生成 Headscale 预授权密钥"},
+		{http.MethodPost, "/api/v1/apps/:id/headscale/preauthkey/apply", "app_headscale_preauthkey_apply", "app", "id", audit.RiskHigh, "写入组网预设 Auth Key"},
 		// Cross-host service migration: moves the app (and optionally its
 		// volumes, via S3) to another host and reroutes traffic — high-risk.
 		{http.MethodPost, "/api/v1/apps/:id/migrate", "app_migrate", "app", "id", audit.RiskHigh, "迁移应用"},

@@ -13,8 +13,8 @@ import (
 )
 
 // ControlPlaneHealth is the result of probing a Headscale login server.
-// Reachable means something answers on the address; IsHeadscale means
-// the answer came from a Headscale (GET /key returned 200).
+// Reachable means something answers on the address; IsHeadscale means the
+// answer carried a Headscale fingerprint (see headscaleProbePaths).
 type ControlPlaneHealth struct {
 	ServerURL   string    `json:"server_url"`
 	Reachable   bool      `json:"reachable"`
@@ -77,12 +77,28 @@ func validateServerURL(raw string) error {
 	return nil
 }
 
+// headscaleProbePaths are the anonymous endpoints that positively identify a
+// Headscale, tried in order; the first 200 wins.
+//
+// /health leads because it is version-independent: a live Headscale answers it
+// with 200 regardless of the client capability version (verified against a
+// running Headscale, which rejected both a bare /key and /key?v=68 with
+// "unsupported client version"). It is the same path the deployment template's
+// health check uses.
+//
+// /key is the Noise public-key endpoint tailscaled itself fetches without
+// authentication. It only answers when the capability version comes in through
+// ?v= — a bare GET /key returns 400 ("capability version must be set"), which
+// is exactly why every real Headscale used to be reported as "reachable but
+// not a Headscale". It stays as the fallback for builds without /health.
+var headscaleProbePaths = []string{"/health", "/key?v=68"}
+
 // probeControlPlane checks whether a Headscale login server answers.
-// A TCP connect proves something listens on the address; GET /key is
-// the endpoint tailscaled itself fetches without authentication, so a
-// 200 there proves the listener is a Headscale. Any HTTP response at
-// all counts as reachable — a 403 from a fronting proxy still means
-// the address answers; only the Headscale confirmation stays false.
+// A TCP connect proves something listens on the address; the endpoints in
+// headscaleProbePaths answer without authentication, so a 200 there proves
+// the listener is a Headscale. Any HTTP response at all counts as reachable —
+// a 403 from a fronting proxy still means the address answers; only the
+// Headscale confirmation stays false.
 //
 // The probe never takes longer than the caller's context deadline;
 // the TCP dial itself is capped at 3 seconds.
@@ -113,27 +129,40 @@ func probeControlPlane(ctx context.Context, serverURL string) ControlPlaneHealth
 	_ = conn.Close()
 	health.Reachable = true
 
-	keyURL := strings.TrimRight(serverURL, "/") + "/key"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, keyURL, nil)
-	if err != nil {
-		return health
-	}
+	base := strings.TrimRight(serverURL, "/")
 	client := &http.Client{
 		Timeout: 3 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
+	for _, path := range headscaleProbePaths {
+		status, err := probeHTTPStatus(ctx, client, base+path)
+		if err != nil {
+			continue
+		}
+		if status == http.StatusOK {
+			health.IsHeadscale = true
+			break
+		}
+	}
+	return health
+}
+
+// probeHTTPStatus performs one anonymous GET and returns only the status code
+// (the body is drained so the connection can be reused).
+func probeHTTPStatus(ctx context.Context, client *http.Client, target string) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return 0, err
+	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return health
+		return 0, err
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		health.IsHeadscale = true
-	}
-	return health
+	return resp.StatusCode, nil
 }
 
 // dialErrorText turns a dial failure into an actionable Chinese reason.

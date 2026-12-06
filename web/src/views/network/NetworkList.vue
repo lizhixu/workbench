@@ -1047,7 +1047,7 @@ onMounted(loadData)
               控制面可达（Headscale，延迟 {{ controlPlaneHealth.latency_ms }}ms）
             </template>
             <template v-else-if="controlPlaneHealth.reachable">
-              地址可达，但不是 Headscale（/key 无响应）
+              地址可达，但未识别为 Headscale（/key 与 /health 均未通过）
             </template>
             <template v-else>
               控制面不可达：{{ controlPlaneHealth.error || '连接失败' }}
@@ -1065,6 +1065,9 @@ onMounted(loadData)
             :input-props="{ autocomplete: 'new-password' }"
             :placeholder="authKeySet ? '已设置，留空保持不变，输入新值则替换' : '例如: hskey-auth-xxxxxxx'"
           />
+          <div v-if="config.control_plane === 'headscale'" class="authkey-hint">
+            密钥属于某台 Headscale 实例：到应用中心该 Headscale 应用的详情页「预授权密钥」卡片生成，可一键写入这里。
+          </div>
         </NFormItem>
 
         <NFormItem label="自动接受子网路由 (--accept-routes)">
@@ -1369,6 +1372,14 @@ onMounted(loadData)
 .force-save-note {
   margin-top: 12px;
   font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+// 预设 Auth Key 下方的指引：密钥在 Headscale 应用详情页生成（不在此处生成）
+.authkey-hint {
+  margin-top: 6px;
+  font-size: 12px;
   line-height: 1.5;
   color: var(--text-secondary);
 }

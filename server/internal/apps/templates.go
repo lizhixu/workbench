@@ -184,7 +184,7 @@ var Catalog = []AppTemplate{
 		Category:      "network",
 		Icon:          "GitNetworkOutline",
 		Version:       "0.29.3",
-		Description:   "开源 Tailscale 控制面（Headscale），自建异地组网服务端：部署后在「异地组网 → 控制面设置」把登录服务器地址改成这里填的地址，主机即可加入该组网。config.yaml 由模板自动生成，重新部署会覆盖手改内容。",
+		Description:   "开源 Tailscale 控制面（Headscale），自建异地组网服务端：部署后在「异地组网 → 控制面设置」把登录服务器地址改成这里填的地址，主机即可加入该组网；预授权密钥在本应用详情页「预授权密钥」卡片一键生成并可写入组网预设。config.yaml 由模板自动生成，重新部署会覆盖手改内容。",
 		Image:         "headscale/headscale:0.29.3",
 		Command:       []string{"serve"},
 		DefaultPort:   18090,

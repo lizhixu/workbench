@@ -24,6 +24,7 @@ import {
   volumeArchiveDownloadUrl, type VolumeArchive, type DiscoveredVolume,
   type VolumeScanMatch, type VolumeItemArchive,
   listAppCatalog, type AppTemplate,
+  generateHeadscalePreAuthKey, applyHeadscalePreAuthKeyToNetwork, type HeadscalePreAuthKeyResp,
 } from '../../api/apps'
 import { listCredentials, type Credential } from '../../api/vault'
 import {
@@ -35,7 +36,7 @@ import {
   type CertCover, type Certificate, type ProxyBindDomain,
 } from '../../api/certs'
 import { dockerAll, installDocker, listHosts, type DockerInstallSource } from '../../api/hosts'
-import { listNetworkNodes } from '../../api/network'
+import { getNetworkConfig, listNetworkNodes } from '../../api/network'
 import {
   getGitHubAppStatus,
   listGitHubAppBranches,
@@ -864,11 +865,126 @@ async function loadApp() {
     syncForwardForm()
     syncProxyForm()
     syncEnvRows()
+    if (isHeadscaleApp.value) void loadHsPresetState()
   } catch (e: any) {
     message.error(e.message || '获取应用信息失败')
   }
   await loadAppTerminalContainers()
 }
+
+// ---- Headscale 预授权密钥（应用详情页）----
+// pre-auth key 是这台 Headscale 实例的凭据，入口因此放在应用详情，而不是组网设置；
+// 组网设置只是它的消费者，生成后可一键写进全局预设。
+const isHeadscaleApp = computed(
+  () => app.value?.source_type === 'template' && (app.value?.template_id || '').toLowerCase() === 'headscale',
+)
+const hsKeyModal = ref(false)
+const hsKeyForm = ref({ user: 'watchman', reusable: true, expiry: '24h' })
+const hsKeyGenerating = ref(false)
+const hsKeyResult = ref<HeadscalePreAuthKeyResp | null>(null)
+const hsKeyCopied = ref(false)
+const hsKeyApplying = ref(false)
+const hsPresetSet = ref(false)
+const hsPresetLoading = ref(false)
+/** 组网当前的控制面地址；与下面的应用地址不一致时给出明确告警。 */
+const hsControlPlaneURL = ref('')
+
+/** 应用模板参数里的登录地址（即这台 Headscale 实例对外自报的身份）。 */
+const hsAppServerURL = computed(() => {
+  const params = (app.value?.template_params || {}) as Record<string, string>
+  return (params.SERVER_URL || '').trim()
+})
+
+function hostOf(raw: string): string {
+  const v = (raw || '').trim()
+  if (!v) return ''
+  let host = ''
+  try {
+    host = new URL(v.includes('://') ? v : `http://${v}`).hostname.toLowerCase()
+  } catch {
+    return ''
+  }
+  // 与服务端归一规则一致：回环写法不同但是同一台机器，不算不一致。
+  if (['localhost', '::1', '0.0.0.0', '[::1]'].includes(host)) return '127.0.0.1'
+  return host
+}
+
+/**
+ * 预设密钥属于某台具体实例：组网指向的地址和应用自己的 SERVER_URL 若是两台机器，
+ * 写进预设的密钥会让所有节点入网失败且报错晦涩。任一为空时不告警（还没配置完）。
+ */
+const hsServerMismatch = computed(() => {
+  const a = hostOf(hsControlPlaneURL.value)
+  const b = hostOf(hsAppServerURL.value)
+  return !!a && !!b && a !== b
+})
+
+async function loadHsPresetState() {
+  hsPresetLoading.value = true
+  try {
+    const cfg = await getNetworkConfig()
+    hsPresetSet.value = !!cfg.auth_key_set
+    hsControlPlaneURL.value = cfg.server_url || ''
+  } catch {
+    // 读不到组网配置就按「未配置」展示，不打断应用详情主流程
+    hsPresetSet.value = false
+  } finally {
+    hsPresetLoading.value = false
+  }
+}
+
+function openHsKeyModal() {
+  hsKeyResult.value = null
+  hsKeyCopied.value = false
+  hsKeyModal.value = true
+}
+
+async function generateHsKey() {
+  hsKeyGenerating.value = true
+  hsKeyResult.value = null
+  try {
+    hsKeyResult.value = await generateHeadscalePreAuthKey(appId.value, {
+      user: hsKeyForm.value.user.trim(),
+      reusable: hsKeyForm.value.reusable,
+      expiry: hsKeyForm.value.expiry.trim(),
+    })
+    hsKeyCopied.value = false
+  } catch (e: any) {
+    message.error(e.message || '生成预授权密钥失败')
+  } finally {
+    hsKeyGenerating.value = false
+  }
+}
+
+async function copyHsKey() {
+  if (!hsKeyResult.value) return
+  await copyToClipboard(hsKeyResult.value.key)
+  hsKeyCopied.value = true
+}
+
+async function applyHsKey() {
+  if (!hsKeyResult.value) return
+  hsKeyApplying.value = true
+  try {
+    const res = await applyHeadscalePreAuthKeyToNetwork(appId.value, hsKeyResult.value.key)
+    hsPresetSet.value = true
+    if (res.control_plane_url !== undefined) hsControlPlaneURL.value = res.control_plane_url
+    hsKeyModal.value = false
+    if (res.server_url_match === false) {
+      message.warning(
+        `已写入，但组网控制面地址（${res.control_plane_url || '未配置'}）与本应用（${res.app_server_url || '未配置'}）不是同一实例，节点入网会被拒；请先在「异地组网 → 控制面设置」把地址改成这台 Headscale`,
+        { duration: 8000 },
+      )
+    } else {
+      message.success('已写入「异地组网 → 预设 Auth Key」，所有主机加入组网时默认使用')
+    }
+  } catch (e: any) {
+    message.error(e.message || '写入组网预设失败')
+  } finally {
+    hsKeyApplying.value = false
+  }
+}
+
 
 async function saveAndRedeployCompose() {
   if (!composeEditContent.value.trim()) {
@@ -2739,6 +2855,7 @@ const showWorkflowModal = ref(false)
 const actionsPushRepo = ref<string | null>(null)
 const actionsPushBranch = ref<string | null>('main')
 const actionsDockerfile = ref('')
+const actionsBuildContext = ref('.')
 const actionsWorkflowPath = ref('.github/workflows/watchman-deploy.yml')
 const actionsSecretPrefix = ref('WATCHMAN_')
 const actionsBuildArgs = ref('')
@@ -2840,6 +2957,11 @@ function openWorkflowModal() {
   actionsPushRepo.value = normalizeRepoUrl(curRepo) || curRepo || null
   actionsPushBranch.value = 'main'
   actionsDockerfile.value = ''
+  // 预填应用自身的构建上下文：面板部署与 CI 必须指向同一目录，否则子目录
+  // Dockerfile 里的 COPY 会在 runner 上解析到仓库根而报 `"/scripts": not found`。
+  const df = (app.value?.dockerfile || '').trim()
+  if (df && df !== 'Dockerfile') actionsDockerfile.value = df
+  actionsBuildContext.value = (app.value?.build_context || '').trim() || '.'
   actionsWorkflowPath.value = '.github/workflows/watchman-deploy.yml'
   actionsSecretPrefix.value = 'WATCHMAN_'
   actionsBuildArgs.value = ''
@@ -2878,6 +3000,7 @@ async function pushActionsToRepo() {
       repo: repoVal,
       branch: (actionsPushBranch.value || '').trim() || undefined,
       dockerfile: (actionsDockerfile.value || '').trim() || undefined,
+      build_context: (actionsBuildContext.value || '').trim() || undefined,
       workflow_path: (actionsWorkflowPath.value || '').trim() || undefined,
       secret_prefix: (actionsSecretPrefix.value || '').trim() || undefined,
       build_args: (actionsBuildArgs.value || '').trim() || undefined,
@@ -2960,6 +3083,15 @@ const actionsParsedBuildArgs = computed(() =>
     .map((l) => l.trim())
     .filter((l) => l !== '' && !l.startsWith('#')),
 )
+const actionsDockerfileDir = computed(() => {
+  const df = (actionsDockerfile.value || '').trim().replace(/^\.\/+/, '')
+  const i = df.lastIndexOf('/')
+  return i > 0 ? df.slice(0, i) : ''
+})
+const actionsContextMismatch = computed(() => {
+  const ctx = (actionsBuildContext.value || '').trim()
+  return !!actionsDockerfileDir.value && (ctx === '' || ctx === '.' || ctx === './')
+})
 const actionsCacheScope = computed(() => {
   const s = actionsImageInfo.value.imgRepo.toLowerCase()
   const cleaned = s.replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '')
@@ -2986,6 +3118,7 @@ const actionsWorkflowYAML = computed(() => {
           password: \${{ secrets.REGISTRY_PASSWORD }}`
   const triggerBranch = (actionsPushBranch.value || '').trim() || 'main'
   const dockerfile = (actionsDockerfile.value || '').trim()
+  const buildContext = (actionsBuildContext.value || '').trim() || '.'
   const fileLine = dockerfile ? `\n          file: ${dockerfile}` : ''
   const prefix = actionsSecretPrefixNormalized.value
   const buildArgs = actionsParsedBuildArgs.value
@@ -3013,7 +3146,7 @@ ${loginBlock}
 
       - uses: docker/build-push-action@v6
         with:
-          context: .${fileLine}
+          context: ${buildContext}${fileLine}
           push: true
           tags: |
             ${imgRepo}:sha-\${{ github.sha }}
@@ -3625,6 +3758,37 @@ onUnmounted(() => {
                 </NSpace>
               </NDescriptionsItem>
             </NDescriptions>
+
+            <div v-if="isHeadscaleApp" class="hs-key-card">
+              <div class="hs-key-head">
+                <div class="hs-key-head-text">
+                  <div class="hs-key-title">
+                    预授权密钥（pre-auth key）
+                    <NTag v-if="hsPresetLoading" size="tiny" :bordered="false">读取中…</NTag>
+                    <NTag v-else-if="hsPresetSet" size="tiny" type="success" :bordered="false">已写入组网预设</NTag>
+                    <NTag v-else size="tiny" :bordered="false">组网预设未配置</NTag>
+                  </div>
+                  <div class="hs-key-desc">
+                    节点用 <code>tailscale up --authkey=&lt;key&gt; --login-server=&lt;本应用地址&gt;</code> 自动入网。
+                    密钥在应用容器内现场生成、只回显一次，服务端不保存。
+                  </div>
+                </div>
+                <NButton size="small" type="primary" secondary :disabled="!canWrite" @click="openHsKeyModal">
+                  生成密钥
+                </NButton>
+              </div>
+              <NAlert v-if="hsServerMismatch" type="warning" :show-icon="true" class="hs-key-mismatch">
+                <template #header>组网控制面地址与本应用不是同一实例</template>
+                <div>
+                  组网指向 <code class="mono">{{ hsControlPlaneURL }}</code>，本应用是
+                  <code class="mono">{{ hsAppServerURL }}</code>。写进去的密钥由本应用签发，节点按组网地址入网会被拒；
+                  请先把「异地组网 → 控制面设置」的地址改成 <code class="mono">{{ hsAppServerURL }}</code>。
+                </div>
+              </NAlert>
+              <div class="hs-key-foot">
+                其它主机要一键入网时，生成后点「写入组网预设」即可；组网设置弹窗的预设密钥会显示为已配置。
+              </div>
+            </div>
 
             <NAlert
               v-if="app.legacy_webhook_notice"
@@ -5236,14 +5400,33 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <div v-if="actionsWriteWorkflow">
-              <div style="font-size:12px;color:var(--text-secondary);margin-bottom:4px">Dockerfile 路径</div>
-              <NInput
-                v-model:value="actionsDockerfile"
-                size="small"
-                clearable
-                placeholder="默认仓库根目录 Dockerfile，如 edge/Dockerfile"
-              />
+            <div v-if="actionsWriteWorkflow" style="display:grid;grid-template-columns:1fr 200px;gap:10px">
+              <div>
+                <div style="font-size:12px;color:var(--text-secondary);margin-bottom:4px">Dockerfile 路径</div>
+                <NInput
+                  v-model:value="actionsDockerfile"
+                  size="small"
+                  clearable
+                  placeholder="默认仓库根目录 Dockerfile，如 edge/Dockerfile"
+                />
+              </div>
+              <div>
+                <div style="font-size:12px;color:var(--text-secondary);margin-bottom:4px">构建上下文</div>
+                <NInput
+                  v-model:value="actionsBuildContext"
+                  size="small"
+                  clearable
+                  placeholder=". 或 edge"
+                />
+              </div>
+              <div style="grid-column:1 / -1;font-size:11px;color:var(--text-muted)">
+                Dockerfile 在子目录（如 <code>edge/Dockerfile</code>）时，构建上下文要填该目录（<code>edge</code>）；停在 <code>.</code> 会让 Dockerfile 里相对自身目录的 COPY 解析到仓库根，报 <code>"/scripts": not found</code>
+              </div>
+              <div v-if="actionsContextMismatch" style="grid-column:1 / -1">
+                <NAlert type="warning" :show-icon="true" :bordered="false">
+                  Dockerfile 位于子目录，但构建上下文仍是仓库根（<code>.</code>）：若该 Dockerfile 的 <code>COPY</code> 是相对自身目录写的，构建会失败。确实需要从仓库根取文件（如 <code>COPY frontend/</code>）时才保留 <code>.</code>，否则请把构建上下文改成 <code>{{ actionsDockerfileDir }}</code>
+                </NAlert>
+              </div>
             </div>
 
             <div v-if="actionsWriteWorkflow">
@@ -5439,6 +5622,58 @@ onUnmounted(() => {
         暂无诊断分析结果
       </div>
     </NModal>
+
+    <!-- Headscale 预授权密钥弹窗 -->
+    <NModal
+      v-model:show="hsKeyModal"
+      preset="card"
+      title="生成 Headscale 预授权密钥"
+      style="width: 560px; max-width: 94vw"
+    >
+      <NForm label-placement="top" autocomplete="off">
+        <NFormItem label="Headscale 用户名">
+          <NInput v-model:value="hsKeyForm.user" placeholder="watchman" />
+        </NFormItem>
+        <NFormItem label="可复用 (--reusable)">
+          <NSwitch v-model:value="hsKeyForm.reusable" />
+        </NFormItem>
+        <NFormItem label="有效期 (--expiration，如 24h / 720h)">
+          <NInput v-model:value="hsKeyForm.expiry" placeholder="24h" />
+        </NFormItem>
+      </NForm>
+
+      <div v-if="hsKeyResult" class="hs-key-result">
+        <NAlert type="success" :bordered="false">
+          已生成：用户 {{ hsKeyResult.user }} · {{ hsKeyResult.reusable ? '可复用' : '一次性' }} ·
+          有效期 {{ hsKeyResult.expiry }}
+        </NAlert>
+        <div class="hs-key-result-row">
+          <NInput :value="hsKeyResult.key" readonly />
+          <NButton secondary @click="copyHsKey">{{ hsKeyCopied ? '已复制' : '复制' }}</NButton>
+        </div>
+        <div class="hs-key-result-note">
+          密钥只在生成时回显一次，服务端不保存；写入组网预设后需在节点加入时使用同一控制面地址。
+        </div>
+      </div>
+
+      <template #footer>
+        <NSpace justify="end">
+          <NButton @click="hsKeyModal = false">关闭</NButton>
+          <NButton
+            v-if="hsKeyResult"
+            type="primary"
+            :loading="hsKeyApplying"
+            @click="applyHsKey"
+          >
+            写入组网预设
+          </NButton>
+          <NButton v-else type="primary" :loading="hsKeyGenerating" @click="generateHsKey">
+            生成
+          </NButton>
+        </NSpace>
+      </template>
+    </NModal>
+
   </div>
 </template>
 
@@ -5842,6 +6077,103 @@ onUnmounted(() => {
 
 .spinning {
   animation: vol-spin 1.2s linear infinite;
+}
+
+// Headscale 预授权密钥卡片（仅 Headscale 模板应用，概览描述下方）
+.hs-key-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+
+  .hs-key-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+  }
+
+  .hs-key-head-text {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .hs-key-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .hs-key-desc {
+    margin-top: 4px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+
+    code {
+      padding: 0 4px;
+      border-radius: 4px;
+      background: var(--code-bg, rgba(128, 128, 128, 0.12));
+      font-family: var(--font-family-mono, monospace);
+      font-size: 11px;
+    }
+  }
+
+  .hs-key-mismatch {
+    margin: 10px 0 0;
+
+    :deep(.n-alert-body__content) {
+      font-size: 12px;
+      line-height: 1.6;
+    }
+
+    code {
+      padding: 0 4px;
+      border-radius: 4px;
+      background: var(--code-bg, rgba(128, 128, 128, 0.12));
+      font-family: var(--font-family-mono, monospace);
+      font-size: 11px;
+    }
+  }
+
+  .hs-key-foot {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+}
+
+// Headscale 预授权密钥弹窗的结果区
+.hs-key-result {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 16px;
+
+  .hs-key-result-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+
+    :deep(.n-input) {
+      flex: 1 1 auto;
+      min-width: 0;
+    }
+
+    :deep(input) {
+      font-family: var(--font-family-mono, monospace);
+    }
+  }
+
+  .hs-key-result-note {
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+  }
 }
 
 @keyframes vol-spin {

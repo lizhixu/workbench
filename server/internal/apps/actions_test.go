@@ -61,7 +61,7 @@ func setupAppsActionsRouter(t *testing.T, role string, vaultFn ImageVaultFunc, r
 
 func TestBuildActionsWorkflowYAML(t *testing.T) {
 	ghcrApp := &Application{SourceType: "image", Image: "ghcr.io/acme/web:latest"}
-	y1 := buildActionsWorkflowYAML(ghcrApp, "master", "", DefaultActionsSecretPrefix, nil)
+	y1 := buildActionsWorkflowYAML(ghcrApp, "master", "", ".", DefaultActionsSecretPrefix, nil)
 	if !strings.Contains(y1, "branches: [master]") || !strings.Contains(y1, "packages: write") ||
 		!strings.Contains(y1, "secrets.GITHUB_TOKEN") || !strings.Contains(y1, "ghcr.io/acme/web:sha-${{ github.sha }}") {
 		t.Fatalf("unexpected GHCR workflow YAML:\n%s", y1)
@@ -69,27 +69,34 @@ func TestBuildActionsWorkflowYAML(t *testing.T) {
 	if strings.Contains(y1, "file:") {
 		t.Fatalf("repo-root Dockerfile must not emit a file: line:\n%s", y1)
 	}
-	y1df := buildActionsWorkflowYAML(ghcrApp, "main", "edge/Dockerfile", DefaultActionsSecretPrefix, nil)
+	y1df := buildActionsWorkflowYAML(ghcrApp, "main", "edge/Dockerfile", ".", DefaultActionsSecretPrefix, nil)
 	if !strings.Contains(y1df, "file: edge/Dockerfile") || !strings.Contains(y1df, "context: .") {
 		t.Fatalf("workflow with custom Dockerfile must emit file: edge/Dockerfile:\n%s", y1df)
 	}
 
+	// 子目录 Dockerfile 必须同时给出对应构建上下文：context 停在仓库根时，
+	// Dockerfile 里相对自身目录的 COPY 会在 runner 上解析到仓库根而 not found。
+	y1ctx := buildActionsWorkflowYAML(ghcrApp, "main", "edge/Dockerfile", "edge", DefaultActionsSecretPrefix, nil)
+	if !strings.Contains(y1ctx, "context: edge") || !strings.Contains(y1ctx, "file: edge/Dockerfile") {
+		t.Fatalf("monorepo workflow must build with context: edge:\n%s", y1ctx)
+	}
+
 	privApp := &Application{SourceType: "image", Image: "registry.example.com:5000/team/api:v1"}
-	y2 := buildActionsWorkflowYAML(privApp, "main", "", DefaultActionsSecretPrefix, nil)
+	y2 := buildActionsWorkflowYAML(privApp, "main", "", ".", DefaultActionsSecretPrefix, nil)
 	if strings.Contains(y2, "packages: write") || !strings.Contains(y2, "registry: registry.example.com:5000") ||
 		!strings.Contains(y2, "secrets.REGISTRY_USERNAME") || !strings.Contains(y2, "secrets.REGISTRY_PASSWORD") {
 		t.Fatalf("unexpected custom registry workflow YAML:\n%s", y2)
 	}
 
 	cmpApp := &Application{SourceType: "raw_compose", ComposeContent: "services:\n  app:\n    image: docker.io/acme/svc:1.0\n"}
-	y3 := buildActionsWorkflowYAML(cmpApp, "", "", DefaultActionsSecretPrefix, nil)
+	y3 := buildActionsWorkflowYAML(cmpApp, "", "", ".", DefaultActionsSecretPrefix, nil)
 	if !strings.Contains(y3, `{\"actor\":\"${{ github.actor }}\"}`) || strings.Contains(y3, `"tag"`) {
 		t.Fatalf("raw_compose workflow must not override tag:\n%s", y3)
 	}
 
 	// Multi-image repo support: per-image cache scope, custom secret prefix and
 	// build args so two apps sharing one repository never collide.
-	yPrefixed := buildActionsWorkflowYAML(ghcrApp, "main", "backend/Dockerfile", "WATCHMAN_BACKEND_", []string{
+	yPrefixed := buildActionsWorkflowYAML(ghcrApp, "main", "backend/Dockerfile", ".", "WATCHMAN_BACKEND_", []string{
 		"NPM_REGISTRY=https://registry.npmjs.org/",
 		"APT_MIRROR=deb.debian.org",
 	})
@@ -129,6 +136,27 @@ func TestNormalizeActionsDockerfilePath(t *testing.T) {
 	for _, in := range invalid {
 		if got, err := normalizeActionsDockerfilePath(in); err == nil {
 			t.Fatalf("normalizeActionsDockerfilePath(%q) = %q, nil; want error", in, got)
+		}
+	}
+}
+
+func TestNormalizeActionsBuildContext(t *testing.T) {
+	valid := map[string]string{
+		"":     ".",
+		".":    ".",
+		"./":   ".",
+		"edge": "edge",
+		"  apps/web  ":  "apps/web",
+	}
+	for in, want := range valid {
+		got, err := normalizeActionsBuildContext(in)
+		if err != nil || got != want {
+			t.Fatalf("normalizeActionsBuildContext(%q) = %q, %v; want %q, nil", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"../edge", "edge/..", "/edge", `edge\web`} {
+		if got, err := normalizeActionsBuildContext(in); err == nil {
+			t.Fatalf("normalizeActionsBuildContext(%q) = %q, nil; want error", in, got)
 		}
 	}
 }
@@ -302,8 +330,10 @@ func TestSetupActionsHandler_ValidationAndSecrets(t *testing.T) {
 	}
 
 	// 5. Admin with dockerfile=edge/Dockerfile succeeds and the generated
-	// workflow carries the file: line.
-	reqDF := httptest.NewRequest(http.MethodPost, "/apps/app_ci/actions/setup", strings.NewReader(`{"dockerfile":"edge/Dockerfile"}`))
+	// workflow carries the file: line plus the matching build context (a
+	// subdirectory Dockerfile resolved against the repository root fails with
+	// `"/scripts": not found`).
+	reqDF := httptest.NewRequest(http.MethodPost, "/apps/app_ci/actions/setup", strings.NewReader(`{"dockerfile":"edge/Dockerfile","build_context":"edge"}`))
 	reqDF.Host = "panel.example.com"
 	wDF := httptest.NewRecorder()
 	rAdmin.ServeHTTP(wDF, reqDF)
@@ -312,6 +342,9 @@ func TestSetupActionsHandler_ValidationAndSecrets(t *testing.T) {
 	}
 	if fake.gotReq.BuildWorkflow == nil || !strings.Contains(fake.gotReq.BuildWorkflow("main"), "file: edge/Dockerfile") {
 		t.Fatalf("generated workflow must contain file: edge/Dockerfile")
+	}
+	if y := fake.gotReq.BuildWorkflow("main"); !strings.Contains(y, "context: edge") {
+		t.Fatalf("generated workflow must contain context: edge:\n%s", y)
 	}
 
 	// 6. Dockerfile escaping the repo is rejected with 400.
@@ -355,6 +388,8 @@ func TestSetupActionsHandler_ValidationAndSecrets(t *testing.T) {
 		`{"secret_prefix":"GITHUB_"}`,
 		`{"secret_prefix":"1bad"}`,
 		`{"build_args":"NOEQUALS"}`,
+		`{"build_context":"../edge"}`,
+		`{"build_context":"/edge"}`,
 	} {
 		req := httptest.NewRequest(http.MethodPost, "/apps/app_ci/actions/setup", strings.NewReader(body))
 		req.Host = "panel.example.com"

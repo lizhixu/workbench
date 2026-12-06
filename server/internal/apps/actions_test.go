@@ -132,7 +132,7 @@ func TestNormalizeActionsDockerfilePath(t *testing.T) {
 			t.Fatalf("normalizeActionsDockerfilePath(%q) = %q, %v; want %q, nil", in, got, err, want)
 		}
 	}
-	invalid := []string{"../Dockerfile", "edge/../../Dockerfile", "/Dockerfile", `edge\Dockerfile`, ".", "..", "/"}
+	invalid := []string{"../Dockerfile", "edge/../../Dockerfile", "/Dockerfile", `edge\Dockerfile`, ".", "..", "/", "edge/Dockerfile\nrun: bad", "edge/Dockerfile\rbad", "edge/\tDockerfile"}
 	for _, in := range invalid {
 		if got, err := normalizeActionsDockerfilePath(in); err == nil {
 			t.Fatalf("normalizeActionsDockerfilePath(%q) = %q, nil; want error", in, got)
@@ -154,7 +154,7 @@ func TestNormalizeActionsBuildContext(t *testing.T) {
 			t.Fatalf("normalizeActionsBuildContext(%q) = %q, %v; want %q, nil", in, got, err, want)
 		}
 	}
-	for _, in := range []string{"../edge", "edge/..", "/edge", `edge\web`} {
+	for _, in := range []string{"../edge", "edge/..", "/edge", `edge\web`, "edge\nrun: bad", "edge\rbad", "edge\tweb"} {
 		if got, err := normalizeActionsBuildContext(in); err == nil {
 			t.Fatalf("normalizeActionsBuildContext(%q) = %q, nil; want error", in, got)
 		}

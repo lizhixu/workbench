@@ -86,17 +86,31 @@ type ProxyHandler struct {
 	// requestBaseURL resolves the panel address from an inbound HTTP request
 	// (fallback when no panel domain is bound) for bind-triggered background issuance.
 	requestBaseURL func(*gin.Context) string
+	// primaryPort resolves the panel's primary listen port so a forward vhost
+	// running on the panel host itself can dial 127.0.0.1:<port> directly
+	// instead of hairpinning through the public IP / security group.
+	primaryPort func() string
+	// reconciledMu / reconciledHosts track hosts whose reverse proxy has been
+	// reconciled at least once since startup (used by ReconcileHostOnce).
+	reconciledMu    sync.Mutex
+	reconciledHosts map[string]bool
 }
 
 // NewProxyHandler creates the reverse-proxy binding handlers.
 func NewProxyHandler(reg *rpc.Registry, store *Store, hub *cert.Hub) *ProxyHandler {
 	return &ProxyHandler{
-		reg:         reg,
-		store:       store,
-		hub:         hub,
-		log:         slog.Default(),
-		pendingWake: make(chan struct{}, 1),
+		reg:             reg,
+		store:           store,
+		hub:             hub,
+		log:             slog.Default(),
+		pendingWake:     make(chan struct{}, 1),
+		reconciledHosts: make(map[string]bool),
 	}
+}
+
+// SetPrimaryPortProvider injects the panel's primary listen port provider.
+func (h *ProxyHandler) SetPrimaryPortProvider(fn func() string) {
+	h.primaryPort = fn
 }
 
 // SetPanelBaseURLProvider injects the panel address used as the http-01
@@ -2014,11 +2028,13 @@ func (h *ProxyHandler) ServingHostsForDomains(domains []string) map[string][]str
 
 // PanelHost resolves the host this panel itself runs on: the registered
 // agent whose hostname matches this process's OS hostname. It returns the
-// host id and the agent's public IP — the address a serving host can reach
-// the panel at directly (bypassing any CDN in front of the panel domain,
-// which does not forward the panel's primary port). ok=false when the panel
-// host is not enrolled or has no public IP; callers fall back to the panel
-// base URL. When several agents share the hostname, an online one wins.
+// host id and the agent's public IP (which may be empty if not yet reported).
+// ok=false only when the panel host is not enrolled at all. When several
+// agents share the hostname, priority is:
+//   1. online with public IP
+//   2. online without public IP
+//   3. offline with public IP
+//   4. offline without public IP
 func (h *ProxyHandler) PanelHost() (hostID, publicIP string, ok bool) {
 	if h.reg == nil {
 		return "", "", false
@@ -2027,63 +2043,159 @@ func (h *ProxyHandler) PanelHost() (hostID, publicIP string, ok bool) {
 	if err != nil || hostname == "" {
 		return "", "", false
 	}
-	var fallbackID, fallbackIP string
+	var bestID, bestIP string
+	bestRank := 0
 	for _, ag := range h.reg.ListAgents() {
 		if ag == nil || ag.Hostname != hostname {
 			continue
 		}
 		ip := strings.TrimSpace(ag.PublicIP)
-		if ip == "" {
-			continue
-		}
+		rank := 1
 		if ag.Status == "online" {
-			return ag.ID, ip, true
+			rank += 2
 		}
-		if fallbackID == "" {
-			fallbackID, fallbackIP = ag.ID, ip
+		if ip != "" {
+			rank += 1
+		}
+		if rank > bestRank {
+			bestRank = rank
+			bestID = ag.ID
+			bestIP = ip
 		}
 	}
-	if fallbackID != "" {
-		return fallbackID, fallbackIP, true
+	if bestID != "" {
+		return bestID, bestIP, true
 	}
 	return "", "", false
 }
 
-// ServingHostsForDomainsWithPanel is ServingHostsForDomains plus the bound
-// panel domain: the panel domain's DNS points at the panel host, so its
-// http-01 forward vhost belongs on that host (the panel itself never
-// listens on :80). panelDomain "" disables the addition.
-func (h *ProxyHandler) ServingHostsForDomainsWithPanel(domains []string, panelDomain string) map[string][]string {
-	out := h.ServingHostsForDomains(domains)
-	domain := strings.ToLower(strings.TrimSpace(panelDomain))
-	if domain == "" {
-		return out
+// hostServesProxy reports whether hostID runs a system-managed reverse proxy
+// for at least one application with bound domains.
+func (h *ProxyHandler) hostServesProxy(hostID string) bool {
+	if h.store == nil || hostID == "" {
+		return false
 	}
-	want := false
-	for _, d := range domains {
-		if strings.ToLower(strings.TrimSpace(d)) == domain {
-			want = true
-			break
+	for _, a := range h.store.ListApps() {
+		if len(a.ProxyDomains) == 0 {
+			continue
+		}
+		for _, target := range proxyTargetHosts(a) {
+			if target == hostID {
+				return true
+			}
 		}
 	}
-	if !want {
+	return false
+}
+
+// ServingHostsForDomainsWithPanel is ServingHostsForDomains plus the panel's
+// own identifier (bound panelDomain, or public IP when unbound) when the panel
+// host itself actually runs an application reverse proxy on :80/:443. When the
+// panel host serves no proxied applications, its :80 is free for the temporary
+// ACME listener and we must not spin up nginx:alpine unnecessarily.
+func (h *ProxyHandler) ServingHostsForDomainsWithPanel(domains []string, panelDomain string) map[string][]string {
+	out := h.ServingHostsForDomains(domains)
+	hostID, publicIP, ok := h.PanelHost()
+	if !ok || !h.hostServesProxy(hostID) {
 		return out
 	}
-	hostID, _, ok := h.PanelHost()
-	if !ok {
+
+	domain := strings.ToLower(strings.TrimSpace(panelDomain))
+	var panelTargets []string
+	for _, d := range domains {
+		norm := strings.ToLower(strings.TrimSpace(d))
+		if norm == "" || strings.HasPrefix(norm, "*.") {
+			continue
+		}
+		if domain != "" {
+			if norm == domain {
+				panelTargets = append(panelTargets, norm)
+			}
+			continue
+		}
+		if ip := net.ParseIP(norm); ip != nil && (publicIP == "" || ip.Equal(net.ParseIP(publicIP))) {
+			panelTargets = append(panelTargets, ip.String())
+		}
+	}
+	if len(panelTargets) == 0 {
 		return out
 	}
 	if out == nil {
 		out = make(map[string][]string)
 	}
+	existing := make(map[string]bool, len(out[hostID]))
 	for _, d := range out[hostID] {
-		if d == domain {
-			return out
+		existing[d] = true
+	}
+	for _, t := range panelTargets {
+		if !existing[t] {
+			existing[t] = true
+			out[hostID] = append(out[hostID], t)
 		}
 	}
-	out[hostID] = append(out[hostID], domain)
 	sort.Strings(out[hostID])
 	return out
+}
+
+// reconcileHost ensures and reloads the reverse proxy on a single host.
+// Returns true when the reload succeeded (or the host is Windows, which has
+// nothing to reconcile).
+func (h *ProxyHandler) reconcileHost(hostID string) bool {
+	if h.reg == nil || hostID == "" {
+		return false
+	}
+	hub := h.reg.Hub(hostID)
+	if hub == nil {
+		h.log.Info("startup proxy reconcile skipped: host offline", "host_id", hostID)
+		return false
+	}
+	if ag := h.reg.GetAgent(hostID); ag != nil && strings.EqualFold(ag.OS, "windows") {
+		return true
+	}
+	h.pushMu.Lock()
+	ensureErr := h.ensureProxyNginx(hub)
+	var reloadErr error
+	if ensureErr == nil {
+		reloadErr = h.reloadNginx(hub)
+	}
+	h.pushMu.Unlock()
+	if ensureErr != nil {
+		h.log.Warn("startup proxy reconcile: ensure failed", "host_id", hostID, "error", ensureErr.Error())
+		return false
+	}
+	if reloadErr != nil {
+		h.log.Warn("startup proxy reconcile: reload failed", "host_id", hostID, "error", reloadErr.Error())
+		return false
+	}
+	h.log.Info("startup proxy reconcile: reverse proxy reloaded", "host_id", hostID)
+	return true
+}
+
+// ReconcileHostOnce reconciles the reverse proxy on hostID at most once per
+// panel lifecycle, triggered when an agent connects. If the host serves no
+// proxied applications it returns immediately; if reconciliation fails, it
+// leaves the host unmarked so the next reconnect can retry.
+func (h *ProxyHandler) ReconcileHostOnce(hostID string) {
+	if h == nil || h.store == nil || h.reg == nil || hostID == "" {
+		return
+	}
+	if !h.hostServesProxy(hostID) {
+		return
+	}
+	h.reconciledMu.Lock()
+	done := h.reconciledHosts != nil && h.reconciledHosts[hostID]
+	h.reconciledMu.Unlock()
+	if done {
+		return
+	}
+	if h.reconcileHost(hostID) {
+		h.reconciledMu.Lock()
+		if h.reconciledHosts == nil {
+			h.reconciledHosts = make(map[string]bool)
+		}
+		h.reconciledHosts[hostID] = true
+		h.reconciledMu.Unlock()
+	}
 }
 
 // ReconcileLocalProxies re-binds the reverse proxy on every host that serves
@@ -2119,30 +2231,7 @@ func (h *ProxyHandler) ReconcileLocalProxies() {
 			continue
 		}
 		seen[hostID] = true
-		hub := h.reg.Hub(hostID)
-		if hub == nil {
-			h.log.Info("startup proxy reconcile skipped: host offline", "host_id", hostID)
-			continue
-		}
-		if ag := h.reg.GetAgent(hostID); ag != nil && strings.EqualFold(ag.OS, "windows") {
-			continue
-		}
-		h.pushMu.Lock()
-		ensureErr := h.ensureProxyNginx(hub)
-		var reloadErr error
-		if ensureErr == nil {
-			reloadErr = h.reloadNginx(hub)
-		}
-		h.pushMu.Unlock()
-		if ensureErr != nil {
-			h.log.Warn("startup proxy reconcile: ensure failed", "host_id", hostID, "error", ensureErr.Error())
-			continue
-		}
-		if reloadErr != nil {
-			h.log.Warn("startup proxy reconcile: reload failed", "host_id", hostID, "error", reloadErr.Error())
-			continue
-		}
-		h.log.Info("startup proxy reconcile: reverse proxy reloaded", "host_id", hostID)
+		h.reconcileHost(hostID)
 	}
 }
 
@@ -2192,6 +2281,22 @@ func (h *ProxyHandler) forwardUpstreamFor(hostID string, domains []string) (stri
 	return upstream, websocketEnabled(websocket)
 }
 
+// validHTTP01ForwardIdentifier validates one non-wildcard ACME identifier for
+// nginx server_name in the temporary HTTP-01 forward vhost (domain name or
+// IPv4/IPv6 literal).
+func validHTTP01ForwardIdentifier(d string) (string, bool) {
+	if validProxyDomain(d) {
+		return d, true
+	}
+	if ip := net.ParseIP(d); ip != nil {
+		if ip.To4() != nil {
+			return ip.String(), true
+		}
+		return "[" + ip.String() + "]", true
+	}
+	return "", false
+}
+
 // InstallHTTP01Forward provisions the temporary ACME forward vhost on the
 // serving host (hostID) and returns a cleanup that removes it. Called by the
 // cert issuance flow around one ACME order; the panel address (panelBase) is
@@ -2201,6 +2306,13 @@ func (h *ProxyHandler) forwardUpstreamFor(hostID string, domains []string) (stri
 func (h *ProxyHandler) InstallHTTP01Forward(hostID, panelBase string, domains []string) (func(), error) {
 	if h.reg == nil {
 		return nil, fmt.Errorf("主机注册中心未初始化，无法下发 HTTP-01 转发配置")
+	}
+	// Same-host proxy runs in --network host, so dialing 127.0.0.1:<primaryPort>
+	// avoids Hairpin NAT / cloud security-group blocks on the public IP.
+	if panelHostID, _, ok := h.PanelHost(); ok && hostID == panelHostID && h.primaryPort != nil {
+		if port := strings.TrimSpace(h.primaryPort()); port != "" {
+			panelBase = "http://127.0.0.1:" + port
+		}
 	}
 	if !validPanelBase(panelBase) {
 		return nil, fmt.Errorf("控制端对外地址无效（%q），无法下发 HTTP-01 转发配置；请先绑定面板域名或用可被服务主机访问的地址打开面板", panelBase)
@@ -2215,11 +2327,12 @@ func (h *ProxyHandler) InstallHTTP01Forward(hostID, panelBase string, domains []
 		if d == "" || strings.HasPrefix(d, "*.") || seen[d] {
 			continue
 		}
-		if !validProxyDomain(d) {
+		serverName, ok := validHTTP01ForwardIdentifier(d)
+		if !ok {
 			return nil, fmt.Errorf("域名 %s 格式非法，无法写入 HTTP-01 转发 vhost", d)
 		}
 		seen[d] = true
-		clean = append(clean, d)
+		clean = append(clean, serverName)
 	}
 	if len(clean) == 0 {
 		return nil, fmt.Errorf("HTTP-01 转发缺少有效非通配符域名")

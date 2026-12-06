@@ -1125,7 +1125,11 @@ func (h *Hub) IssueWithChallenge(identifiers []string, accountID string, ch Chal
 	clog := newCertLogger("issue_"+randomHex(4), h.log)
 	h.acmeMu.Lock()
 	defer h.acmeMu.Unlock()
-	certPEM, keyPEM, notBefore, notAfter, issuer, err := h.issueACME(acc, clean, ch, clog, nil)
+	var fwd *HTTP01ForwardSpec
+	if ch == ChallengeAuto || ch == ChallengeHTTP01 {
+		fwd = h.forwardSpecForDomains(clean)
+	}
+	certPEM, keyPEM, notBefore, notAfter, issuer, err := h.issueACME(acc, clean, ch, clog, fwd)
 	if err != nil {
 		return nil, err
 	}

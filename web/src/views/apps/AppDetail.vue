@@ -3000,7 +3000,7 @@ async function pushActionsToRepo() {
       repo: repoVal,
       branch: (actionsPushBranch.value || '').trim() || undefined,
       dockerfile: (actionsDockerfile.value || '').trim() || undefined,
-      build_context: (actionsBuildContext.value || '').trim() || undefined,
+      build_context: (actionsBuildContext.value || '').trim() || '.',
       workflow_path: (actionsWorkflowPath.value || '').trim() || undefined,
       secret_prefix: (actionsSecretPrefix.value || '').trim() || undefined,
       build_args: (actionsBuildArgs.value || '').trim() || undefined,
@@ -5637,7 +5637,7 @@ onUnmounted(() => {
         <NFormItem label="可复用 (--reusable)">
           <NSwitch v-model:value="hsKeyForm.reusable" />
         </NFormItem>
-        <NFormItem label="有效期 (--expiration，如 24h / 720h)">
+        <NFormItem label="有效期 (--expiration，如 24h / 720h；7d 会按 168h 换算)">
           <NInput v-model:value="hsKeyForm.expiry" placeholder="24h" />
         </NFormItem>
       </NForm>
@@ -5659,6 +5659,15 @@ onUnmounted(() => {
       <template #footer>
         <NSpace justify="end">
           <NButton @click="hsKeyModal = false">关闭</NButton>
+          <NButton
+            v-if="hsKeyResult"
+            secondary
+            :loading="hsKeyGenerating"
+            :disabled="hsKeyApplying"
+            @click="generateHsKey"
+          >
+            重新生成
+          </NButton>
           <NButton
             v-if="hsKeyResult"
             type="primary"

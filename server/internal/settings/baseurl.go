@@ -111,6 +111,9 @@ func (s *Store) BaseURL(reqScheme, reqHost string) (string, bool) {
 			if sec.SSLEnabled {
 				scheme = "https"
 			}
+			if (scheme == "http" && st.PrimaryPort == "80") || (scheme == "https" && st.PrimaryPort == "443") {
+				return scheme + "://" + domain, true
+			}
 			return scheme + "://" + domain + ":" + st.PrimaryPort, true
 		}
 	}

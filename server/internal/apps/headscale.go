@@ -47,8 +47,53 @@ var (
 	headscaleUserPattern      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$`)
 	headscaleExpiryPattern    = regexp.MustCompile(`^[1-9][0-9]{0,4}(s|m|h|d)$`)
 	headscalePreAuthKeyRegexp = regexp.MustCompile(`(hskey|tskey)-auth-[A-Za-z0-9_-]{8,}`)
-	headscaleKeyExactPattern  = regexp.MustCompile(`^(hskey|tskey)-auth-[A-Za-z0-9_-]{8,}$`)
+	headscaleKeyExactPattern  = regexp.MustCompile(`^[A-Za-z0-9]{2,16}-auth-[A-Za-z0-9_-]{8,}$`)
 )
+
+// headscaleExecResult keeps the two streams apart. Parsing must only ever look
+// at stdout: headscale happily writes version/deprecation notices to stderr, and
+// concatenating them into the JSON payload turns a perfectly good
+// `users list -o json` into "unparseable output" (a bogus 502). stderr is kept
+// for error messages only.
+type headscaleExecResult struct {
+	stdout string
+	stderr string
+}
+
+// combined renders both streams for human-facing error text. Never parse this.
+func (r headscaleExecResult) combined() string {
+	switch {
+	case r.stdout == "":
+		return r.stderr
+	case r.stderr == "":
+		return r.stdout
+	default:
+		return r.stdout + "\n" + r.stderr
+	}
+}
+
+// normalizeHeadscaleExpiry validates the duration and rewrites the day unit into
+// hours. headscale's --expiration is a Go duration flag (time.ParseDuration),
+// which has no "d" unit, so "7d" reads naturally but is rejected by the CLI —
+// passing it through would turn a valid form entry into a 502. Everything else
+// is forwarded untouched.
+func normalizeHeadscaleExpiry(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return headscaleDefaultExpiry, true
+	}
+	if !headscaleExpiryPattern.MatchString(raw) {
+		return "", false
+	}
+	if !strings.HasSuffix(raw, "d") {
+		return raw, true
+	}
+	days, err := strconv.Atoi(strings.TrimSuffix(raw, "d"))
+	if err != nil || days <= 0 {
+		return "", false
+	}
+	return strconv.Itoa(days*24) + "h", true
+}
 
 // isHeadscaleTemplateApp reports whether the app is a deployed Headscale template.
 func isHeadscaleTemplateApp(app *Application) bool {
@@ -158,23 +203,41 @@ func parseHeadscaleUserID(out, user string) (uint64, bool) {
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &users); err != nil {
 		return 0, false
 	}
-	for _, u := range users {
-		if u.Name != user {
-			continue
-		}
-		raw := strings.Trim(strings.TrimSpace(string(u.ID)), `"`)
+	parseID := func(rawID json.RawMessage) (uint64, bool) {
+		raw := strings.Trim(strings.TrimSpace(string(rawID)), `"`)
 		id, err := strconv.ParseUint(raw, 10, 64)
 		if err != nil || id == 0 {
 			return 0, false
 		}
 		return id, true
 	}
+	for _, u := range users {
+		if u.Name == user {
+			return parseID(u.ID)
+		}
+	}
+	// Headscale normalizes usernames to lowercase in some versions; fall back
+	// to a case-insensitive match only when it is unambiguous.
+	var ciMatch uint64
+	ciCount := 0
+	for _, u := range users {
+		if strings.EqualFold(u.Name, user) {
+			if id, ok := parseID(u.ID); ok {
+				ciMatch = id
+				ciCount++
+			}
+		}
+	}
+	if ciCount == 1 {
+		return ciMatch, true
+	}
 	return 0, false
 }
 
 // parseHeadscalePreAuthKey extracts the key from the CLI output. Headscale
-// prints the bare key in older versions and the same token in newer ones; a
-// fallback accepts a single token line so a future output format still works.
+// prints the bare key in older versions and the same token in newer ones; the
+// fallback accepts a single token line matching headscaleKeyExactPattern so
+// generation and preset-apply validation stay consistent.
 func parseHeadscalePreAuthKey(out string) string {
 	if key := headscalePreAuthKeyRegexp.FindString(out); key != "" {
 		return key
@@ -182,10 +245,7 @@ func parseHeadscalePreAuthKey(out string) string {
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
-		if line == "" || strings.ContainsAny(line, " \t") {
-			continue
-		}
-		if len(line) >= 16 {
+		if headscaleKeyExactPattern.MatchString(line) {
 			return line
 		}
 	}
@@ -229,12 +289,9 @@ func (h *AppHandlers) generateHeadscalePreAuthKey(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "用户名只能包含字母、数字、下划线、点和短横线，且以字母或数字开头（最长 63 字符）"})
 		return
 	}
-	expiry := strings.TrimSpace(req.Expiry)
-	if expiry == "" {
-		expiry = headscaleDefaultExpiry
-	}
-	if !headscaleExpiryPattern.MatchString(expiry) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "有效期格式无效，请使用形如 24h / 720h / 30m 的时长"})
+	expiry, ok := normalizeHeadscaleExpiry(req.Expiry)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "有效期格式无效，请使用形如 24h / 720h / 30m 的时长（d 会按 24 小时换算）"})
 		return
 	}
 	reusable := boolDefault(req.Reusable, true)
@@ -246,16 +303,19 @@ func (h *AppHandlers) generateHeadscalePreAuthKey(c *gin.Context) {
 	}
 
 	container := headscaleContainerName(app)
-	run := func(script string) (string, bool) {
+	run := func(script string) (headscaleExecResult, bool) {
 		res, err := execOnAgent(c.Request.Context(), hub, "headscale-key-"+randomToken(4), script, headscaleKeyTimeoutSec, deployStallSec, nil)
 		if err != nil {
 			c.JSON(http.StatusBadGateway, gin.H{"error": "执行 headscale 命令失败: " + err.Error()})
-			return "", false
+			return headscaleExecResult{}, false
 		}
-		out := strings.TrimSpace(string(res.GetStdout()) + "\n" + strings.TrimSpace(string(res.GetStderr())))
+		out := headscaleExecResult{
+			stdout: strings.TrimSpace(string(res.GetStdout())),
+			stderr: strings.TrimSpace(string(res.GetStderr())),
+		}
 		if res.GetExitCode() != 0 {
-			c.JSON(http.StatusBadGateway, gin.H{"error": "headscale 命令执行失败: " + truncateForError(out, 400)})
-			return "", false
+			c.JSON(http.StatusBadGateway, gin.H{"error": "headscale 命令执行失败: " + truncateForError(out.combined(), 400)})
+			return headscaleExecResult{}, false
 		}
 		return out, true
 	}
@@ -270,9 +330,10 @@ func (h *AppHandlers) generateHeadscalePreAuthKey(c *gin.Context) {
 	if !ok {
 		return
 	}
-	userID, ok := parseHeadscaleUserID(listOut, user)
+	// 只解析 stdout：stderr 上的版本/弃用提示混进 JSON 会让解析失败。
+	userID, ok := parseHeadscaleUserID(listOut.stdout, user)
 	if !ok {
-		c.JSON(http.StatusBadGateway, gin.H{"error": "在 Headscale 中定位不到用户 " + user + "，输出: " + truncateForError(listOut, 300)})
+		c.JSON(http.StatusBadGateway, gin.H{"error": "在 Headscale 中定位不到用户 " + user + "，输出: " + truncateForError(listOut.combined(), 300)})
 		return
 	}
 
@@ -281,9 +342,14 @@ func (h *AppHandlers) generateHeadscalePreAuthKey(c *gin.Context) {
 	if !ok {
 		return
 	}
-	key := parseHeadscalePreAuthKey(out)
+	key := parseHeadscalePreAuthKey(out.stdout)
 	if key == "" {
-		c.JSON(http.StatusBadGateway, gin.H{"error": "未能从 headscale 输出中解析预授权密钥: " + truncateForError(out, 400)})
+		// 少数版本把提示写到 stderr；只在 stdout 未命中时用严格正则再扫一遍，
+		// 绝不把 stderr 里的任意 token 当密钥。
+		key = headscalePreAuthKeyRegexp.FindString(out.stderr)
+	}
+	if key == "" {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "未能从 headscale 输出中解析预授权密钥: " + truncateForError(out.combined(), 400)})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{
@@ -322,7 +388,7 @@ func (h *AppHandlers) applyHeadscalePreAuthKeyToNetwork(c *gin.Context) {
 		return
 	}
 	if !headscaleKeyExactPattern.MatchString(key) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "密钥格式无效，应为 hskey-auth-… 或 tskey-auth-…"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "密钥格式无效，应为 <前缀>-auth-…"})
 		return
 	}
 	if h.saveNetworkAuthKey == nil {
@@ -387,14 +453,16 @@ func headscaleHostOf(raw string) string {
 	return host
 }
 
-// truncatedErrorOutput keeps an exec failure readable in an HTTP error field.
+// truncateForError keeps an exec failure readable in an HTTP error field
+// without splitting multi-byte UTF-8 runes.
 func truncateForError(out string, limit int) string {
 	out = strings.TrimSpace(out)
 	if out == "" {
 		return "(无输出)"
 	}
-	if len(out) <= limit {
+	runes := []rune(out)
+	if len(runes) <= limit {
 		return out
 	}
-	return out[:limit] + "…"
+	return string(runes[:limit]) + "…"
 }

@@ -1389,8 +1389,8 @@ func TestPanelHostResolvesByHostname(t *testing.T) {
 		t.Error("a differently-named agent must not resolve as the panel host")
 	}
 
-	// An agent with the panel hostname but no public IP is unusable for
-	// direct callbacks.
+	// An agent with the panel hostname but no public IP still resolves as the
+	// panel host (with empty public IP), so same-host 127.0.0.1 callbacks work.
 	tok = reg.IssueEnrollToken()
 	if _, _, err := reg.Register(context.Background(), &agentpb.RegisterRequest{
 		AgentId: "h_noip", Hostname: hostname, Os: "linux",
@@ -1398,11 +1398,12 @@ func TestPanelHostResolvesByHostname(t *testing.T) {
 	}, ""); err != nil {
 		t.Fatalf("Register no-ip: %v", err)
 	}
-	if _, _, ok := ph.PanelHost(); ok {
-		t.Error("panel host without a public IP must not resolve")
+	hostID, ip, ok := ph.PanelHost()
+	if !ok || hostID != "h_noip" || ip != "" {
+		t.Fatalf("PanelHost (no-ip) = (%q, %q, %v), want (h_noip, \"\", true)", hostID, ip, ok)
 	}
 
-	// The matching agent with a public IP resolves.
+	// An agent with a public IP outranks one without.
 	tok = reg.IssueEnrollToken()
 	if _, _, err := reg.Register(context.Background(), &agentpb.RegisterRequest{
 		AgentId: "h_panel", Hostname: hostname, Os: "linux", PublicIp: "203.0.113.45",
@@ -1410,16 +1411,16 @@ func TestPanelHostResolvesByHostname(t *testing.T) {
 	}, ""); err != nil {
 		t.Fatalf("Register panel: %v", err)
 	}
-	hostID, ip, ok := ph.PanelHost()
+	hostID, ip, ok = ph.PanelHost()
 	if !ok || hostID != "h_panel" || ip != "203.0.113.45" {
 		t.Fatalf("PanelHost = (%q, %q, %v), want (h_panel, 203.0.113.45, true)", hostID, ip, ok)
 	}
 }
 
-// TestServingHostsForDomainsWithPanel pins the panel-domain addition to the
-// renewal-side host resolution: the panel domain's forward vhost belongs on
-// the panel host, app domains keep their own serving hosts, and the addition
-// only happens when the panel domain is actually being validated.
+// TestServingHostsForDomainsWithPanel pins the panel-domain and panel-IP
+// addition: only when the panel host actually runs an application reverse
+// proxy on :80/:443 does it get a forward vhost; otherwise local :80 stays
+// free for the temporary ACME listener.
 func TestServingHostsForDomainsWithPanel(t *testing.T) {
 	hostname, err := os.Hostname()
 	if err != nil || hostname == "" {
@@ -1443,7 +1444,21 @@ func TestServingHostsForDomainsWithPanel(t *testing.T) {
 	}
 	ph := NewProxyHandler(reg, store, nil)
 
+	// Panel host has NO proxied apps yet: must NOT add h_panel.
 	got := ph.ServingHostsForDomainsWithPanel([]string{"api.example.com", "panel.example.com"}, "panel.example.com")
+	if _, ok := got["h_panel"]; ok {
+		t.Errorf("panel without proxied apps: got %v, want no h_panel entry", got)
+	}
+
+	// Add a proxied app on h_panel: now h_panel owns :80 and receives the forward.
+	if err := store.PutApp(&Application{
+		ID: "a_panel_proxy", Name: "p", HostID: "h_panel", ProxyMode: "local",
+		ProxyDomains: []DomainBinding{{Domain: "web.example.com"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got = ph.ServingHostsForDomainsWithPanel([]string{"api.example.com", "panel.example.com"}, "panel.example.com")
 	if got["h_app"] == nil || len(got["h_app"]) != 1 || got["h_app"][0] != "api.example.com" {
 		t.Errorf("app domain: got %v, want h_app=[api.example.com]", got)
 	}
@@ -1451,16 +1466,16 @@ func TestServingHostsForDomainsWithPanel(t *testing.T) {
 		t.Errorf("panel domain: got %v, want h_panel=[panel.example.com]", got)
 	}
 
+	// Unbound panel (panelDomain=="") issuing an IP cert for its public IP.
+	got = ph.ServingHostsForDomainsWithPanel([]string{"203.0.113.45"}, "")
+	if got["h_panel"] == nil || len(got["h_panel"]) != 1 || got["h_panel"][0] != "203.0.113.45" {
+		t.Errorf("panel IP cert: got %v, want h_panel=[203.0.113.45]", got)
+	}
+
 	// Panel domain not in the requested set: no addition.
 	got = ph.ServingHostsForDomainsWithPanel([]string{"api.example.com"}, "panel.example.com")
 	if _, ok := got["h_panel"]; ok {
 		t.Errorf("panel domain not requested: got %v, want no h_panel entry", got)
-	}
-
-	// No panel domain configured: app-only resolution.
-	got = ph.ServingHostsForDomainsWithPanel([]string{"api.example.com", "panel.example.com"}, "")
-	if _, ok := got["h_panel"]; ok {
-		t.Errorf("empty panel domain: got %v, want no h_panel entry", got)
 	}
 
 	// Panel host not enrolled: the panel domain stays unresolved instead of
@@ -1494,6 +1509,50 @@ func TestReconcileLocalProxiesSkipsOfflineHosts(t *testing.T) {
 	NewProxyHandler(nil, nil, nil).ReconcileLocalProxies()
 	NewProxyHandler(nil, store, nil).ReconcileLocalProxies()
 	NewProxyHandler(reg, nil, nil).ReconcileLocalProxies()
+}
+
+func TestReconcileHostOnce(t *testing.T) {
+	store := newTestStore(t)
+	if err := store.PutApp(&Application{
+		ID: "a1", Name: "a1", HostID: "h_proxied", ProxyMode: "local",
+		ProxyDomains: []DomainBinding{{Domain: "api.example.com"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg := rpc.NewRegistry(t.TempDir(), nil)
+	ph := NewProxyHandler(reg, store, nil)
+
+	// Host without proxied apps returns immediately and is not marked.
+	ph.ReconcileHostOnce("h_plain")
+	// Offline proxied host fails reconcile and is not marked reconciled.
+	ph.ReconcileHostOnce("h_proxied")
+	ph.reconciledMu.Lock()
+	marked := ph.reconciledHosts["h_proxied"] || ph.reconciledHosts["h_plain"]
+	ph.reconciledMu.Unlock()
+	if marked {
+		t.Fatal("failed or skipped reconcile must not mark host as reconciled")
+	}
+}
+
+func TestValidHTTP01ForwardIdentifier(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"example.com", "example.com", true},
+		{"203.0.113.45", "203.0.113.45", true},
+		{"2001:db8::1", "[2001:db8::1]", true},
+		{"*.example.com", "", false},
+		{"bad;name", "", false},
+		{"", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := validHTTP01ForwardIdentifier(tc.in)
+		if ok != tc.ok || got != tc.want {
+			t.Fatalf("validHTTP01ForwardIdentifier(%q) = (%q,%v) want (%q,%v)", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
 }
 
 // TestSamePendingBindingUsesSubmittedIntent pins the comparison used to reuse

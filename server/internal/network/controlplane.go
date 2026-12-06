@@ -1,7 +1,9 @@
 package network
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -137,32 +139,52 @@ func probeControlPlane(ctx context.Context, serverURL string) ControlPlaneHealth
 		},
 	}
 	for _, path := range headscaleProbePaths {
-		status, err := probeHTTPStatus(ctx, client, base+path)
-		if err != nil {
+		status, body, err := probeHTTPResponse(ctx, client, base+path)
+		if err != nil || status != http.StatusOK {
 			continue
 		}
-		if status == http.StatusOK {
-			health.IsHeadscale = true
-			break
+		if path == "/health" && !isHeadscaleHealthBody(body) {
+			continue
 		}
+		health.IsHeadscale = true
+		break
 	}
 	return health
 }
 
-// probeHTTPStatus performs one anonymous GET and returns only the status code
-// (the body is drained so the connection can be reused).
-func probeHTTPStatus(ctx context.Context, client *http.Client, target string) (int, error) {
+// isHeadscaleHealthBody checks that a 200 /health payload carries a Headscale
+// health signature rather than an arbitrary reverse-proxy/web-app "ok" body.
+// Live Headscale returns {"databaseConnectivity":true}; older/test fixtures
+// may return {"status":"Pass"}.
+func isHeadscaleHealthBody(body []byte) bool {
+	var obj map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(body), &obj); err != nil || len(obj) == 0 {
+		return false
+	}
+	if _, ok := obj["databaseConnectivity"]; ok {
+		return true
+	}
+	if st, ok := obj["status"].(string); ok && strings.EqualFold(strings.TrimSpace(st), "pass") {
+		return true
+	}
+	return false
+}
+
+// probeHTTPResponse performs one anonymous GET and returns the status code and
+// up to 4 KiB of the response body (draining any remainder for keep-alive reuse).
+func probeHTTPResponse(ctx context.Context, client *http.Client, target string) (int, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
-	return resp.StatusCode, nil
+	return resp.StatusCode, body, nil
 }
 
 // dialErrorText turns a dial failure into an actionable Chinese reason.

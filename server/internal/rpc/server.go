@@ -74,6 +74,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	// clean up on exit.
 	hub.bind(stream)
 	defer hub.unbind()
+	s.registry.notifyConnected(hub.AgentID)
 
 	// Pump agent -> server messages.
 	for {

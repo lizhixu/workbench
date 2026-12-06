@@ -930,3 +930,63 @@ func TestIssueRetryGuardWildcardDNSFailNoReorder(t *testing.T) {
 		t.Fatalf("orders = %d, want exactly 1 (no doomed HTTP-01 fallback order when order has wildcard)", orders)
 	}
 }
+
+// TestIssueWithChallengeUsesHTTP01ForwardFactory verifies that synchronous
+// IssueWithChallenge (used by PanelCertIssuer) consults the registered
+// HTTP01ForwardFactory when HTTP-01 is eligible, so panel cert issuance works
+// even when :80 is held by the local reverse proxy.
+func TestIssueWithChallengeUsesHTTP01ForwardFactory(t *testing.T) {
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("cannot reserve test port: %v", err)
+	}
+	defer blocker.Close()
+	oldAddr := http01ListenAddr
+	http01ListenAddr = blocker.Addr().String()
+	defer func() { http01ListenAddr = oldAddr }()
+
+	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ServeSharedHTTP01(w, r) {
+			http.NotFound(w, r)
+		}
+	}))
+	defer panel.Close()
+
+	certPEM, _ := makeTestCertPEM(t)
+	fake := newFakeACME(t, certPEM, panel.Listener.Addr().String())
+	defer fake.close()
+
+	h, err := NewHub(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.PutAccount(&ACMEAccount{
+		Name:         "fake-ca",
+		DirectoryURL: fake.srv.URL + "/directory",
+		IsDefault:    true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	installed, cleaned := false, false
+	h.SetHTTP01ForwardFactory(func(domains []string) (func() (func(), error), bool) {
+		if len(domains) == 1 && domains[0] == "panel.example.com" {
+			return func() (func(), error) {
+				installed = true
+				return func() { cleaned = true }, nil
+			}, true
+		}
+		return nil, false
+	})
+
+	crt, err := h.IssueWithChallenge([]string{"panel.example.com"}, "", ChallengeHTTP01)
+	if err != nil {
+		t.Fatalf("IssueWithChallenge: %v", err)
+	}
+	if crt == nil || crt.ID == "" {
+		t.Fatalf("expected stored certificate, got %+v", crt)
+	}
+	if !installed || !cleaned {
+		t.Fatalf("forward hook lifecycle: installed=%v cleaned=%v, want both true", installed, cleaned)
+	}
+}

@@ -900,6 +900,21 @@ func TestStoreBaseURLUsesServingState(t *testing.T) {
 	if got := s.PrimaryPort(); got != "" {
 		t.Fatalf("PrimaryPort (no provider) = %q, want empty", got)
 	}
+
+	// PrimaryPort matching the scheme's default port omits :80 / :443.
+	s.SetServingStateProvider(func() ServingState { return ServingState{PrimaryPort: "80"} })
+	if got, _ := s.BaseURL("http", "10.0.0.5:80"); got != "http://panel.example.com" {
+		t.Fatalf("primary port 80 (ssl off) = %q, want http://panel.example.com", got)
+	}
+	if err := s.SetMany(ScopeSystem, "", map[string]json.RawMessage{
+		"security.panel_ssl_enabled": sslOn,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.SetServingStateProvider(func() ServingState { return ServingState{PrimaryPort: "443"} })
+	if got, _ := s.BaseURL("http", "10.0.0.5:443"); got != "https://panel.example.com" {
+		t.Fatalf("primary port 443 (ssl on) = %q, want https://panel.example.com", got)
+	}
 }
 
 func TestRequestBaseURLIgnoresForwardedProto(t *testing.T) {

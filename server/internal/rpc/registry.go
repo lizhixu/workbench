@@ -90,6 +90,36 @@ type Registry struct {
 	// A provider func (not a plain string) so the registry always
 	// reads the live setting instead of a stale copy.
 	DialTarget func() string
+	// onConnected callbacks are fired asynchronously each time an agent stream binds.
+	onConnected []func(agentID string)
+}
+
+// OnAgentConnected registers a callback invoked asynchronously whenever an agent
+// establishes a live gRPC stream. Nil callbacks are ignored.
+func (r *Registry) OnAgentConnected(fn func(agentID string)) {
+	if fn == nil {
+		return
+	}
+	r.mu.Lock()
+	r.onConnected = append(r.onConnected, fn)
+	r.mu.Unlock()
+}
+
+func (r *Registry) notifyConnected(agentID string) {
+	r.mu.RLock()
+	cbs := make([]func(string), len(r.onConnected))
+	copy(cbs, r.onConnected)
+	r.mu.RUnlock()
+	for _, fn := range cbs {
+		go func(cb func(string)) {
+			defer func() {
+				if rec := recover(); rec != nil && r.log != nil {
+					r.log.Warn("agent connected callback panic", "agent_id", agentID, "panic", rec)
+				}
+			}()
+			cb(agentID)
+		}(fn)
+	}
 }
 
 type UpgradeState struct {

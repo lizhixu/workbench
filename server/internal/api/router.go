@@ -318,7 +318,7 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 	// works. c may be nil (background renewals carry no request).
 	panelChallengeBase := func(c *gin.Context) (string, bool) {
 		if proxyHandler != nil {
-			if _, ip, ok := proxyHandler.PanelHost(); ok {
+			if _, ip, ok := proxyHandler.PanelHost(); ok && ip != "" {
 				if port := settingsStore.PrimaryPort(); port != "" {
 					return "http://" + net.JoinHostPort(ip, port), true
 				}
@@ -378,6 +378,8 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 			ph := apps.NewProxyHandler(reg, appStore, certHub)
 			ph.SetNetworkStore(networkStore)
 			ph.SetLogger(log)
+			ph.SetPrimaryPortProvider(settingsStore.PrimaryPort)
+			reg.OnAgentConnected(ph.ReconcileHostOnce)
 			// Background async binds issue certificates without an HTTP
 			// request; http-01's serving-host forward needs the panel's
 			// address, resolved as a direct callback target (panel public
@@ -491,10 +493,20 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 				}
 				// Background renewals carry no request: the challenge target
 				// must be an address the serving host can reach directly
-				// (panel public IP) or the panel base URL as a fallback. An
-				// unbound panel with an unknown panel host keeps http-01
-				// panel-local for renewals, exactly as before.
+				// (panel public IP) or the panel base URL as a fallback. When
+				// all targets live on the panel host itself, 127.0.0.1:<port>
+				// works even without a public IP or bound panel domain.
 				base, ok := panelChallengeBase(nil)
+				if !ok {
+					if panelHostID, _, pOK := proxyHandler.PanelHost(); pOK && len(hostDomains) == 1 {
+						if _, onlyPanel := hostDomains[panelHostID]; onlyPanel {
+							if port := settingsStore.PrimaryPort(); port != "" {
+								base = "http://127.0.0.1:" + port
+								ok = true
+							}
+						}
+					}
+				}
 				if !ok {
 					return nil, false
 				}
@@ -711,18 +723,6 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 	// guard middleware above already 404s unauthenticated requests here —
 	// no reverse proxy needed to hide the pages.
 	web.NewHandler().RegisterRoutes(r)
-
-	// Startup reverse-proxy reconcile: the panel no longer holds :80/:443,
-	// so a proxy left deaf by the old conflict (nginx could not bind while
-	// the panel held the ports) is reloaded once so it picks the ports up.
-	// Delayed and best effort: it must never block startup, and an offline
-	// host is simply skipped until the next bind touches its proxy.
-	if proxyHandler != nil {
-		go func() {
-			time.Sleep(10 * time.Second)
-			proxyHandler.ReconcileLocalProxies()
-		}()
-	}
 
 	return r
 }

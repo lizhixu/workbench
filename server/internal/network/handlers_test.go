@@ -142,11 +142,11 @@ func TestProbeControlPlane(t *testing.T) {
 	}
 
 	// Headscale builds that reject our capability version still answer the
-	// unauthenticated /health liveness endpoint.
+	// unauthenticated /health liveness endpoint with Headscale JSON.
 	healthOnly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/health" {
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"status":"Pass"}`))
+			_, _ = w.Write([]byte(`{"databaseConnectivity":true}`))
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -155,6 +155,22 @@ func TestProbeControlPlane(t *testing.T) {
 	h = probeControlPlane(ctx, healthOnly.URL)
 	if !h.Reachable || !h.IsHeadscale {
 		t.Errorf("health-only headscale: reachable=%v is_headscale=%v, want both true (%+v)", h.Reachable, h.IsHeadscale, h)
+	}
+
+	// Generic web services returning 200 "ok" or {"status":"ok"} on /health
+	// must NOT be misidentified as Headscale.
+	genericHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer genericHealth.Close()
+	h = probeControlPlane(ctx, genericHealth.URL)
+	if !h.Reachable || h.IsHeadscale {
+		t.Errorf("generic /health server: reachable=%v is_headscale=%v, want true/false (%+v)", h.Reachable, h.IsHeadscale, h)
 	}
 
 	// Something else listens but answers neither endpoint: reachable, not a Headscale.

@@ -184,7 +184,19 @@ func actionsCacheScope(imgRepo string) string {
 // for the generated Actions workflow. Empty means the repo-root Dockerfile.
 // Absolute paths, backslashes and `..` segments are rejected, mirroring the
 // repo-relative path discipline of git app build paths.
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func normalizeActionsDockerfilePath(raw string) (string, error) {
+	if hasControlChar(raw) {
+		return "", fmt.Errorf("Dockerfile 路径不能包含控制字符: %q", raw)
+	}
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return "", nil
@@ -217,6 +229,9 @@ func normalizeActionsDockerfilePath(raw string) (string, error) {
 // backslash, no `..`) because it is committed into a workflow that builds
 // whatever the repository contains.
 func normalizeActionsBuildContext(raw string) (string, error) {
+	if hasControlChar(raw) {
+		return "", fmt.Errorf("构建上下文不能包含控制字符: %q", raw)
+	}
 	s := strings.TrimSpace(raw)
 	if s == "" || s == "." {
 		return ".", nil

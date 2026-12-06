@@ -106,7 +106,11 @@ func TestParseHeadscalePreAuthKey(t *testing.T) {
 		{"bare hskey", "hskey-auth-abcdefghijklmnopqrstu\n", "hskey-auth-abcdefghijklmnopqrstu"},
 		{"legacy tskey", "PreAuthKey: tskey-auth-1234567890abcdef\n", "tskey-auth-1234567890abcdef"},
 		{"table output", "ID | Key\n1  | hskey-auth-zyxwvutsrqponmlk\n", "hskey-auth-zyxwvutsrqponmlk"},
-		{"fallback single token", "abcdefghijklmnopqrstuvwx\n", "abcdefghijklmnopqrstuvwx"},
+		// 兜底只接受仍带 -auth- 片段的单行 token（未来换前缀也能用）。
+		{"fallback unknown prefix", "xyz-auth-abcdefghijklmnop\n", "xyz-auth-abcdefghijklmnop"},
+		// 无 -auth- 的裸 token 一律不当密钥：宁可报错，也不让操作员复制一段日志。
+		{"fallback rejects bare token", "abcdefghijklmnopqrstuvwx\n", ""},
+		{"fallback rejects hex digest", "0123456789abcdef0123456789abcdef\n", ""},
 		{"junk output", "cannot open database\n", ""},
 		{"empty", "", ""},
 	}
@@ -116,6 +120,40 @@ func TestParseHeadscalePreAuthKey(t *testing.T) {
 				t.Fatalf("parse = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestNormalizeHeadscaleExpiry(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"", "24h", true}, // 缺省
+		{"24h", "24h", true},
+		{"720h", "720h", true},
+		{"30m", "30m", true},
+		{"90s", "90s", true},
+		{" 12h ", "12h", true},
+		// headscale 的 --expiration 是 Go duration，没有 d 单位：换算成小时再下发。
+		{"1d", "24h", true},
+		{"7d", "168h", true},
+		{"30d", "720h", true},
+		// 非法值一律拒绝，不猜。
+		{"0d", "", false},
+		{"24", "", false},
+		{"1y", "", false},
+		{"1w", "", false},
+		{"-1h", "", false},
+		{"24h30m", "", false},
+		{"1.5h", "", false},
+		{"123456h", "", false}, // 超过 5 位数字
+	}
+	for _, tc := range tests {
+		got, ok := normalizeHeadscaleExpiry(tc.in)
+		if ok != tc.ok || got != tc.want {
+			t.Fatalf("normalizeHeadscaleExpiry(%q) = (%q,%v) want (%q,%v)", tc.in, got, ok, tc.want, tc.ok)
+		}
 	}
 }
 
@@ -199,7 +237,7 @@ func TestGenerateHeadscalePreAuthKeyGating(t *testing.T) {
 	t.Run("invalid user or expiry returns 400", func(t *testing.T) {
 		h, store := newHeadscaleTestEnv(t, "linux", true)
 		putHeadscaleApp(t, store, &Application{SourceType: "template", TemplateID: "headscale"})
-		for _, body := range []string{`{"user":"bad user"}`, `{"user":"x;y"}`, `{"expiry":"24"}`, `{"expiry":"1y"}`} {
+		for _, body := range []string{`{"user":"bad user"}`, `{"user":"x;y"}`, `{"expiry":"24"}`, `{"expiry":"1y"}`, `{"expiry":"0d"}`, `{"expiry":"1w"}`} {
 			if w := callPreAuthKey(h, "app_hs", body); w.Code != http.StatusBadRequest {
 				t.Fatalf("body %s: code=%d want 400 (%s)", body, w.Code, w.Body.String())
 			}
@@ -296,6 +334,23 @@ func TestApplyHeadscalePreAuthKeyToNetwork(t *testing.T) {
 		}
 		if called {
 			t.Fatal("invalid key must not reach the network store")
+		}
+	})
+
+	t.Run("accepts fallback prefix key consistent with parser", func(t *testing.T) {
+		h, store := newHeadscaleTestEnv(t, "linux", true)
+		putHeadscaleApp(t, store, &Application{SourceType: "template", TemplateID: "headscale"})
+		var saved string
+		h.SetNetworkPreset(
+			func() (string, bool) { return "", false },
+			func(k string) error { saved = k; return nil },
+		)
+		const fallbackKey = "xyz-auth-abcdefghijklmnop"
+		if w := callApplyPreAuthKey(h, "app_hs", `{"key":"`+fallbackKey+`"}`); w.Code != http.StatusOK {
+			t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+		}
+		if saved != fallbackKey {
+			t.Fatalf("saved=%q want %q", saved, fallbackKey)
 		}
 	})
 
@@ -399,6 +454,47 @@ func TestGenerateHeadscalePreAuthKeySuccess(t *testing.T) {
 	}
 }
 
+// 回归：headscale 往 stderr 写版本/弃用提示时，`users list -o json` 的 stdout 仍是
+// 合法 JSON。此前把两个流拼起来再 Unmarshal，会误报「定位不到用户」502。
+func TestGenerateHeadscalePreAuthKeyToleratesStderrNoise(t *testing.T) {
+	h, store := newHeadscaleTestEnv(t, "linux", true)
+	putHeadscaleApp(t, store, &Application{SourceType: "template", TemplateID: "headscale"})
+
+	var cmds []string
+	prev := execOnAgent
+	execOnAgent = func(_ context.Context, _ *rpc.Hub, _, command string, _, _ int32, _ *logBuffer) (*agentpb.ExecResult, error) {
+		cmds = append(cmds, command)
+		res := &agentpb.ExecResult{ExitCode: 0}
+		switch len(cmds) {
+		case 1: // users create
+			res.Stdout = []byte("User created\n")
+		case 2: // users list -o json：stdout 干净，stderr 有噪音
+			res.Stdout = []byte(`[{"id":7,"name":"watchman"}]`)
+			res.Stderr = []byte("WARN: config key deprecated, please migrate\n")
+		case 3: // preauthkeys create
+			res.Stdout = []byte("hskey-auth-abcdefghijklmnopqrstuvwxyz012345\n")
+			res.Stderr = []byte("WARN: using default policy\n")
+		}
+		return res, nil
+	}
+	t.Cleanup(func() { execOnAgent = prev })
+
+	w := callPreAuthKey(h, "app_hs", `{"user":"watchman","expiry":"7d"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "hskey-auth-abcdefghijklmnopqrstuvwxyz012345") {
+		t.Fatalf("body = %s", w.Body.String())
+	}
+	// 7d 必须换算成 168h 再交给 CLI（Go duration 没有 d 单位）。
+	if !strings.Contains(cmds[2], "--expiration '168h'") {
+		t.Fatalf("expiry was not normalized to hours:\n%s", cmds[2])
+	}
+	if !strings.Contains(w.Body.String(), `"expiry":"168h"`) {
+		t.Fatalf("body = %s", w.Body.String())
+	}
+}
+
 func TestGenerateHeadscalePreAuthKeyUserLookupFails(t *testing.T) {
 	h, store := newHeadscaleTestEnv(t, "linux", true)
 	putHeadscaleApp(t, store, &Application{SourceType: "template", TemplateID: "headscale"})
@@ -471,4 +567,22 @@ func TestGenerateHeadscalePreAuthKeyFailure(t *testing.T) {
 			t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
 		}
 	})
+}
+
+func TestHeadscaleHelpers(t *testing.T) {
+	// truncateForError must slice by runes so multi-byte Chinese characters are never split.
+	got := truncateForError("错误信息测试内容", 4)
+	if !strings.HasPrefix(got, "错误信息") || !strings.HasSuffix(got, "…") {
+		t.Fatalf("truncateForError rune split: got %q", got)
+	}
+
+	// parseHeadscaleUserID falls back to unique case-insensitive match.
+	id, ok := parseHeadscaleUserID(`[{"id":9,"name":"alice"}]`, "Alice")
+	if !ok || id != 9 {
+		t.Fatalf("case-insensitive fallback: got (%d,%v) want (9,true)", id, ok)
+	}
+	// Ambiguous case-insensitive matches must be rejected.
+	if _, ok := parseHeadscaleUserID(`[{"id":9,"name":"alice"},{"id":10,"name":"ALICE"}]`, "Alice"); ok {
+		t.Fatal("ambiguous case-insensitive match must return false")
+	}
 }

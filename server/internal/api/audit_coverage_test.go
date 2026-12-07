@@ -33,6 +33,8 @@ func TestDeriveMutationActionCoverage(t *testing.T) {
 		{http.MethodPost, "/api/v1/apps/:id/volume-backups/upload-commit", "app_volume_upload_restore", "app", audit.RiskHigh},
 		{http.MethodDelete, "/api/v1/apps/:id/volume-backups/:archiveID", "app_volume_backup_delete", "app", audit.RiskHigh},
 		{http.MethodDelete, "/api/v1/apps/:id/proxy", "app_proxy_unbind", "app", audit.RiskHigh},
+		{http.MethodPost, "/api/v1/apps/:id/headscale/preauthkey", "app_headscale_preauthkey", "app", audit.RiskHigh},
+		{http.MethodPost, "/api/v1/apps/:id/headscale/preauthkey/apply", "app_headscale_preauthkey_apply", "app", audit.RiskHigh},
 		// Cert hub.
 		{http.MethodPost, "/api/v1/certs/issue", "cert_issue", "cert", audit.RiskHigh},
 		{http.MethodPost, "/api/v1/certs/merge", "cert_merge", "cert", audit.RiskHigh},

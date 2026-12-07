@@ -2264,10 +2264,10 @@ func (h *ProxyHandler) ServingHostsForDomains(domains []string) map[string][]str
 // host id and the agent's public IP (which may be empty if not yet reported).
 // ok=false only when the panel host is not enrolled at all. When several
 // agents share the hostname, priority is:
-//   1. online with public IP
-//   2. online without public IP
-//   3. offline with public IP
-//   4. offline without public IP
+//  1. online with public IP
+//  2. online without public IP
+//  3. offline with public IP
+//  4. offline without public IP
 func (h *ProxyHandler) PanelHost() (hostID, publicIP string, ok bool) {
 	if h.reg == nil {
 		return "", "", false

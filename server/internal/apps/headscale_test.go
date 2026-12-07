@@ -385,9 +385,9 @@ func TestSameHeadscaleInstance(t *testing.T) {
 		{"https://HS.example.com/", "https://hs.example.com", true},
 		{"hs.example.com", "https://hs.example.com", true}, // 缺 scheme 按 http 解析
 		{"https://a.example.com", "https://b.example.com", false},
-		{"http://localhost:18090", "http://127.0.0.1:18090", true},   // 回环写法归一
-		{"http://[::1]:18090", "http://127.0.0.1:18090", true},        // IPv6 回环同理
-		{"", "https://b.example.com", true}, // 未配置视为未知，不误报
+		{"http://localhost:18090", "http://127.0.0.1:18090", true}, // 回环写法归一
+		{"http://[::1]:18090", "http://127.0.0.1:18090", true},     // IPv6 回环同理
+		{"", "https://b.example.com", true},                        // 未配置视为未知，不误报
 		{"https://a.example.com", "", true},
 	}
 	for _, tc := range tests {

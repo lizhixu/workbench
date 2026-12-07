@@ -142,11 +142,11 @@ func TestNormalizeActionsDockerfilePath(t *testing.T) {
 
 func TestNormalizeActionsBuildContext(t *testing.T) {
 	valid := map[string]string{
-		"":     ".",
-		".":    ".",
-		"./":   ".",
-		"edge": "edge",
-		"  apps/web  ":  "apps/web",
+		"":             ".",
+		".":            ".",
+		"./":           ".",
+		"edge":         "edge",
+		"  apps/web  ": "apps/web",
 	}
 	for in, want := range valid {
 		got, err := normalizeActionsBuildContext(in)

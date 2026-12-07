@@ -447,7 +447,7 @@ func headscaleHostOf(raw string) string {
 	// 回环写法不同但是同一台机器（本机部署时一个填 localhost、一个填 127.0.0.1
 	// 很常见），归一再比较，避免无意义告警。
 	switch host {
-	case "localhost", "::1", "0.0.0.0", "[::1]":
+	case "localhost", "::1", "0.0.0.0":
 		return "127.0.0.1"
 	}
 	return host

@@ -105,10 +105,10 @@ func TestPrepareMergeValidation(t *testing.T) {
 	seedIssuedDomainCert(t, h, "c_51b", fiftyOneB)
 
 	tests := []struct {
-		name      string
-		ids       []string
-		ch        ChallengePreference
-		wantSub   string
+		name         string
+		ids          []string
+		ch           ChallengePreference
+		wantSub      string
 		wantSentinel error
 	}{
 		{"fewer than 2", []string{"c1", "c1"}, ChallengeAuto, "至少需要选择 2 张", nil},

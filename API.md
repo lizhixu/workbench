@@ -235,14 +235,18 @@
 
 ### 应用中心：域名绑定（`PUT /apps/:id/proxy`）
 
-Body `{domains: [{domain, cert_id?, https?, force_https?}], mode: local|gateway, gateway_host_id?, upstream?, websocket?, auto_issue?, account_id?, challenge?}`（兼容旧单值 `domain` / `cert_id`）。
+Body `{domains: [{domain, cert_id?, https?, force_https?}], mode: local|gateway, gateway_host_id?, upstream?, websocket?, auto_issue?, account_id?, challenge?, merge_cert_id?, separate_certs?}`（兼容旧单值 `domain` / `cert_id`）。
 
 - **绑定不要求证书**：缺证书不再是错误，域名先按纯 HTTP（仅 80）生效，响应 200。
 - `cert_id` 省略 / 空 = 服务端按域名自动匹配当前可用证书并在保存时物化具体 ID（`auto=true`）；没有可用证书则留空（该域名只渲染 80）。
 - `https` 省略 / 开 = 启用 HTTPS（有证书渲染 443，无证书先 80）；`false` = 仅 HTTP，**不匹配也不签发**证书，`force_https` 一并忽略。
 - `force_https` 省略 / 关 = 80 直接明文访问；开 = 80 跳转 https（仅在该域名渲染 443 块时生效）。
-- `auto_issue: true` 且调用者角色为 admin 时，对启用 HTTPS 但无可用证书的域名，服务端**在响应返回后后台签发**一张多 SAN 证书，成功后自动把该批绑定重放为 443。签发过程在证书中心保留**一条**记录（ID 由域名集合派生，同一批域名重试覆盖同一条：签发中 → 失败 / 已签发，失败原因见该行 `last_error` 与日志），不会每次失败新增一行。签发参数 `account_id`（缺省默认 ACME 账户）、`challenge`（`auto` / `http-01` / `dns-01`，`dns-01-manual` 拒绝）。非管理员或未开启则保持 HTTP。
-- 响应 200 `{domains, mode, upstream, missing_domains, pending?, message?, warnings?}`；`missing_domains` 为"启用了 HTTPS 但当前没有可用证书"的域名清单，`pending` 为 `{domains, mode, gateway_host_id?, upstream?, account_id?, challenge?, task_id?, status: issuing|failed, error?, created_at, updated_at?, serving_host_id?}`，即已受理的后台签发意图（也持久化在应用 `proxy_pending` 里，供详情页展示与重试）。
+- `auto_issue: true` 且调用者角色为 admin 时，对启用 HTTPS 但无可用证书的域名，服务端**在响应返回后后台签发**，成功后自动把该批绑定重放为 443：
+  - 未传 `merge_cert_id` 且未传 `separate_certs: true` 时，使用 `StartBindIssueTask` 新签一张多 SAN 证书（ID 由域名集合派生，同一批域名重试覆盖同一条记录）；
+  - 传入 `separate_certs: true`（且无 `merge_cert_id`）且缺失域名 ≥2 时，为每个缺失域名分别调用 `StartBindIssueTask` 各自独立签发一张单域名证书（`task_ids` 记录全部任务），全部成功后自动升级为 443；
+  - 传入 `merge_cert_id`（与 `separate_certs` 互斥，同时传入返回 400）时，将缺失域名并入该证书已有 SAN（去重并集 ≤ 100）后走 `StartReissueTaskWithForward` **原地扩签同一证书**：要求 `merge_cert_id` 必须是当前应用已绑定的可自动续签 ACME 证书（非手动上传/手动 DNS-01/IP 证书、非 pending/failed/renewing、合并后含通配符时拒 `http-01`），扩签期间原域名继续由旧材料提供 HTTPS（零中断），成功后自动回推所有服务主机并升级新域名至 443。
+  - 签发参数 `account_id`（缺省优先沿用合并目标证书账户，否则取默认 ACME 账户）、`challenge`（`auto` / `http-01` / `dns-01`，`dns-01-manual` 拒绝）。非管理员或未开启则保持 HTTP。
+- 响应 200 `{domains, mode, upstream, missing_domains, pending?, message?, warnings?}`；`missing_domains` 为"启用了 HTTPS 但当前没有可用证书"的域名清单，`pending` 为 `{domains, mode, gateway_host_id?, upstream?, account_id?, challenge?, merge_cert_id?, separate_certs?, task_id?, task_ids?, status: issuing|failed, error?, created_at, updated_at?, serving_host_id?}`，即已受理的后台签发意图（也持久化在应用 `proxy_pending` 里，供详情页展示与重试）。
 - 显式 `cert_id` 仍严格校验存在性 / SAN 覆盖 / 材料（400 / 409）；显式过期证书仍允许保存。
 - 同域名同模式重复保存复用同一个 pending，不重复下单；仅改动了该批域名之外的内容（例如无关的 websocket / upstream 保存）也保留原 intent，签发成功仍会自动升级；域名集 / 模式 / 网关 / upstream / `https` 有变则新请求取代旧 intent。
 - `auto_issue` 的 `challenge`（未知值 / `dns-01-manual`）与显式不存在的 `account_id` 在落地前校验 → 400（不会出现"绑定成功了但签发没起来"的模糊结果）；未配置任何 ACME 账户不阻断绑定，按 HTTP 生效并在 `warnings` 说明。
@@ -367,6 +371,7 @@ Body `{domains: [{domain, cert_id?, https?, force_https?}], mode: local|gateway,
 | POST | `/certs/:id/key` | 查看私钥明文 `{data:{key_pem}}`（adminOnly + 审计 `cert_key_reveal` / high；常规响应一律剥离私钥，本端点是唯一显式出口） |
 | POST | `/certs/accounts/:id/key` | 查看 ACME 账户 EAB HMAC Key 明文 `{data:{eab_hmac_key}}`（adminOnly + 审计 `cert_account_key_reveal` / high；常规响应只给掩码，本端点是唯一显式出口；账户未配置 EAB 返回 404） |
 | POST | `/certs/issue` | ACME 签发 `{domains[], account_id?, challenge?, proxy_host_id?}`。异步，202 受理返回 `{ok:true, task_id, cert_id, message}`；`challenge`：`""` 自动 / `"http-01"` / `"dns-01"` / `"dns-01-manual"`，显式指定后不再自动回退；`proxy_host_id` 指定域名流量落地的服务主机（local=应用主机 / gateway=网关主机），http-01 签发期间在该主机临时下发 ACME 转发 vhost（`/.well-known/acme-challenge/` 反代回控制端、订单结束自动清理），使 CA 能按域名解析走到真实服务主机完成验证——应用绑定流程传入；未传时对已绑定域名自动按绑定关系解析服务主机，其余保持控制端本地 :80 应答 |
+| POST | `/certs/merge` | 合并签发多张已有域名证书 `{source_cert_ids[], account_id?, challenge?, remark?}`（adminOnly + 高危审计 `cert_merge`）。要求 ≥2 张已签发、非 pending/failed/renewing 且不含 IP 的证书，去重并集 SAN 2~100（含通配符禁 `http-01`、不支持 `dns-01-manual`）；202 受理 `{ok, task_id, cert_id, domains, source_cert_ids, affected_apps, warnings?, data}`（`affected_apps` 为受理时按当前绑定预估，实际切换结果以后台任务日志为准）；签发成功后先自动把所有源证书关联的应用 `DomainBinding.CertID` 切换至新证书（同时更新匹配的 `proxy_pending` 引用）再触发 `RepushAppCerts` 批量推主机并 reload Nginx，**所有旧证书原样保留由管理员手动删除**；命中面板当前绑定证书时通过 `warnings` 提醒手动切换面板证书 |
 | GET | `/certs/:id/log` | 证书执行日志（只读）：`{data:{id, running, status?, error?, log, updated_at}}`（`status` 为 `running\|success\|failed\|""`，失败时附带 `error`）。优先读续期中 liveLogs，无活跃任务回退读落盘 `<crt_id>.log`；登录即可、免操作审计 |
 | GET | `/certs/tasks` | 签发任务列表（只读）：`{data: IssueTask[]}`（精简载荷，不含大文本 log；登录即可、免操作审计） |
 | GET | `/certs/tasks/:taskID` | 签发任务状态与日志（只读）：`{data: IssueTask}`（含全量步骤日志，运行中叠加 live log；登录即可、免操作审计） |

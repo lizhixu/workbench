@@ -393,6 +393,67 @@ const autoIssueDomains = computed(() => {
 
 const hasUncoveredDomains = computed(() => autoIssueDomains.value.length > 0)
 
+const isIPDomain = (d: string) => /^(\d{1,3}\.){3}\d{1,3}$/.test(d.trim()) || d.includes(':')
+
+const mergeableCerts = computed(() => {
+  const ids = new Set<string>()
+  for (const r of activeDomains.value) {
+    if (!r.https) continue
+    if (r.cert_id) ids.add(r.cert_id)
+    else if (r.certCover?.covered && r.certCover.usable !== false && r.certCover.cert?.id) {
+      ids.add(r.certCover.cert.id)
+    }
+  }
+  return availableCerts.value.filter((c) =>
+    ids.has(c.id) &&
+    c.status !== 'pending' &&
+    c.status !== 'failed' &&
+    !c.renewing &&
+    c.source === 'acme' &&
+    c.domains.length > 0 &&
+    !c.domains.some(isIPDomain),
+  )
+})
+
+const issueMode = ref<'separate' | 'bundle' | 'merge'>('separate')
+const mergeCertId = ref<string | null>(null)
+
+watch(mergeableCerts, (list) => {
+  if (list.length === 0) {
+    mergeCertId.value = null
+    if (issueMode.value === 'merge') {
+      issueMode.value = 'separate'
+    }
+    return
+  }
+  if (!list.some((c) => c.id === mergeCertId.value)) {
+    mergeCertId.value = list[0]?.id ?? null
+  }
+}, { immediate: true })
+
+watch(() => autoIssueDomains.value.length, (n) => {
+  if (n <= 1 && issueMode.value === 'bundle') {
+    issueMode.value = 'separate'
+  }
+})
+
+const effectiveMergeCert = computed(() =>
+  issueMode.value === 'merge' ? mergeableCerts.value.find((c) => c.id === mergeCertId.value) ?? null : null,
+)
+
+const mergeCertOptions = computed(() =>
+  mergeableCerts.value.map((c) => ({
+    label: `${c.domains.join(', ')}（${c.domains.length} 个域名）`,
+    value: c.id,
+  })),
+)
+
+const mergedPreviewDomains = computed(() => {
+  const base = effectiveMergeCert.value?.domains || []
+  const extra = autoIssueDomains.value.map((r) => r.domain.trim().toLowerCase()).filter(Boolean)
+  return Array.from(new Set([...base.map((d) => d.trim().toLowerCase()), ...extra]))
+})
+
 const overallCertStatus = computed<'' | 'covered' | 'issue' | 'selected'>(() => {
   const tlsRows = activeDomains.value.filter((r) => r.https)
   if (tlsRows.length === 0) return ''
@@ -1622,6 +1683,8 @@ async function bindDomainsWithCert(appId: string) {
       auto_issue: canIssue.value ? true : undefined,
       account_id: canIssue.value ? (issueAccountId.value || undefined) : undefined,
       challenge: canIssue.value ? (issueChallenge.value || undefined) : undefined,
+      merge_cert_id: canIssue.value && hasUncoveredDomains.value && issueMode.value === 'merge' ? (mergeCertId.value ?? undefined) : undefined,
+      separate_certs: canIssue.value && autoIssueDomains.value.length > 1 && issueMode.value === 'separate' ? true : undefined,
     })
     if (res?.warnings?.length) message.warning(res.warnings.join('；'))
     if (res?.pending) {
@@ -2556,7 +2619,18 @@ onMounted(loadData)
                 <template v-if="hasUncoveredDomains">
                   <NAlert type="info" size="small" :show-icon="true">
                     <template #header>部分域名暂无可用证书</template>
-                    提交后这些域名（{{ autoIssueDomains.map((r) => r.domain.trim()).join('、') }}）会先以 HTTP 绑定生效，证书在后台自动签发（一张多 SAN 证书），成功后自动升级为 HTTPS，无需停留等待。
+                    <template v-if="issueMode === 'merge' && effectiveMergeCert">
+                      提交后这些域名（{{ autoIssueDomains.map((r) => r.domain.trim()).join('、') }}）会先以 HTTP 绑定生效，后台并入已有证书扩签（原域名 HTTPS 不断服），成功后自动升级为 HTTPS，无需停留等待。
+                    </template>
+                    <template v-else-if="issueMode === 'bundle' && autoIssueDomains.length > 1">
+                      提交后这些域名（{{ autoIssueDomains.map((r) => r.domain.trim()).join('、') }}）会先以 HTTP 绑定生效，证书在后台合并签发为一张多 SAN 证书，成功后自动升级为 HTTPS，无需停留等待。
+                    </template>
+                    <template v-else-if="autoIssueDomains.length > 1">
+                      提交后这些域名（{{ autoIssueDomains.map((r) => r.domain.trim()).join('、') }}）会先以 HTTP 绑定生效，后台按域名各自独立签发证书（共 {{ autoIssueDomains.length }} 张），全部完成后自动升级为 HTTPS，无需停留等待。
+                    </template>
+                    <template v-else>
+                      提交后该域名（{{ autoIssueDomains.map((r) => r.domain.trim()).join('、') }}）会先以 HTTP 绑定生效，证书在后台自动签发，成功后自动升级为 HTTPS，无需停留等待。
+                    </template>
                   </NAlert>
                   <NAlert v-if="!canIssue" type="warning" size="small" :show-icon="true">
                     <template #header>当前账号无证书签发权限</template>
@@ -2576,6 +2650,27 @@ onMounted(loadData)
                     </NButton>
                   </NAlert>
                   <template v-else>
+                    <div v-if="mergeableCerts.length > 0 || autoIssueDomains.length > 1" style="display: flex; flex-direction: column; gap: 6px">
+                      <NRadioGroup v-model:value="issueMode" size="small">
+                        <NSpace>
+                          <NRadio value="separate">
+                            {{ autoIssueDomains.length > 1 ? `不合并，各域名独立签发（共 ${autoIssueDomains.length} 张）` : '新建独立证书（不合并）' }}
+                          </NRadio>
+                          <NRadio v-if="autoIssueDomains.length > 1" value="bundle">合并签发为一张新多 SAN 证书</NRadio>
+                          <NRadio v-if="mergeableCerts.length > 0" value="merge">并入本应用已有证书（扩签）</NRadio>
+                        </NSpace>
+                      </NRadioGroup>
+                      <NSelect
+                        v-if="issueMode === 'merge' && mergeableCerts.length > 1"
+                        v-model:value="mergeCertId"
+                        :options="mergeCertOptions"
+                        size="small"
+                        placeholder="选择要并入的证书"
+                      />
+                      <span v-if="issueMode === 'merge' && effectiveMergeCert" class="field-hint tip-hint">
+                        合并后共 {{ mergedPreviewDomains.length }} 个域名（{{ mergedPreviewDomains.join('、') }}），扩签期间原域名 HTTPS 不断服。
+                      </span>
+                    </div>
                     <NSelect
                       v-model:value="issueAccountId"
                       :options="accountOptions"

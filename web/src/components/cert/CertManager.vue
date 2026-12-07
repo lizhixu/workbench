@@ -18,7 +18,7 @@ import {
   certDownloadUrl, createACMEAccount, deleteACMEAccount, deleteCert, getACMEAccountKey,
   getCertConfig,
   getCertDetail, getCertKey, importCert, issueCert, listACMEAccounts, listCerts, listPresets,
-  renewCert, reissueCert, updateACMEAccount, updateCertConfig, updateCertRemark,
+  mergeCerts, renewCert, reissueCert, updateACMEAccount, updateCertConfig, updateCertRemark,
   startManualDNSIssue, getManualDNSOrder, confirmManualDNSOrder, cancelManualDNSOrder,
   type ACMEAccount, type ACMEPreset, type Certificate, type CertDetail,
   type CertHubConfig, type ChallengeMode, type ManualDNSOrder,
@@ -1242,6 +1242,130 @@ const batchRenewable = computed(() =>
   selectedCerts.value.filter((c) => c.source !== 'manual_upload' && c.status !== 'pending' && !c.renewing),
 )
 
+const isIPDomain = (d: string) => /^(\d{1,3}\.){3}\d{1,3}$/.test(d.trim()) || d.includes(':')
+const batchMergeable = computed(() =>
+  selectedCerts.value.filter(
+    (c) =>
+      c.status !== 'pending' &&
+      c.status !== 'failed' &&
+      !c.renewing &&
+      c.domains.length > 0 &&
+      !c.domains.some(isIPDomain),
+  ),
+)
+const canOpenMergeModal = computed(
+  () => !batchRunning.value && selectedCerts.value.length >= 2 && batchMergeable.value.length === selectedCerts.value.length,
+)
+
+// ---- 合并签发多张已有证书 ----
+const showMergeModal = ref(false)
+const mergingCerts = ref(false)
+const mergeAccountId = ref<string | null>(null)
+const mergeChallenge = ref<ChallengeMode>('')
+const mergeRemark = ref('')
+
+const mergedDomains = computed(() => {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const c of batchMergeable.value) {
+    for (const raw of c.domains) {
+      const d = raw.trim().toLowerCase()
+      if (!d || seen.has(d)) continue
+      seen.add(d)
+      out.push(d)
+    }
+  }
+  return out
+})
+
+const mergeHasWildcard = computed(() => mergedDomains.value.some((d) => d.startsWith('*.')))
+const mergeExceedsLimit = computed(() => mergedDomains.value.length > 100)
+
+watch(mergeHasWildcard, (wc) => {
+  if (wc && mergeChallenge.value === 'http-01') {
+    mergeChallenge.value = ''
+  }
+})
+
+function openMergeModal() {
+  if (!canOpenMergeModal.value) return
+  const accountSet = new Set(batchMergeable.value.map((c) => c.account_id).filter(Boolean))
+  if (accountSet.size === 1) {
+    mergeAccountId.value = [...accountSet][0]!
+  } else {
+    const def = accounts.value.find((a) => a.is_default) || accounts.value[0]
+    mergeAccountId.value = def?.id ?? null
+  }
+  mergeChallenge.value = ''
+  mergeRemark.value = ''
+  showMergeModal.value = true
+}
+
+async function submitMerge() {
+  if (batchMergeable.value.length < 2) {
+    message.warning('请至少选择 2 张可合并的已签发域名证书')
+    return
+  }
+  if (mergedDomains.value.length < 2) {
+    message.warning('所选证书去重后不足 2 个不同域名，无需合并')
+    return
+  }
+  if (mergeExceedsLimit.value) {
+    message.warning('合并后域名数超过单张证书 100 个上限，请减少勾选')
+    return
+  }
+  mergingCerts.value = true
+  try {
+    const res = await mergeCerts({
+      source_cert_ids: batchMergeable.value.map((c) => c.id),
+      account_id: mergeAccountId.value ?? undefined,
+      challenge: mergeChallenge.value || undefined,
+      remark: mergeRemark.value.trim() || undefined,
+    })
+    showMergeModal.value = false
+    selectedCertIds.value = new Set()
+    message.success(res.message || '合并签发任务已受理')
+    if (res.warnings?.length) {
+      message.warning(res.warnings.join('；'), { duration: 8000 })
+    }
+    if (res.task_id) {
+      openTaskLog(res.task_id, res.domains || mergedDomains.value)
+    }
+    await loadCerts()
+
+    const targetCertId = res.cert_id
+    let tries = 0
+    clearIssuePoll()
+    issuePollTimer = setInterval(async () => {
+      tries++
+      try {
+        await loadCerts()
+      } catch {
+        /* 忽略单次刷新失败 */
+      }
+      if (targetCertId) {
+        const found = certs.value.find((c) => c.id === targetCertId)
+        if (found && found.status !== 'pending') {
+          clearIssuePoll()
+          if (found.status === 'issued') {
+            message.success('合并签发完成，关联应用已切换至新证书（旧证书已保留）')
+          } else if (found.status === 'failed') {
+            message.error(found.last_error || '合并签发失败')
+          }
+          return
+        }
+      }
+      if (tries >= 120) {
+        clearIssuePoll()
+      }
+    }, 5000)
+  } catch (e: any) {
+    message.error(e.message || '合并签发失败')
+  } finally {
+    mergingCerts.value = false
+  }
+}
+
 // 当前页证书（前端分页切片）：勾选同步以当前页为基准合并，跨页已选保持不变。
 const pagedCerts = computed(() => {
   const start = (certPagination.page - 1) * certPagination.pageSize
@@ -1492,6 +1616,24 @@ onUnmounted(() => {
               >
                 批量续期
               </NButton>
+              <NTooltip :disabled="canOpenMergeModal">
+                <template #trigger>
+                  <NButton
+                    size="small"
+                    type="primary"
+                    secondary
+                    :disabled="!canOpenMergeModal"
+                    @click="openMergeModal"
+                  >
+                    合并签发
+                  </NButton>
+                </template>
+                {{
+                  selectedCerts.length < 2
+                    ? '至少选择 2 张已签发域名证书方可合并签发'
+                    : '所选证书中包含签发中、失败或 IP 证书，无法合并签发'
+                }}
+              </NTooltip>
               <NButton
                 size="small"
                 type="error"
@@ -2193,6 +2335,84 @@ onUnmounted(() => {
           <NButton @click="showBatchDeleteModal = false">取消</NButton>
           <NButton type="error" :loading="batchRunning" @click="confirmBatchDelete">
             {{ batchDeleteForce ? '确认强制删除' : '确认删除' }}
+          </NButton>
+        </NSpace>
+      </template>
+    </NModal>
+
+    <!-- 合并签发多张证书弹窗 -->
+    <NModal
+      v-model:show="showMergeModal"
+      preset="card"
+      title="合并签发多 SAN 证书"
+      style="width: 560px; max-width: 94vw"
+    >
+      <NSpace vertical :size="12">
+        <NAlert type="info" :show-icon="true" :bordered="false">
+          将把以下 {{ batchMergeable.length }} 张证书合并签发为一张新证书，成功后自动将关联应用绑定切换至新证书并热重载 Nginx；<strong>旧证书会继续保留</strong>，请在确认生效后手动清理。
+        </NAlert>
+        <div>
+          <div style="font-size: 12px; color: var(--text-secondary); margin-bottom: 4px">
+            源证书（{{ batchMergeable.length }} 张）
+          </div>
+          <div class="batch-target-list">
+            <div v-for="c in batchMergeable" :key="c.id" class="batch-target-row">
+              <span>{{ c.domains[0] || c.id }}</span>
+              <span class="muted" style="margin-left: 8px; font-size: 12px">共 {{ c.domains.length }} 个域名</span>
+            </div>
+          </div>
+        </div>
+        <div>
+          <div style="font-size: 12px; color: var(--text-secondary); margin-bottom: 4px">
+            合并后的 SAN 域名（<span :style="mergeExceedsLimit ? 'color: #d03050; font-weight: 600' : ''">{{ mergedDomains.length }} / 100</span>）
+          </div>
+          <div style="max-height: 120px; overflow-y: auto; padding: 8px 10px; border: 1px solid var(--border-color); border-radius: 6px; font-size: 12px; line-height: 1.6">
+            {{ mergedDomains.join('、') }}
+          </div>
+          <div v-if="mergeExceedsLimit" style="margin-top: 4px; font-size: 12px; color: #d03050">
+            合并后超过单张证书 100 个域名上限，请减少勾选的证书。
+          </div>
+        </div>
+        <NForm label-placement="top" :show-feedback="false">
+          <NFormItem label="ACME 机构账户">
+            <NSelect
+              v-model:value="mergeAccountId"
+              :options="accounts.map((a) => ({ label: a.name + (a.is_default ? ' (默认)' : ''), value: a.id }))"
+              placeholder="选择 ACME 账户"
+            />
+          </NFormItem>
+          <NFormItem label="验证方式" style="margin-top: 10px">
+            <NRadioGroup v-model:value="mergeChallenge" size="small">
+              <NSpace>
+                <NRadio value="">自动推荐</NRadio>
+                <NRadio value="http-01" :disabled="mergeHasWildcard">HTTP-01</NRadio>
+                <NRadio value="dns-01">DNS-01</NRadio>
+              </NSpace>
+            </NRadioGroup>
+          </NFormItem>
+          <NFormItem label="备注（可选）" style="margin-top: 10px">
+            <NInput v-model:value="mergeRemark" maxlength="200" placeholder="例如：合并站点多域名证书" />
+          </NFormItem>
+        </NForm>
+        <NAlert
+          v-if="mergeChallenge === 'dns-01' && !configReady"
+          type="warning"
+          size="small"
+          :show-icon="true"
+        >
+          自动 DNS-01 验证依赖证书中心的 dns-mng 集成，当前尚未配置或未启用。
+        </NAlert>
+      </NSpace>
+      <template #footer>
+        <NSpace justify="end">
+          <NButton @click="showMergeModal = false">取消</NButton>
+          <NButton
+            type="primary"
+            :loading="mergingCerts"
+            :disabled="mergeExceedsLimit || mergedDomains.length < 2 || accounts.length === 0"
+            @click="submitMerge"
+          >
+            确认合并签发
           </NButton>
         </NSpace>
       </template>

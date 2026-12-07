@@ -143,6 +143,7 @@ export const actionLabels: Record<string, string> = {
   app_proxy_unbind: '解绑反代域名',
   // 证书中心
   cert_issue: '签发证书',
+  cert_merge: '合并签发多张证书',
   cert_import: '导入已有证书',
   cert_renew: '续期证书',
   cert_reissue: '按新配置重新签发证书',

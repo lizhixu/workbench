@@ -90,6 +90,10 @@ type ProxyHandler struct {
 	// running on the panel host itself can dial 127.0.0.1:<port> directly
 	// instead of hairpinning through the public IP / security group.
 	primaryPort func() string
+	// panelDomain resolves the panel's bound domain. The panel answers ACME
+	// http-01 for that name itself, so a merge expansion must count it as a
+	// live identifier instead of dropping it as unbound.
+	panelDomain func() string
 	// reconciledMu / reconciledHosts track hosts whose reverse proxy has been
 	// reconciled at least once since startup (used by ReconcileHostOnce).
 	reconciledMu    sync.Mutex
@@ -125,6 +129,12 @@ func (h *ProxyHandler) SetPanelBaseURLProvider(fn func() string) {
 // used by bindProxy when launching background certificate issuance.
 func (h *ProxyHandler) SetRequestBaseURLProvider(fn func(*gin.Context) string) {
 	h.requestBaseURL = fn
+}
+
+// SetPanelDomainProvider injects the panel's bound domain ("" when none), so
+// merge expansion keeps the identifier the panel itself serves.
+func (h *ProxyHandler) SetPanelDomainProvider(fn func() string) {
+	h.panelDomain = fn
 }
 
 // SetLogger overrides the structured logger (defaults to slog.Default()).
@@ -186,9 +196,11 @@ type proxyBindReq struct {
 	// is kept for the reconciler to upgrade it to HTTPS, so callers never block
 	// on a multi-minute ACME flow. AccountID / Challenge select how that
 	// issuance runs.
-	AutoIssue bool   `json:"auto_issue,omitempty"`
-	AccountID string `json:"account_id,omitempty"`
-	Challenge string `json:"challenge,omitempty"`
+	AutoIssue     bool   `json:"auto_issue,omitempty"`
+	AccountID     string `json:"account_id,omitempty"`
+	Challenge     string `json:"challenge,omitempty"`
+	MergeCertID   string `json:"merge_cert_id,omitempty"`
+	SeparateCerts bool   `json:"separate_certs,omitempty"`
 }
 
 // websocketEnabled resolves the effective WebSocket choice: nil (legacy
@@ -225,7 +237,18 @@ func (e *proxyCertError) Error() string { return e.msg }
 // can bind legacy material deliberately; the UI labels it, and the next
 // renewal re-pushes by identity.
 func resolveProxyCerts(hub *cert.Hub, domains []DomainBinding) (pairs []domainCertPair, missing []string, rerr *proxyCertError) {
+	return resolveProxyCertsWithPreferred(hub, domains, "")
+}
+
+func resolveProxyCertsWithPreferred(hub *cert.Hub, domains []DomainBinding, preferredCertID string) (pairs []domainCertPair, missing []string, rerr *proxyCertError) {
 	pairs = make([]domainCertPair, 0, len(domains))
+	var prefCert *cert.Certificate
+	if preferredCertID != "" {
+		if c, ok := hub.Get(preferredCertID); ok && c.Status != cert.CertStatusPending && c.Status != cert.CertStatusFailed &&
+			c.CertPEM != "" && c.KeyPEM != "" && cert.CertUnusableReason(c, time.Now()) == "" {
+			prefCert = c
+		}
+	}
 	for _, d := range domains {
 		if d.HTTPS != nil && !*d.HTTPS {
 			d.CertID = ""
@@ -234,6 +257,12 @@ func resolveProxyCerts(hub *cert.Hub, domains []DomainBinding) (pairs []domainCe
 			continue
 		}
 		if d.CertID == "" {
+			if prefCert != nil && certCoversDomain(prefCert, d.Domain) {
+				d.CertID = prefCert.ID
+				d.Auto = true
+				pairs = append(pairs, domainCertPair{binding: d, crt: prefCert})
+				continue
+			}
 			crt, ok := hub.FindUsableByDomain(d.Domain)
 			if !ok {
 				missing = append(missing, d.Domain)
@@ -259,6 +288,129 @@ func resolveProxyCerts(hub *cert.Hub, domains []DomainBinding) (pairs []domainCe
 		pairs = append(pairs, domainCertPair{binding: d, crt: crt})
 	}
 	return pairs, missing, nil
+}
+
+// LiveCertDomains keeps the identifiers that still have a serving host: a
+// domain bound to any application, the panel's own bound domain, wildcards
+// (their subdomains cannot be enumerated against bindings) and IP identifiers
+// (reachability is not binding-based). The cert hub uses it so a renewal stops
+// covering names the operator removed.
+func (h *ProxyHandler) LiveCertDomains(domains []string) []string {
+	if h.store == nil {
+		return domains
+	}
+	panelDomain := ""
+	if h.panelDomain != nil {
+		panelDomain = strings.ToLower(strings.TrimSpace(h.panelDomain()))
+	}
+	live := make(map[string]bool)
+	for _, ds := range h.ServingHostsForDomains(domains) {
+		for _, d := range ds {
+			live[strings.ToLower(strings.TrimSpace(d))] = true
+		}
+	}
+	out := make([]string, 0, len(domains))
+	for _, d := range domains {
+		key := strings.ToLower(strings.TrimSpace(d))
+		if key == "" {
+			continue
+		}
+		// The panel answers http-01 for its own bound domain locally (no
+		// nginx:alpine needed), so it counts as served even unattached.
+		if net.ParseIP(key) != nil || strings.HasPrefix(key, "*.") || key == panelDomain || live[key] {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// mergeExpansionDomains computes the identifier set an in-place expansion of
+// crt must request: the certificate's current identifiers that still have a
+// serving host (an app binding or the panel's own domain), plus the newly
+// bound domains. Identifiers whose bindings are gone (deleted app, unbound
+// domain) are dropped rather than re-validated — nobody answers ACME for them
+// any more, and carrying them keeps the certificate covering names the system
+// no longer uses. Wildcards are always kept: they cannot be matched against
+// bindings without enumerating every possible subdomain.
+func (h *ProxyHandler) mergeExpansionDomains(crt *cert.Certificate, missing []string) (merged, dropped []string, perr *proxyBindError) {
+	if crt == nil {
+		return nil, nil, &proxyBindError{status: http.StatusBadRequest, msg: "合并目标证书不存在"}
+	}
+	kept := h.LiveCertDomains(crt.Domains)
+	keptSet := make(map[string]bool, len(kept))
+	for _, d := range kept {
+		keptSet[strings.ToLower(strings.TrimSpace(d))] = true
+	}
+	for _, d := range crt.Domains {
+		key := strings.ToLower(strings.TrimSpace(d))
+		if key != "" && !keptSet[key] {
+			dropped = append(dropped, key)
+		}
+	}
+	if len(kept) == 0 {
+		return nil, dropped, &proxyBindError{status: http.StatusBadRequest, msg: "目标证书中的域名都已不再绑定任何应用，无法原地扩签；请直接签发新证书"}
+	}
+	return cert.MergeIdentifiers(kept, missing), dropped, nil
+}
+
+// validateMergeCert ensures mergeCertID is an ACME auto-renewable certificate
+// owned/used by this application and can be expanded to include missing domains.
+func (h *ProxyHandler) validateMergeCert(app *Application, pairs []domainCertPair, missing []string, mergeCertID, challenge string) *proxyBindError {
+	mergeCertID = strings.TrimSpace(mergeCertID)
+	if mergeCertID == "" || len(missing) == 0 {
+		return nil
+	}
+	crt, ok := h.hub.Get(mergeCertID)
+	if !ok {
+		return &proxyBindError{status: http.StatusBadRequest, msg: "指定的合并目标证书不存在"}
+	}
+	if crt.Status == cert.CertStatusPending || crt.Renewing {
+		return &proxyBindError{status: http.StatusConflict, msg: "目标证书正在签发或续期中，请等待完成后再并入"}
+	}
+	if crt.Status == cert.CertStatusFailed {
+		return &proxyBindError{status: http.StatusBadRequest, msg: "目标证书当前为签发失败状态，不能作为扩签合并目标"}
+	}
+	if crt.IsIPOnly() {
+		return &proxyBindError{status: http.StatusBadRequest, msg: "IP 证书不支持与域名合并扩签"}
+	}
+	if crt.AccountID == "" || !crt.AutoRenew {
+		return &proxyBindError{status: http.StatusBadRequest, msg: "所选目标证书不是可自动续签的 ACME 证书（手动上传或手动 DNS-01 证书不支持自动扩签）"}
+	}
+
+	appOwned := make(map[string]bool)
+	if app != nil {
+		for _, b := range app.ProxyDomains {
+			if b.CertID != "" {
+				appOwned[b.CertID] = true
+			}
+		}
+	}
+	for _, p := range pairs {
+		if p.binding.CertID != "" {
+			appOwned[p.binding.CertID] = true
+		}
+	}
+	if !appOwned[mergeCertID] {
+		return &proxyBindError{status: http.StatusBadRequest, msg: "只能并入当前应用已绑定的可续签 ACME 证书"}
+	}
+
+	merged, _, merr := h.mergeExpansionDomains(crt, missing)
+	if merr != nil {
+		return merr
+	}
+	if len(merged) > cert.MaxSANsPerCert {
+		return &proxyBindError{status: http.StatusBadRequest, msg: fmt.Sprintf("合并后域名数（%d）超过单张证书上限（%d）", len(merged), cert.MaxSANsPerCert)}
+	}
+	if cert.ChallengePreference(strings.TrimSpace(challenge)) == cert.ChallengeHTTP01 {
+		// mergeExpansionDomains already dropped identifiers nobody serves, so a
+		// plain name left here always has a host that can answer the challenge.
+		for _, d := range merged {
+			if strings.HasPrefix(d, "*.") {
+				return &proxyBindError{status: http.StatusBadRequest, msg: fmt.Sprintf("合并后包含泛域名 %q，只能使用自动推荐或 DNS-01 验证，不能选择 HTTP-01", d)}
+			}
+		}
+	}
+	return nil
 }
 
 func (h *ProxyHandler) bindProxy(c *gin.Context) {
@@ -303,6 +455,13 @@ func (h *ProxyHandler) bindProxy(c *gin.Context) {
 		c.JSON(rerr.status, gin.H{"error": rerr.msg})
 		return
 	}
+	mergeCertID := strings.TrimSpace(req.MergeCertID)
+	if len(missing) > 0 && req.AutoIssue && auth.RoleOf(c) == auth.RoleAdmin && mergeCertID != "" {
+		if merr := h.validateMergeCert(plan.app, pairs, missing, mergeCertID, req.Challenge); merr != nil {
+			c.JSON(merr.status, merr.payload())
+			return
+		}
+	}
 	// Domains without a certificate are bound over plain HTTP right away —
 	// HTTPS is opt-in per domain (https=false means no certificate at all),
 	// and a requested HTTPS whose certificate is missing must never block the
@@ -315,13 +474,14 @@ func (h *ProxyHandler) bindProxy(c *gin.Context) {
 	// comparison runs against the pre-apply intent: after apply the plan carries
 	// resolved cert ids, which would never equal the stored intent.
 	var inflight *ProxyPending
+	effectiveSeparate := req.SeparateCerts && mergeCertID == "" && len(missing) > 1
 	if len(missing) > 0 {
 		if cur := h.currentPending(plan.app.ID); cur != nil && cur.Status == ProxyPendingIssuing &&
-			samePendingBinding(cur, intent, plan.mode, plan.gatewayHostID, plan.upstreamOverride, plan.websocket) {
+			samePendingBinding(cur, intent, plan.mode, plan.gatewayHostID, plan.upstreamOverride, plan.websocket, mergeCertID, effectiveSeparate) {
 			inflight = cur
 		}
 	}
-	warnings, aerr := h.applyProxyBind(plan, pairs)
+	warnings, aerr := h.applyProxyBind(plan, pairs, proxyIssueWish{mergeCertID: mergeCertID, separateCerts: effectiveSeparate})
 	if aerr != nil {
 		c.JSON(aerr.status, aerr.payload())
 		return
@@ -360,7 +520,13 @@ func (h *ProxyHandler) bindProxy(c *gin.Context) {
 	}
 	if pending != nil {
 		resp["pending"] = pending
-		resp["message"] = fmt.Sprintf("绑定已生效（HTTP）；以下域名的证书正在后台签发，成功后自动启用 HTTPS：%s", strings.Join(missing, "、"))
+		if pending.MergeCertID != "" {
+			resp["message"] = fmt.Sprintf("绑定已生效（HTTP）；以下域名正在后台并入已有证书（扩签），成功后自动启用 HTTPS：%s", strings.Join(missing, "、"))
+		} else if pending.SeparateCerts && len(missing) > 1 {
+			resp["message"] = fmt.Sprintf("绑定已生效（HTTP）；以下域名正在后台各自独立签发证书（共 %d 张），成功后自动启用 HTTPS：%s", len(missing), strings.Join(missing, "、"))
+		} else {
+			resp["message"] = fmt.Sprintf("绑定已生效（HTTP）；以下域名的证书正在后台签发，成功后自动启用 HTTPS：%s", strings.Join(missing, "、"))
+		}
 	}
 	if len(warnings) > 0 {
 		resp["warnings"] = warnings
@@ -510,7 +676,9 @@ func (h *ProxyHandler) planProxyBind(appID string, req proxyBindReq) (*proxyBind
 // reload, persist the binding and clean up stale targets. Both the
 // synchronous path and the async completion of a pending bind go through
 // here, so they can never diverge.
-func (h *ProxyHandler) applyProxyBind(plan *proxyBindPlan, pairs []domainCertPair) ([]string, *proxyBindError) {
+// applyProxyBind writes the resolved bindings and, unless the in-flight intent
+// is exactly what this request asked for (wish), drops it.
+func (h *ProxyHandler) applyProxyBind(plan *proxyBindPlan, pairs []domainCertPair, wish proxyIssueWish) ([]string, *proxyBindError) {
 	app := plan.app
 	gatewayHub := h.reg.Hub(plan.targetHost)
 	if gatewayHub == nil {
@@ -596,7 +764,7 @@ func (h *ProxyHandler) applyProxyBind(plan *proxyBindPlan, pairs []domainCertPai
 		// (the epoch ties the two together); an identical save keeps it alive so
 		// the upgrade still lands, and anything else (domains/topology changed,
 		// HTTPS switched off) supersedes it and drops it — see keepPending.
-		if a.ProxyPending != nil && !keepPending(a.ProxyPending, plan, intent) {
+		if a.ProxyPending != nil && !keepPending(a.ProxyPending, plan, intent, wish) {
 			a.ProxyPending = nil
 		}
 		return nil
@@ -1515,6 +1683,71 @@ func (h *ProxyHandler) reloadNginx(agentHub *rpc.Hub) error {
 		return &nginxReloadError{output: strings.TrimSpace(out)}
 	}
 	return nil
+}
+
+// SwitchCertBindings atomically re-points app domain bindings (and any matching
+// pending references) from sourceIDs to newCert for domains covered by newCert.
+// Source certificates are left untouched in the hub so admins can delete them
+// manually. Called right before notifyRenewed so RepushAppCerts pushes newCert
+// to every switched serving host.
+func (h *ProxyHandler) SwitchCertBindings(sourceIDs []string, newCert *cert.Certificate) (affectedApps []string, switchedDomains int) {
+	if h == nil || h.store == nil || newCert == nil || newCert.ID == "" {
+		return nil, 0
+	}
+	sourceSet := make(map[string]bool, len(sourceIDs))
+	for _, id := range sourceIDs {
+		id = strings.TrimSpace(id)
+		if id != "" && id != newCert.ID {
+			sourceSet[id] = true
+		}
+	}
+	if len(sourceSet) == 0 {
+		return nil, 0
+	}
+	h.bindMu.Lock()
+	defer h.bindMu.Unlock()
+
+	for _, app := range h.store.ListApps() {
+		changedDomains := 0
+		pendingUpdated := false
+		// UpdateApp rolls the in-memory record back when the disk write fails,
+		// so a failed app is neither switched nor counted: reporting it as
+		// switched would leave the caller's log claiming a migration that a
+		// restart silently undoes.
+		if err := h.store.UpdateApp(app.ID, func(a *Application) error {
+			for i := range a.ProxyDomains {
+				b := &a.ProxyDomains[i]
+				if sourceSet[b.CertID] && certCoversDomain(newCert, b.Domain) {
+					b.CertID = newCert.ID
+					changedDomains++
+				}
+			}
+			if a.ProxyPending != nil {
+				if sourceSet[a.ProxyPending.MergeCertID] {
+					a.ProxyPending.MergeCertID = newCert.ID
+					pendingUpdated = true
+				}
+				for i := range a.ProxyPending.Domains {
+					pd := &a.ProxyPending.Domains[i]
+					if sourceSet[pd.CertID] && certCoversDomain(newCert, pd.Domain) {
+						pd.CertID = newCert.ID
+						pendingUpdated = true
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			if h.log != nil {
+				h.log.Warn("切换应用证书绑定失败，该应用仍指向源证书", "app", app.ID, "cert", newCert.ID, "err", err)
+			}
+			continue
+		}
+		if changedDomains > 0 || pendingUpdated {
+			affectedApps = append(affectedApps, app.Name)
+			switchedDomains += changedDomains
+		}
+	}
+	return affectedApps, switchedDomains
 }
 
 // repushTarget names one app whose freshly stored certificate must be

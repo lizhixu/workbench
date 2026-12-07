@@ -102,6 +102,31 @@ func (c *Certificate) IsIPOnly() bool { return isIPIdentifiers(c.Domains) }
 // DefaultDirectoryURL is the Let's Encrypt production ACME directory.
 const DefaultDirectoryURL = "https://acme-v02.api.letsencrypt.org/directory"
 
+// MaxSANsPerCert caps the number of SANs on a single issued certificate
+// (aligned with Let's Encrypt's 100-identifier hard limit).
+const MaxSANsPerCert = 100
+
+// MergeIdentifiers deduplicates and lowercases SAN identifiers across groups
+// while preserving first-seen order. Empty entries are skipped.
+func MergeIdentifiers(groups ...[]string) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	for _, g := range groups {
+		for _, raw := range g {
+			d := strings.ToLower(strings.TrimSpace(raw))
+			if d == "" {
+				continue
+			}
+			if _, ok := seen[d]; ok {
+				continue
+			}
+			seen[d] = struct{}{}
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
 // Hub manages dns-mng settings, multiple ACME accounts, certificates and renewals.
 type Hub struct {
 	mu sync.RWMutex
@@ -144,6 +169,11 @@ type Hub struct {
 	// through a temporary forward vhost on that host. Injected by the wiring
 	// layer; nil keeps http-01 panel-local (legacy behavior).
 	http01ForwardFactory HTTP01ForwardFactory
+	// servingDomainsFilter prunes identifiers that no longer have a serving
+	// host (no app binding and not the panel's own domain) before a renewal
+	// re-issues, so a certificate stops covering names the operator removed.
+	// Injected by the wiring layer; nil keeps the stored identifier list.
+	servingDomainsFilter func([]string) []string
 	// http01LocalUnusable reports whether the given identifiers are served by
 	// an app host while the panel itself has no bound public domain — the
 	// topology where a panel-local http-01 challenge can never be fetched by
@@ -170,6 +200,17 @@ func (h *Hub) SetHTTP01ForwardFactory(fn HTTP01ForwardFactory) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.http01ForwardFactory = fn
+}
+
+// SetServingDomainsFilter injects the binding-based identifier filter applied
+// before a renewal (manual or automatic) builds its ACME order: identifiers
+// with no app binding and not equal to the panel's own domain are dropped, so
+// a certificate stops covering names that were unbound or whose app was
+// deleted. nil disables pruning.
+func (h *Hub) SetServingDomainsFilter(fn func([]string) []string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.servingDomainsFilter = fn
 }
 
 // forwardSpecForDomains resolves the background forward spec for one
@@ -877,6 +918,11 @@ func (h *Hub) StoreCertForTest(id string, domains []string, certPEM, keyPEM stri
 	return h.storeResult(id, "", domains, []byte(certPEM), []byte(keyPEM), time.Now(), time.Now().Add(90*24*time.Hour), "test", false)
 }
 
+// StoreACMECertForTest injects an auto-renewable ACME certificate into hub storage.
+func (h *Hub) StoreACMECertForTest(id, accountID string, domains []string, certPEM, keyPEM string) error {
+	return h.storeResult(id, accountID, domains, []byte(certPEM), []byte(keyPEM), time.Now(), time.Now().Add(90*24*time.Hour), "test", true)
+}
+
 func (h *Hub) markError(id, msg string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1169,7 +1215,7 @@ func (h *Hub) StartIssueTask(identifiers []string, accountID string, ch Challeng
 // which forwards /.well-known/acme-challenge/ back to the panel, letting the
 // CA's fetch reach the only host the domain actually points at.
 func (h *Hub) StartIssueTaskWithForward(identifiers []string, accountID string, ch ChallengePreference, fwd *HTTP01ForwardSpec) (*IssueTask, *Certificate, error) {
-	return h.startIssueTask(identifiers, accountID, ch, fwd, true, false, false)
+	return h.startIssueTask(identifiers, accountID, ch, fwd, true, false, false, "", nil)
 }
 
 // StartBindIssueTask is the form used by background domain-binding issuance.
@@ -1180,8 +1226,111 @@ func (h *Hub) StartIssueTaskWithForward(identifiers []string, accountID string, 
 // 「签发失败」record per attempt. A deletion tombstone from an earlier deleted row
 // of the same ID is cleared first so a later retry can rebuild it.
 func (h *Hub) StartBindIssueTask(identifiers []string, accountID string, ch ChallengePreference, fwd *HTTP01ForwardSpec) (*IssueTask, error) {
-	task, _, err := h.startIssueTask(identifiers, accountID, ch, fwd, true, true, true)
+	task, _, err := h.startIssueTask(identifiers, accountID, ch, fwd, true, true, true, "", nil)
 	return task, err
+}
+
+// PrepareMerge validates source certificates for SAN merging and returns the
+// deduplicated source IDs and merged domain list.
+func (h *Hub) PrepareMerge(sourceIDs []string, ch ChallengePreference) (cleanIDs []string, mergedDomains []string, err error) {
+	if !ch.Valid() {
+		return nil, nil, fmt.Errorf("未知的验证方式: %q", string(ch))
+	}
+	if ch == ChallengeDNS01Manual {
+		return nil, nil, fmt.Errorf("合并签发暂仅支持自动推荐、HTTP-01 或自动 DNS-01，不支持手动 DNS-01")
+	}
+	seenID := make(map[string]struct{}, len(sourceIDs))
+	for _, raw := range sourceIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, ok := seenID[id]; ok {
+			continue
+		}
+		seenID[id] = struct{}{}
+		cleanIDs = append(cleanIDs, id)
+	}
+	if len(cleanIDs) < 2 {
+		return nil, nil, fmt.Errorf("合并签发至少需要选择 2 张证书")
+	}
+
+	var domainGroups [][]string
+	for _, id := range cleanIDs {
+		crt, ok := h.Get(id)
+		if !ok {
+			return nil, nil, fmt.Errorf("%w: %s", ErrCertNotFound, id)
+		}
+		if crt.Status == CertStatusPending {
+			return nil, nil, fmt.Errorf("%w: 证书 %s 正在签发中，请等待完成后再合并", ErrCertificateBeingIssued, id)
+		}
+		if crt.Renewing {
+			return nil, nil, fmt.Errorf("%w: 证书 %s 正在续期/重签中，请等待完成后再合并", ErrCertRenewing, id)
+		}
+		if crt.Status == CertStatusFailed {
+			return nil, nil, fmt.Errorf("证书 %s 状态为签发失败，仅支持合并已签发证书", id)
+		}
+		if crt.IsIPOnly() {
+			return nil, nil, fmt.Errorf("IP 证书不支持与域名证书合并签发")
+		}
+		for _, d := range crt.Domains {
+			if net.ParseIP(strings.TrimSpace(d)) != nil {
+				return nil, nil, fmt.Errorf("IP 证书不支持与域名证书合并签发（含 IP: %s）", d)
+			}
+		}
+		domainGroups = append(domainGroups, crt.Domains)
+	}
+
+	mergedDomains = MergeIdentifiers(domainGroups...)
+	if len(mergedDomains) < 2 {
+		return nil, nil, fmt.Errorf("所选证书去重后不足 2 个不同域名，无需合并")
+	}
+	if len(mergedDomains) > MaxSANsPerCert {
+		return nil, nil, fmt.Errorf("合并后域名数（%d）超过单张证书上限（%d）", len(mergedDomains), MaxSANsPerCert)
+	}
+	if wc, hasWildcard := firstWildcard(mergedDomains); hasWildcard && ch == ChallengeHTTP01 {
+		return nil, nil, fmt.Errorf("合并后的域名包含泛域名 %q，只能使用自动推荐或 DNS-01 验证，不能选择 HTTP-01", wc)
+	}
+	return cleanIDs, mergedDomains, nil
+}
+
+// StartMergeTaskWithForward mints a new multi-SAN certificate covering the
+// deduplicated union of domains from sourceIDs. When issuance succeeds,
+// onMerged runs synchronously after storeResult and before notifyRenewed so
+// caller-managed app bindings switch to the new certificate before the
+// certificate push fan-out runs. Source certificates are never deleted.
+func (h *Hub) StartMergeTaskWithForward(
+	sourceIDs []string,
+	accountID string,
+	ch ChallengePreference,
+	remark string,
+	fwd *HTTP01ForwardSpec,
+	onMerged func(newCert *Certificate, logf func(stage, format string, args ...any)),
+) (*IssueTask, *Certificate, []string, error) {
+	_, mergedDomains, err := h.PrepareMerge(sourceIDs, ch)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	cleanRemark := strings.TrimSpace(remark)
+	if utf8.RuneCountInString(cleanRemark) > 200 {
+		return nil, nil, nil, fmt.Errorf("备注长度不能超过 200 个字符")
+	}
+	var hook func(newCert *Certificate, clog *certLogger)
+	if onMerged != nil {
+		hook = func(newCert *Certificate, clog *certLogger) {
+			logf := func(stage, format string, args ...any) {
+				if clog != nil {
+					clog.Logf(stage, format, args...)
+				}
+			}
+			onMerged(newCert, logf)
+		}
+	}
+	task, certCopy, err := h.startIssueTask(mergedDomains, accountID, ch, fwd, true, false, false, cleanRemark, hook)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return task, certCopy, mergedDomains, nil
 }
 
 // bindCertID derives the stable certificate ID for one domain set.
@@ -1228,7 +1377,7 @@ func (h *Hub) rowActiveOrIssued(id string) bool {
 // must not surface an attempt in the certificate list. stableID makes the
 // certificate row ID derive from the domain set (see StartBindIssueTask);
 // clearTombstone drops a prior deletion tombstone for that ID.
-func (h *Hub) startIssueTask(identifiers []string, accountID string, ch ChallengePreference, fwd *HTTP01ForwardSpec, placeholder bool, stableID bool, clearTombstone bool) (*IssueTask, *Certificate, error) {
+func (h *Hub) startIssueTask(identifiers []string, accountID string, ch ChallengePreference, fwd *HTTP01ForwardSpec, placeholder bool, stableID bool, clearTombstone bool, remark string, onStored func(newCert *Certificate, clog *certLogger)) (*IssueTask, *Certificate, error) {
 	clean := make([]string, 0, len(identifiers))
 	for _, d := range identifiers {
 		d = strings.TrimSpace(strings.ToLower(d))
@@ -1351,6 +1500,26 @@ func (h *Hub) startIssueTask(identifiers []string, accountID string, ch Challeng
 			return
 		}
 		clog.Logf("完成入库", "证书已成功入库: %s", certID)
+		if remark != "" {
+			h.mu.Lock()
+			if c, ok := h.certs[certID]; ok {
+				c.Remark = remark
+				_ = h.saveCertsLocked()
+			}
+			h.mu.Unlock()
+		}
+		if onStored != nil {
+			if stored, ok := h.Get(certID); ok {
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							h.log.Warn("证书入库后置回调 panic，已忽略", "cert", certID, "panic", r)
+						}
+					}()
+					onStored(stored, clog)
+				}()
+			}
+		}
 		h.notifyRenewed(certID)
 		if err := h.SaveCertLog(certID, clog.String()); err != nil {
 			h.log.Warn("persist cert issue log failed", "id", certID, "err", err)
@@ -1629,12 +1798,57 @@ func (h *Hub) prepareRenew(id string) (*Certificate, *certLogger, error) {
 	return &cp, clog, nil
 }
 
+// renewIdentifiers applies the injected serving filter to a certificate's
+// stored identifiers. ok=false means nothing is served any more: an order over
+// an empty set can never succeed, so the caller must stop instead.
+func (h *Hub) renewIdentifiers(domains []string, clog *certLogger) (kept []string, ok bool) {
+	h.mu.RLock()
+	fn := h.servingDomainsFilter
+	h.mu.RUnlock()
+	if fn == nil {
+		return domains, true
+	}
+	out := fn(domains)
+	if len(out) == 0 {
+		return nil, false
+	}
+	if len(out) != len(domains) {
+		clog.Logf("准备账户", "已剔除不再绑定任何应用的域名，证书本次只覆盖：%s", strings.Join(out, ", "))
+	}
+	return out, true
+}
+
+// pauseOrphanedRenewal clears the renewing flag, turns auto-renew off and
+// records why. The record and its material are kept so the operator can still
+// delete it deliberately; re-issuing a fresh certificate is the way back.
+func (h *Hub) pauseOrphanedRenewal(id, note string) {
+	h.mu.Lock()
+	if c, ok := h.certs[id]; ok {
+		c.Renewing = false
+		c.AutoRenew = false
+		c.LastError = note
+		_ = h.saveCertsLocked()
+	}
+	h.mu.Unlock()
+	h.appendCertLogNote(id, note)
+}
+
 func (h *Hub) finishRenew(id string, c *Certificate, clog *certLogger) (*Certificate, error) {
 	defer h.UnregisterLiveLog(id)
 	h.acmeMu.Lock()
 	defer h.acmeMu.Unlock()
 
 	clog.Logf("准备账户", "开始证书续期: %s (%s)", id, strings.Join(c.Domains, ", "))
+	domains, ok := h.renewIdentifiers(c.Domains, clog)
+	if !ok {
+		// Every identifier lost its binding: re-issuing would produce a
+		// certificate nobody serves, so pause instead of retrying forever.
+		note := "证书中的域名都已不再绑定任何应用或面板，已跳过续期并暂停自动续期；如不再使用请删除该证书"
+		clog.Warnf("准备账户", "%s", note)
+		_ = h.SaveCertLog(id, clog.String())
+		h.pauseOrphanedRenewal(id, note)
+		return nil, fmt.Errorf("%s", note)
+	}
 
 	var acc *ACMEAccount
 	if c.AccountID != "" {
@@ -1660,16 +1874,16 @@ func (h *Hub) finishRenew(id string, c *Certificate, clog *certLogger) (*Certifi
 	ch := c.effectiveChallenge()
 	var fwd *HTTP01ForwardSpec
 	if ch == ChallengeAuto || ch == ChallengeHTTP01 {
-		fwd = h.forwardSpecForDomains(c.Domains)
+		fwd = h.forwardSpecForDomains(domains)
 	}
-	certPEM, keyPEM, notBefore, notAfter, issuer, err := h.issueACME(acc, c.Domains, ch, clog, fwd)
+	certPEM, keyPEM, notBefore, notAfter, issuer, err := h.issueACME(acc, domains, ch, clog, fwd)
 	if err != nil {
 		clog.Warnf("完成入库", "证书续期失败: %v", err)
 		_ = h.SaveCertLog(id, clog.String())
 		h.markError(id, err.Error())
 		return nil, err
 	}
-	if err := h.storeResult(id, acc.ID, c.Domains, certPEM, keyPEM, notBefore, notAfter, issuer, true); err != nil {
+	if err := h.storeResult(id, acc.ID, domains, certPEM, keyPEM, notBefore, notAfter, issuer, true); err != nil {
 		clog.Warnf("完成入库", "证书更新存储失败: %v", err)
 		_ = h.SaveCertLog(id, clog.String())
 		h.markError(id, err.Error())

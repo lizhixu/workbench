@@ -25,6 +25,9 @@ type Handlers struct {
 	// binding that references a certificate, used by the delete-cert guard's
 	// force path; injected at wiring time, nil keeps the guard read-only.
 	clearAppCertBindings func(certID string) []string
+	// switchAppCertBindings re-points app domain bindings from sourceIDs to
+	// newCert after a merge issuance succeeds; injected at wiring time.
+	switchAppCertBindings func(sourceIDs []string, newCert *Certificate) (apps []string, domains int)
 	// http01ForwardInstall provisions the serving-host ACME forward vhost
 	// for one http-01 issuance (hostID = app host for local mode / gateway
 	// host for gateway mode; panelBase = the panel address that host
@@ -61,6 +64,13 @@ func NewHandlers(hub *Hub, panelCertInfo func() PanelCertBinding, appDomains fun
 // certificate from every app domain binding (returns the affected app names).
 func (h *Handlers) SetAppCertBindingClearer(fn func(certID string) []string) {
 	h.clearAppCertBindings = fn
+}
+
+// SetAppCertBindingSwitcher injects the post-merge hook that migrates app
+// domain bindings from merged source certificates to the newly issued multi-SAN
+// certificate.
+func (h *Handlers) SetAppCertBindingSwitcher(fn func(sourceIDs []string, newCert *Certificate) (apps []string, domains int)) {
+	h.switchAppCertBindings = fn
 }
 
 // SetHTTP01Forward injects the serving-host ACME forward capability used by
@@ -120,6 +130,7 @@ func (h *Handlers) Register(readRG, writeRG *gin.RouterGroup) {
 	writeRG.POST("/certs/accounts/:id/key", h.revealAccountKey)
 	writeRG.DELETE("/certs/accounts/:id", h.deleteAccount)
 	writeRG.POST("/certs/issue", h.issueCert)
+	writeRG.POST("/certs/merge", h.mergeCerts)
 	writeRG.POST("/certs/manual/:id/confirm", h.confirmManualOrder)
 	writeRG.DELETE("/certs/manual/:id", h.cancelManualOrder)
 	writeRG.POST("/certs/import", h.importCert)
@@ -467,6 +478,95 @@ func (h *Handlers) issueCert(c *gin.Context) {
 		"data":    task,
 		"message": "签发请求已受理，正在后台执行",
 	})
+}
+
+func (h *Handlers) mergeCerts(c *gin.Context) {
+	var req struct {
+		SourceCertIDs []string `json:"source_cert_ids"`
+		AccountID     string   `json:"account_id"`
+		Challenge     string   `json:"challenge"`
+		Remark        string   `json:"remark"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	ch := ChallengePreference(strings.TrimSpace(req.Challenge))
+	cleanIDs, mergedDomains, err := h.hub.PrepareMerge(req.SourceCertIDs, ch)
+	if err != nil {
+		if errors.Is(err, ErrCertificateBeingIssued) || errors.Is(err, ErrCertRenewing) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	sourceSet := make(map[string]bool, len(cleanIDs))
+	for _, id := range cleanIDs {
+		sourceSet[id] = true
+	}
+	var affectedApps []string
+	if h.appDomains != nil {
+		seenApp := make(map[string]bool)
+		for _, ref := range h.appDomains() {
+			if sourceSet[ref.CertID] && !seenApp[ref.Name] {
+				seenApp[ref.Name] = true
+				affectedApps = append(affectedApps, ref.Name)
+			}
+		}
+	}
+	var warnings []string
+	if h.panelCertInfo != nil {
+		if binding := h.panelCertInfo(); binding.Active && sourceSet[binding.CertID] {
+			warnings = append(warnings, "所选证书中包含面板当前绑定的 SSL 证书，合并成功后不会自动改写面板配置；如需切换请前往「系统设置 → 面板域名与证书」手动更换")
+		}
+	}
+
+	fwd := h.forwardSpecForRequest(c, "", mergedDomains, ch)
+	onMerged := func(newCert *Certificate, logf func(stage, format string, args ...any)) {
+		if h.switchAppCertBindings != nil {
+			apps, count := h.switchAppCertBindings(cleanIDs, newCert)
+			if count > 0 {
+				logf("绑定迁移", "已将 %d 个应用（%s）的 %d 条域名绑定切换至新合并证书 %s", len(apps), strings.Join(apps, "、"), count, newCert.ID)
+			} else {
+				logf("绑定迁移", "没有需要迁移的应用域名绑定")
+			}
+		} else {
+			// 没有接线时绑定不会自动切换：签发本身仍成功，但不能让运维以为
+			// 关联应用已经用上新证书。
+			logf("绑定迁移", "未接入应用绑定切换能力，关联应用仍指向源证书，请到各应用详情页手动重新绑定")
+		}
+		logf("绑定迁移", "源证书（%s）均已保留，确认无误后可在证书中心手动删除", strings.Join(cleanIDs, ", "))
+	}
+
+	task, crt, _, err := h.hub.StartMergeTaskWithForward(cleanIDs, req.AccountID, ch, req.Remark, fwd, onMerged)
+	if err != nil {
+		if errors.Is(err, ErrCertificateBeingIssued) || errors.Is(err, ErrCertRenewing) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	resp := gin.H{
+		"ok":              true,
+		"task_id":         task.ID,
+		"cert_id":         crt.ID,
+		"domains":         mergedDomains,
+		"source_cert_ids": cleanIDs,
+		"affected_apps":   affectedApps,
+		"data":            task,
+		"message":         "合并签发任务已受理，成功后将自动切换关联应用绑定，旧证书将保留",
+	}
+	if len(warnings) > 0 {
+		resp["warnings"] = warnings
+	}
+	// The middleware audit row only knows the route; a merge is a high-risk
+	// action whose audit must name what was folded together. The override is
+	// read by auditMutation after the handler returns.
+	c.Set("audit_detail", fmt.Sprintf("合并签发多张证书：源 %s，合并后 %d 个域名", strings.Join(cleanIDs, "、"), len(mergedDomains)))
+	c.JSON(http.StatusAccepted, resp)
 }
 
 func (h *Handlers) listTasks(c *gin.Context) {

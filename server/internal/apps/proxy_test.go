@@ -1578,8 +1578,14 @@ func TestSamePendingBindingUsesSubmittedIntent(t *testing.T) {
 		{Domain: "b.example.com", HTTPS: &no},
 		{Domain: "c.example.com", HTTPS: &yes, ForceHTTPS: true},
 	}
-	if !samePendingBinding(pp, submitted, "local", "", "10.0.0.5:8080", &yes) {
+	if !samePendingBinding(pp, submitted, "local", "", "10.0.0.5:8080", &yes, "", false) {
 		t.Fatal("identical submitted intent must match, or a re-save duplicates the ACME order")
+	}
+	if samePendingBinding(pp, submitted, "local", "", "10.0.0.5:8080", &yes, "crt_existing", false) {
+		t.Error("switching to merge_cert_id must be treated as a new intent")
+	}
+	if samePendingBinding(pp, submitted, "local", "", "10.0.0.5:8080", &yes, "", true) {
+		t.Error("switching separate_certs must be treated as a new intent")
 	}
 
 	// Resolved cert ids are what the issuance changes; they must not reset the
@@ -1591,17 +1597,17 @@ func TestSamePendingBindingUsesSubmittedIntent(t *testing.T) {
 		{Domain: "b.example.com", HTTPS: &no},
 		{Domain: "c.example.com", CertID: "crt_2", HTTPS: &yes, ForceHTTPS: true},
 	}
-	if samePendingBinding(pp, resolved, "local", "", "10.0.0.5:8080", &yes) {
+	if samePendingBinding(pp, resolved, "local", "", "10.0.0.5:8080", &yes, "", false) {
 		t.Error("resolved ids on the submitted side must not masquerade as the stored intent")
 	}
 
-	if samePendingBinding(pp, submitted, "gateway", "", "10.0.0.5:8080", &yes) {
+	if samePendingBinding(pp, submitted, "gateway", "", "10.0.0.5:8080", &yes, "", false) {
 		t.Error("a different mode is a different intent")
 	}
-	if samePendingBinding(pp, submitted, "local", "", "10.0.0.5:9090", &yes) {
+	if samePendingBinding(pp, submitted, "local", "", "10.0.0.5:9090", &yes, "", false) {
 		t.Error("a different upstream is a different intent")
 	}
-	if samePendingBinding(pp, submitted, "local", "", "10.0.0.5:8080", &no) {
+	if samePendingBinding(pp, submitted, "local", "", "10.0.0.5:8080", &no, "", false) {
 		t.Error("a different websocket choice is a different intent")
 	}
 	httpsOff := []DomainBinding{
@@ -1609,10 +1615,10 @@ func TestSamePendingBindingUsesSubmittedIntent(t *testing.T) {
 		{Domain: "b.example.com", HTTPS: &no},
 		{Domain: "c.example.com", HTTPS: &yes, ForceHTTPS: true},
 	}
-	if samePendingBinding(pp, httpsOff, "local", "", "10.0.0.5:8080", &yes) {
+	if samePendingBinding(pp, httpsOff, "local", "", "10.0.0.5:8080", &yes, "", false) {
 		t.Error("turning HTTPS off for a pending domain must not match")
 	}
-	if samePendingBinding(nil, submitted, "local", "", "10.0.0.5:8080", &yes) {
+	if samePendingBinding(nil, submitted, "local", "", "10.0.0.5:8080", &yes, "", false) {
 		t.Error("nil pending never matches")
 	}
 }
@@ -1630,20 +1636,39 @@ func TestKeepPending(t *testing.T) {
 	}
 	intent := []DomainBinding{{Domain: "a.example.com", HTTPS: &yes}}
 	plan := &proxyBindPlan{mode: "local"}
+	wish := proxyIssueWish{}
 
-	if !keepPending(pp, plan, intent) {
+	if !keepPending(pp, plan, intent, wish) {
 		t.Fatal("identical save must keep the pending intent, else the issuance silently never lands")
 	}
 	plan.pendingEpoch = pp.CreatedAt
-	if keepPending(pp, plan, intent) {
+	if keepPending(pp, plan, intent, wish) {
 		t.Error("the intent's completion must consume it")
 	}
 	plan.pendingEpoch = time.Time{}
 	changed := []DomainBinding{{Domain: "a.example.com", HTTPS: new(bool)}}
-	if keepPending(pp, plan, changed) {
+	if keepPending(pp, plan, changed, wish) {
 		t.Error("turning HTTPS off supersedes the intent")
 	}
-	if keepPending(nil, plan, intent) {
+	if keepPending(pp, plan, intent, proxyIssueWish{mergeCertID: "crt_other"}) {
+		t.Error("changing the merge target supersedes the intent")
+	}
+	if keepPending(pp, plan, intent, proxyIssueWish{separateCerts: true}) {
+		t.Error("switching between bundled and per-domain issuance supersedes the intent")
+	}
+	// A request that says nothing about issuance (routine upstream save) must
+	// not read as "switch to bundle" and abandon an in-flight merge.
+	ppMerge := &ProxyPending{
+		Domains:     []DomainBinding{{Domain: "a.example.com", HTTPS: &yes}},
+		Mode:        "local",
+		Status:      ProxyPendingIssuing,
+		MergeCertID: "crt_target",
+		CreatedAt:   time.Now(),
+	}
+	if !keepPending(ppMerge, plan, intent, proxyIssueWish{}) {
+		t.Error("a save with no issuance intent must keep the stored merge target")
+	}
+	if keepPending(nil, plan, intent, wish) {
 		t.Error("nil pending is never kept")
 	}
 }
@@ -1708,6 +1733,380 @@ func TestRepushAppCertsKicksPending(t *testing.T) {
 	select {
 	case <-ph.pendingWake:
 	default:
-		t.Fatal("RepushAppCerts must signal pendingWake so pending binds upgrade immediately")
+		t.Fatal("expected pendingWake signal")
+	}
+}
+
+func TestValidateMergeCert(t *testing.T) {
+	hub, err := cert.NewHub(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.StoreACMECertForTest("crt_app_acme", "acc_1", []string{"a.example.com"}, "cert", "key"); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.StoreACMECertForTest("crt_other_app", "acc_1", []string{"other.example.com"}, "cert", "key"); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.StoreCertForTest("crt_manual", []string{"m.example.com"}, "cert", "key"); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.StoreACMECertForTest("crt_wc", "acc_1", []string{"*.example.com"}, "cert", "key"); err != nil {
+		t.Fatal(err)
+	}
+
+	ph := NewProxyHandler(nil, nil, hub)
+	app := &Application{
+		ID:           "app_1",
+		Name:         "app1",
+		ProxyDomains: []DomainBinding{{Domain: "a.example.com", CertID: "crt_app_acme"}},
+	}
+	pairs := []domainCertPair{{binding: DomainBinding{Domain: "a.example.com", CertID: "crt_app_acme"}}}
+
+	// Valid app-owned ACME cert succeeds.
+	if perr := ph.validateMergeCert(app, pairs, []string{"b.example.com"}, "crt_app_acme", ""); perr != nil {
+		t.Fatalf("valid merge cert rejected: %+v", perr)
+	}
+	// Cert belonging to another app must be rejected.
+	if perr := ph.validateMergeCert(app, pairs, []string{"b.example.com"}, "crt_other_app", ""); perr == nil || perr.status != http.StatusBadRequest {
+		t.Fatalf("unrelated cert: want 400, got %+v", perr)
+	}
+	// Manual cert without auto-renew must be rejected.
+	appWithManual := &Application{
+		ID:           "app_2",
+		ProxyDomains: []DomainBinding{{Domain: "m.example.com", CertID: "crt_manual"}},
+	}
+	if perr := ph.validateMergeCert(appWithManual, nil, []string{"b.example.com"}, "crt_manual", ""); perr == nil || perr.status != http.StatusBadRequest {
+		t.Fatalf("manual cert: want 400, got %+v", perr)
+	}
+	// Wildcard + http-01 rejected.
+	appWithWC := &Application{
+		ID:           "app_3",
+		ProxyDomains: []DomainBinding{{Domain: "*.example.com", CertID: "crt_wc"}},
+	}
+	if perr := ph.validateMergeCert(appWithWC, nil, []string{"b.example.com"}, "crt_wc", string(cert.ChallengeHTTP01)); perr == nil || perr.status != http.StatusBadRequest {
+		t.Fatalf("wildcard + http-01: want 400, got %+v", perr)
+	}
+}
+
+func TestMergeExpansionDropsUnboundDomains(t *testing.T) {
+	hub, err := cert.NewHub(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.StoreACMECertForTest("crt_merge", "acc_1", []string{"a.example.com", "gone.example.com"}, "cert", "key"); err != nil {
+		t.Fatal(err)
+	}
+	store := newTestStore(t)
+	if err := store.PutApp(&Application{
+		ID:           "app_1",
+		Name:         "web",
+		HostID:       "h_app",
+		ProxyMode:    "local",
+		ProxyDomains: []DomainBinding{{Domain: "a.example.com", CertID: "crt_merge"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ph := NewProxyHandler(nil, store, hub)
+	crt, ok := hub.Get("crt_merge")
+	if !ok {
+		t.Fatal("cert missing")
+	}
+
+	// The unbound identifier is dropped instead of being re-validated; the
+	// bound one and the newly added one are kept.
+	merged, dropped, perr := ph.mergeExpansionDomains(crt, []string{"b.example.com"})
+	if perr != nil {
+		t.Fatalf("mergeExpansionDomains: %+v", perr)
+	}
+	if len(merged) != 2 || merged[0] != "a.example.com" || merged[1] != "b.example.com" {
+		t.Fatalf("merged = %v, want [a.example.com b.example.com]", merged)
+	}
+	if len(dropped) != 1 || dropped[0] != "gone.example.com" {
+		t.Fatalf("dropped = %v, want [gone.example.com]", dropped)
+	}
+
+	// The panel's own domain is a live identifier even without an app binding.
+	ph.SetPanelDomainProvider(func() string { return "gone.example.com" })
+	merged, dropped, perr = ph.mergeExpansionDomains(crt, []string{"b.example.com"})
+	if perr != nil || len(dropped) != 0 || len(merged) != 3 {
+		t.Fatalf("panel domain must be kept: merged=%v dropped=%v err=%+v", merged, dropped, perr)
+	}
+
+	// A certificate with no live identifier cannot be expanded in place.
+	ph.SetPanelDomainProvider(func() string { return "" })
+	if err := hub.StoreACMECertForTest("crt_orphan", "acc_1", []string{"gone.example.com"}, "cert", "key"); err != nil {
+		t.Fatal(err)
+	}
+	orphan, _ := hub.Get("crt_orphan")
+	if _, _, perr := ph.mergeExpansionDomains(orphan, []string{"b.example.com"}); perr == nil || perr.status != http.StatusBadRequest {
+		t.Fatalf("all-unbound cert: want 400, got %+v", perr)
+	}
+}
+
+func TestLiveCertDomains(t *testing.T) {
+	store := newTestStore(t)
+	if err := store.PutApp(&Application{
+		ID:           "app_1",
+		Name:         "web",
+		HostID:       "h_app",
+		ProxyMode:    "local",
+		ProxyDomains: []DomainBinding{{Domain: "bound.example.com", CertID: "crt_1"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ph := NewProxyHandler(nil, store, nil)
+	ph.SetPanelDomainProvider(func() string { return "panel.example.com" })
+
+	in := []string{"bound.example.com", "panel.example.com", "gone.example.com", "*.wild.example.com", "203.0.113.10"}
+	got := ph.LiveCertDomains(in)
+	want := []string{"bound.example.com", "panel.example.com", "*.wild.example.com", "203.0.113.10"}
+	if len(got) != len(want) {
+		t.Fatalf("LiveCertDomains = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("LiveCertDomains = %v, want %v", got, want)
+		}
+	}
+
+	// Without a store there is no binding view: the list is returned as is.
+	plain := NewProxyHandler(nil, nil, nil)
+	if out := plain.LiveCertDomains(in); len(out) != len(in) {
+		t.Fatalf("no-store LiveCertDomains = %v, want unchanged", out)
+	}
+}
+
+func TestSwitchCertBindings(t *testing.T) {
+	store := newTestStore(t)
+	if err := store.PutApp(&Application{
+		ID:   "app_1",
+		Name: "web-1",
+		ProxyDomains: []DomainBinding{
+			{Domain: "a.example.com", CertID: "crt_1", Auto: true},
+			{Domain: "b.example.com", CertID: "crt_2"},
+			{Domain: "unrelated.example.com", CertID: "crt_keep"},
+		},
+		ProxyPending: &ProxyPending{
+			Domains:     []DomainBinding{{Domain: "a.example.com", CertID: "crt_1"}},
+			MergeCertID: "crt_2",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ph := NewProxyHandler(nil, store, nil)
+	newCert := &cert.Certificate{
+		ID:      "crt_merged",
+		Domains: []string{"a.example.com", "b.example.com"},
+	}
+	apps, count := ph.SwitchCertBindings([]string{"crt_1", "crt_2"}, newCert)
+	if len(apps) != 1 || apps[0] != "web-1" || count != 2 {
+		t.Fatalf("SwitchCertBindings = (%v, %d), want ([web-1], 2)", apps, count)
+	}
+
+	got, ok := store.GetApp("app_1")
+	if !ok {
+		t.Fatal("app_1 missing")
+	}
+	if got.ProxyDomains[0].CertID != "crt_merged" || !got.ProxyDomains[0].Auto {
+		t.Fatalf("domain 0 = %+v, want CertID=crt_merged Auto=true", got.ProxyDomains[0])
+	}
+	if got.ProxyDomains[1].CertID != "crt_merged" {
+		t.Fatalf("domain 1 = %+v, want CertID=crt_merged", got.ProxyDomains[1])
+	}
+	if got.ProxyDomains[2].CertID != "crt_keep" {
+		t.Fatalf("unrelated domain modified: %+v", got.ProxyDomains[2])
+	}
+	if got.ProxyPending.MergeCertID != "crt_merged" || got.ProxyPending.Domains[0].CertID != "crt_merged" {
+		t.Fatalf("ProxyPending not updated: %+v", got.ProxyPending)
+	}
+}
+
+func TestBindProxyMergeExpandsExistingCert(t *testing.T) {
+	hub, err := cert.NewHub(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.PutAccount(&cert.ACMEAccount{
+		ID:           "acc_1",
+		Name:         "CA",
+		DirectoryURL: "http://127.0.0.1:1/dir",
+		IsDefault:    true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.StoreACMECertForTest("crt_existing", "acc_1", []string{"a.example.com"}, "cert", "key"); err != nil {
+		t.Fatal(err)
+	}
+
+	store := newTestStore(t)
+	if err := store.PutApp(&Application{
+		ID:           "app_1",
+		Name:         "app1",
+		HostID:       "h1",
+		ProxyDomains: []DomainBinding{{Domain: "a.example.com", CertID: "crt_existing"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ph := NewProxyHandler(nil, store, hub)
+	plan := &proxyBindPlan{
+		app: store.apps["app_1"],
+		domains: []DomainBinding{
+			{Domain: "a.example.com", CertID: "crt_existing"},
+			{Domain: "b.example.com"},
+		},
+		mode:       "local",
+		targetHost: "h1",
+	}
+	req := proxyBindReq{
+		AutoIssue:   true,
+		MergeCertID: "crt_existing",
+		Challenge:   string(cert.ChallengeDNS01),
+	}
+	pp, perr := ph.startPendingBind(plan, req, []string{"b.example.com"}, plan.domains, "")
+	if perr != nil {
+		t.Fatalf("startPendingBind: %+v", perr)
+	}
+	if pp == nil || pp.MergeCertID != "crt_existing" || pp.TaskID == "" {
+		t.Fatalf("unexpected ProxyPending: %+v", pp)
+	}
+	task, ok := hub.GetTask(pp.TaskID)
+	if !ok {
+		t.Fatalf("task %s not found", pp.TaskID)
+	}
+	if len(task.Domains) != 2 || task.Domains[0] != "a.example.com" || task.Domains[1] != "b.example.com" {
+		t.Fatalf("task domains = %v, want [a.example.com b.example.com]", task.Domains)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, ok := hub.GetTask(pp.TaskID)
+		if !ok || cur.Status != cert.TaskRunning {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestValidatePendingIssueRejectsMergeAndSeparate(t *testing.T) {
+	ph := NewProxyHandler(nil, nil, nil)
+	perr := ph.validatePendingIssue(proxyBindReq{
+		MergeCertID:   "crt_existing",
+		SeparateCerts: true,
+	})
+	if perr == nil || perr.status != http.StatusBadRequest {
+		t.Fatalf("expected 400 when merge_cert_id and separate_certs both set, got %+v", perr)
+	}
+}
+
+func TestBindProxySeparateCertsStartsPerDomainTasks(t *testing.T) {
+	hub, err := cert.NewHub(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.PutAccount(&cert.ACMEAccount{
+		ID:           "acc_1",
+		Name:         "CA",
+		DirectoryURL: "http://127.0.0.1:1/dir",
+		IsDefault:    true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	store := newTestStore(t)
+	if err := store.PutApp(&Application{
+		ID:     "app_1",
+		Name:   "app1",
+		HostID: "h1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ph := NewProxyHandler(nil, store, hub)
+	plan := &proxyBindPlan{
+		app: store.apps["app_1"],
+		domains: []DomainBinding{
+			{Domain: "a.example.com"},
+			{Domain: "b.example.com"},
+		},
+		mode:       "local",
+		targetHost: "h1",
+	}
+	req := proxyBindReq{
+		AutoIssue:     true,
+		SeparateCerts: true,
+		Challenge:     string(cert.ChallengeDNS01),
+	}
+	pp, perr := ph.startPendingBind(plan, req, []string{"a.example.com", "b.example.com"}, plan.domains, "")
+	if perr != nil {
+		t.Fatalf("startPendingBind: %+v", perr)
+	}
+	if pp == nil || !pp.SeparateCerts || len(pp.TaskIDs) != 2 || pp.TaskID != pp.TaskIDs[0] {
+		t.Fatalf("unexpected ProxyPending: %+v", pp)
+	}
+	t0, ok0 := hub.GetTask(pp.TaskIDs[0])
+	t1, ok1 := hub.GetTask(pp.TaskIDs[1])
+	if !ok0 || !ok1 {
+		t.Fatalf("missing tasks: ok0=%v ok1=%v", ok0, ok1)
+	}
+	if len(t0.Domains) != 1 || t0.Domains[0] != "a.example.com" {
+		t.Fatalf("task 0 domains = %v, want [a.example.com]", t0.Domains)
+	}
+	if len(t1.Domains) != 1 || t1.Domains[0] != "b.example.com" {
+		t.Fatalf("task 1 domains = %v, want [b.example.com]", t1.Domains)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		c0, _ := hub.GetTask(pp.TaskIDs[0])
+		c1, _ := hub.GetTask(pp.TaskIDs[1])
+		if (c0 == nil || c0.Status != cert.TaskRunning) && (c1 == nil || c1.Status != cert.TaskRunning) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestPendingTaskVerdictMultiTask(t *testing.T) {
+	hub, err := cert.NewHub(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1, err := hub.CreateIssueTaskWithError([]string{"a.example.com"}, "acc_1", "dns-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t2, err := hub.CreateIssueTaskWithError([]string{"b.example.com"}, "acc_1", "dns-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.UpdateIssueTaskWithError(t1.ID, func(tk *cert.IssueTask) {
+		tk.Status = cert.TaskFailed
+		tk.Error = "dns failed"
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ph := NewProxyHandler(nil, nil, hub)
+	pp := &ProxyPending{
+		SeparateCerts: true,
+		TaskID:        t1.ID,
+		TaskIDs:       []string{t1.ID, t2.ID},
+		CreatedAt:     time.Now(),
+	}
+
+	if reason, terminal := ph.pendingTaskVerdict(pp); terminal || reason != "" {
+		t.Fatalf("while task 2 still running: got (%q, %v), want (\"\", false)", reason, terminal)
+	}
+
+	if err := hub.UpdateIssueTaskWithError(t2.ID, func(tk *cert.IssueTask) {
+		tk.Status = cert.TaskSuccess
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reason, terminal := ph.pendingTaskVerdict(pp)
+	if !terminal || !strings.Contains(reason, "a.example.com") || !strings.Contains(reason, "dns failed") {
+		t.Fatalf("after all tasks finished: got (%q, %v), want terminal failure mentioning a.example.com and dns failed", reason, terminal)
 	}
 }

@@ -475,6 +475,71 @@ const proxyAutoDomains = computed(() =>
   proxyActiveDomains.value.filter((r) => r.https && !r.cert_id && r.cover !== null && !proxyDomainHasUsableCert(r)),
 )
 
+const isIPDomain = (d: string) => /^(\d{1,3}\.){3}\d{1,3}$/.test(d.trim()) || d.includes(':')
+
+// 本应用可并入扩签的 ACME 证书：来自当前应用已绑定证书 + 表单中已匹配/手动指定的证书。
+const mergeableCerts = computed(() => {
+  const ids = new Set<string>()
+  for (const b of app.value?.proxy_domains || []) {
+    if (b.cert_id) ids.add(b.cert_id)
+  }
+  for (const r of proxyActiveDomains.value) {
+    if (!r.https) continue
+    if (r.cert_id) ids.add(r.cert_id)
+    else if (r.cover?.covered && r.cover.usable !== false && r.cover.cert?.id) {
+      ids.add(r.cover.cert.id)
+    }
+  }
+  return certs.value.filter((c) =>
+    ids.has(c.id) &&
+    c.status !== 'pending' &&
+    c.status !== 'failed' &&
+    !c.renewing &&
+    c.source === 'acme' &&
+    c.domains.length > 0 &&
+    !c.domains.some(isIPDomain),
+  )
+})
+
+const issueMode = ref<'separate' | 'bundle' | 'merge'>('separate')
+const mergeCertId = ref<string | null>(null)
+
+watch(mergeableCerts, (list) => {
+  if (list.length === 0) {
+    mergeCertId.value = null
+    if (issueMode.value === 'merge') {
+      issueMode.value = 'separate'
+    }
+    return
+  }
+  if (!list.some((c) => c.id === mergeCertId.value)) {
+    mergeCertId.value = list[0]?.id ?? null
+  }
+}, { immediate: true })
+
+watch(() => proxyAutoDomains.value.length, (n) => {
+  if (n <= 1 && issueMode.value === 'bundle') {
+    issueMode.value = 'separate'
+  }
+})
+
+const effectiveMergeCert = computed(() =>
+  issueMode.value === 'merge' ? mergeableCerts.value.find((c) => c.id === mergeCertId.value) ?? null : null,
+)
+
+const mergeCertOptions = computed(() =>
+  mergeableCerts.value.map((c) => ({
+    label: `${c.domains.join(', ')}（${c.domains.length} 个域名）`,
+    value: c.id,
+  })),
+)
+
+const mergedPreviewDomains = computed(() => {
+  const base = effectiveMergeCert.value?.domains || []
+  const extra = proxyAutoDomains.value.map((r) => r.domain.trim().toLowerCase()).filter(Boolean)
+  return Array.from(new Set([...base.map((d) => d.trim().toLowerCase()), ...extra]))
+})
+
 function proxyDomainHint(row: ProxyDomainRow): { tone: 'ok' | 'warn'; text: string } {
   if (!row.https) {
     return { tone: 'ok', text: '仅 HTTP 访问（不匹配、不签发证书）' }
@@ -673,7 +738,18 @@ function proxyBindList(): ProxyBindDomain[] {
     }))
 }
 
-function sendProxyBind(list: ProxyBindDomain[]) {
+interface ProxyIssueOverride {
+  mergeCertId?: string
+  separateCerts?: boolean
+}
+
+function sendProxyBind(list: ProxyBindDomain[], override?: ProxyIssueOverride) {
+  const effectiveMerge = override !== undefined
+    ? (override.mergeCertId || undefined)
+    : (proxyAutoDomains.value.length > 0 && issueMode.value === 'merge' ? (mergeCertId.value ?? undefined) : undefined)
+  const effectiveSeparate = override !== undefined
+    ? (override.separateCerts ? true : undefined)
+    : (proxyAutoDomains.value.length > 1 && issueMode.value === 'separate' ? true : undefined)
   return bindProxy(appId.value, {
     domains: list,
     mode: proxyForm.value.mode,
@@ -684,6 +760,8 @@ function sendProxyBind(list: ProxyBindDomain[]) {
     auto_issue: canIssue.value ? true : undefined,
     account_id: canIssue.value ? (issueAccountId.value || undefined) : undefined,
     challenge: canIssue.value ? (issueChallenge.value || undefined) : undefined,
+    merge_cert_id: canIssue.value ? effectiveMerge : undefined,
+    separate_certs: canIssue.value && !effectiveMerge ? effectiveSeparate : undefined,
   })
 }
 
@@ -693,10 +771,20 @@ const proxyPendingDomainNames = computed(() => (app.value?.proxy_pending?.domain
 
 function retryPendingIssue() {
   // 重新提交当前表单即重新受理（服务端会覆盖旧意图并重新签发缺失证书）。
-  void doBindProxy()
+  const pendingMerge = proxyPending.value?.merge_cert_id || ''
+  const pendingSeparate = !!proxyPending.value?.separate_certs
+  if (pendingMerge) {
+    issueMode.value = 'merge'
+    mergeCertId.value = pendingMerge
+  } else if (pendingSeparate) {
+    issueMode.value = 'separate'
+  } else if (proxyAutoDomains.value.length > 1) {
+    issueMode.value = 'bundle'
+  }
+  void doBindProxy({ mergeCertId: pendingMerge, separateCerts: pendingSeparate })
 }
 
-async function doBindProxy() {
+async function doBindProxy(override?: ProxyIssueOverride) {
   if (proxyForm.value.domains.length === 0) {
     message.warning('请至少添加一个域名绑定')
     return
@@ -740,7 +828,7 @@ async function doBindProxy() {
   try {
     // 绑定响应可能带 warnings（旧目标主机离线、旧配置残留等）：绑定本身
     // 已生效，但残留必须让用户看见，不能只报“已下发”。
-    const res = await sendProxyBind(domains)
+    const res = await sendProxyBind(domains, override)
     if (res.pending) {
       // 域名已按 HTTP 生效，证书在后台签发；用户无需停留等待。
       message.info(res.message || `域名已绑定（HTTP），${res.pending.domains.map((d) => d.domain).join('、')} 的证书在后台签发，成功后自动启用 HTTPS`)
@@ -4643,18 +4731,43 @@ onUnmounted(() => {
                       :show-icon="true"
                     >
                       <template #header>
-                        {{ proxyPending.status === 'failed' ? '证书签发失败，域名仍以 HTTP 提供服务' : '证书后台签发中，域名已按 HTTP 生效' }}
+                        {{
+                          proxyPending.status === 'failed'
+                            ? '证书签发失败，域名仍以 HTTP 提供服务'
+                            : proxyPending.merge_cert_id
+                              ? '正在并入已有证书（扩签），原域名 HTTPS 正常服务'
+                              : '证书后台签发中，域名已按 HTTP 生效'
+                        }}
                       </template>
                       {{ proxyPendingDomainNames.join('、') }}：
                       <template v-if="proxyPending.status === 'failed'">
                         {{ proxyPending.error || '证书签发未完成' }}。站点当前仅 HTTP 可访问，可稍后重新签发，成功后自动启用 HTTPS。
+                      </template>
+                      <template v-else-if="proxyPending.merge_cert_id">
+                        正在将新域名并入已有证书（扩签），原证书在签发期间继续服务，成功后自动启用 HTTPS，无需停留等待。
+                      </template>
+                      <template v-else-if="proxyPending.separate_certs && (proxyPending.task_ids?.length ?? 0) > 1">
+                        正在按域名各自独立签发证书（共 {{ proxyPending.task_ids!.length }} 个任务），全部完成后自动启用 HTTPS，无需停留等待。
                       </template>
                       <template v-else>
                         证书正在后台签发，成功后自动启用 HTTPS，无需停留等待。
                       </template>
                       <div style="margin-top: 8px">
                         <NSpace>
+                          <template v-if="(proxyPending.task_ids?.length ?? 0) > 1">
+                            <NButton
+                              v-for="(tid, idx) in proxyPending.task_ids"
+                              :key="tid"
+                              size="small"
+                              secondary
+                              type="primary"
+                              @click="openTaskLog(tid, proxyPendingDomainNames)"
+                            >
+                              查看签发日志 #{{ idx + 1 }}
+                            </NButton>
+                          </template>
                           <NButton
+                            v-else
                             size="small"
                             secondary
                             type="primary"
@@ -4684,7 +4797,18 @@ onUnmounted(() => {
                     <template v-if="proxyAutoDomains.length > 0">
                       <NAlert type="info" size="small" :show-icon="true">
                         <template #header>部分域名暂无可用证书</template>
-                        保存后这些域名（{{ proxyAutoDomains.map((r) => r.domain.trim()).join('、') }}）会先以 HTTP 生效，证书在后台自动签发（一张多 SAN 证书），成功后自动升级为 HTTPS，无需停留等待。
+                        <template v-if="issueMode === 'merge' && effectiveMergeCert">
+                          保存后这些域名（{{ proxyAutoDomains.map((r) => r.domain.trim()).join('、') }}）会先以 HTTP 生效，后台并入已有证书扩签（原域名 HTTPS 不断服），成功后自动升级为 HTTPS，无需停留等待。
+                        </template>
+                        <template v-else-if="issueMode === 'bundle' && proxyAutoDomains.length > 1">
+                          保存后这些域名（{{ proxyAutoDomains.map((r) => r.domain.trim()).join('、') }}）会先以 HTTP 生效，证书在后台合并签发为一张多 SAN 证书，成功后自动升级为 HTTPS，无需停留等待。
+                        </template>
+                        <template v-else-if="proxyAutoDomains.length > 1">
+                          保存后这些域名（{{ proxyAutoDomains.map((r) => r.domain.trim()).join('、') }}）会先以 HTTP 生效，后台按域名各自独立签发证书（共 {{ proxyAutoDomains.length }} 张），全部完成后自动升级为 HTTPS，无需停留等待。
+                        </template>
+                        <template v-else>
+                          保存后该域名（{{ proxyAutoDomains.map((r) => r.domain.trim()).join('、') }}）会先以 HTTP 生效，证书在后台自动签发，成功后自动升级为 HTTPS，无需停留等待。
+                        </template>
                       </NAlert>
                       <NAlert v-if="!canIssue" type="warning" size="small" :show-icon="true">
                         <template #header>当前账号无证书签发权限</template>
@@ -4704,6 +4828,27 @@ onUnmounted(() => {
                         </NButton>
                       </NAlert>
                       <template v-else>
+                        <div v-if="mergeableCerts.length > 0 || proxyAutoDomains.length > 1" style="display: flex; flex-direction: column; gap: 6px">
+                          <NRadioGroup v-model:value="issueMode" size="small">
+                            <NSpace>
+                              <NRadio value="separate">
+                                {{ proxyAutoDomains.length > 1 ? `不合并，各域名独立签发（共 ${proxyAutoDomains.length} 张）` : '新建独立证书（不合并）' }}
+                              </NRadio>
+                              <NRadio v-if="proxyAutoDomains.length > 1" value="bundle">合并签发为一张新多 SAN 证书</NRadio>
+                              <NRadio v-if="mergeableCerts.length > 0" value="merge">并入本应用已有证书（扩签）</NRadio>
+                            </NSpace>
+                          </NRadioGroup>
+                          <NSelect
+                            v-if="issueMode === 'merge' && mergeableCerts.length > 1"
+                            v-model:value="mergeCertId"
+                            :options="mergeCertOptions"
+                            size="small"
+                            placeholder="选择要并入的证书"
+                          />
+                          <span v-if="issueMode === 'merge' && effectiveMergeCert" class="field-hint tip-hint">
+                            合并后共 {{ mergedPreviewDomains.length }} 个域名（{{ mergedPreviewDomains.join('、') }}），扩签期间原域名 HTTPS 不断服。
+                          </span>
+                        </div>
                         <NSelect
                           v-model:value="issueAccountId"
                           :options="accountOptions"
@@ -4773,7 +4918,7 @@ onUnmounted(() => {
                 <NSwitch v-model:value="proxyForm.websocket" />
               </NFormItem>
               <NSpace>
-                <NButton type="primary" :loading="savingProxy" @click="doBindProxy">
+                <NButton type="primary" :loading="savingProxy" @click="() => doBindProxy()">
                   {{ proxyActionLabel || '下发并绑定' }}
                 </NButton>
                 <NPopconfirm v-if="boundDomains.length" @positive-click="doUnbindProxy">

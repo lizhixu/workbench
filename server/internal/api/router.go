@@ -379,6 +379,12 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 			ph.SetNetworkStore(networkStore)
 			ph.SetLogger(log)
 			ph.SetPrimaryPortProvider(settingsStore.PrimaryPort)
+			// The panel itself serves its bound domain, so merge expansion must
+			// count it as a live identifier instead of dropping it as unbound.
+			ph.SetPanelDomainProvider(func() string { return settingsStore.PanelSecurity().PanelDomain })
+			// Renewals shrink with the binding set for the same reason:
+			// names nobody serves must not be re-validated forever.
+			certHub.SetServingDomainsFilter(ph.LiveCertDomains)
 			reg.OnAgentConnected(ph.ReconcileHostOnce)
 			// Background async binds issue certificates without an HTTP
 			// request; http-01's serving-host forward needs the panel's
@@ -479,6 +485,7 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 		// (proxy_host_id); renew / auto-renew resolve it from the bound apps
 		// — plus the bound panel domain, whose DNS points at the panel host.
 		if proxyHandler != nil {
+			certHandlers.SetAppCertBindingSwitcher(proxyHandler.SwitchCertBindings)
 			certHandlers.SetHTTP01Forward(
 				proxyHandler.InstallHTTP01Forward,
 				func(c *gin.Context) string {
@@ -2619,7 +2626,14 @@ func (h *handlers) auditMutation() gin.HandlerFunc {
 		}
 		// The rule's Chinese description is the audit detail; the route dump
 		// is only a last-resort fallback for a rule added without a desc.
+		// A handler that can name its actual targets (e.g. cert merge) sets
+		// audit_detail before returning; the fixed rule text cannot express it.
 		detail := rule.desc
+		if override, ok := c.Get("audit_detail"); ok {
+			if s, _ := override.(string); strings.TrimSpace(s) != "" {
+				detail = s
+			}
+		}
 		if detail == "" {
 			detail = c.Request.Method + " " + c.FullPath()
 		}
@@ -2716,6 +2730,7 @@ func deriveAllMutationRules() []mutationRule {
 		// audit row per view. Routine responses only ever carry the mask.
 		{http.MethodPost, "/api/v1/certs/accounts/:id/key", "cert_account_key_reveal", "cert", "id", audit.RiskHigh, "查看 ACME 账户 EAB HMAC Key 明文"},
 		{http.MethodPost, "/api/v1/certs/issue", "cert_issue", "cert", "", audit.RiskHigh, "签发证书"},
+		{http.MethodPost, "/api/v1/certs/merge", "cert_merge", "cert", "", audit.RiskHigh, "合并签发多张证书"},
 		{http.MethodPost, "/api/v1/certs/manual/:id/confirm", "cert_manual_dns_confirm", "cert", "id", audit.RiskHigh, "确认手动 DNS-01 解析并继续签发"},
 		{http.MethodDelete, "/api/v1/certs/manual/:id", "cert_manual_dns_cancel", "cert", "id", audit.RiskHigh, "取消手动 DNS-01 签发订单"},
 		{http.MethodPost, "/api/v1/certs/import", "cert_import", "cert", "", audit.RiskHigh, "导入已有证书"},

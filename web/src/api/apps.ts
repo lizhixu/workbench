@@ -31,7 +31,10 @@ export interface ProxyPending {
   upstream?: string
   account_id?: string
   challenge?: string
+  merge_cert_id?: string
+  separate_certs?: boolean
   task_id?: string
+  task_ids?: string[]
   status: 'issuing' | 'failed'
   error?: string
   created_at: string

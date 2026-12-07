@@ -205,6 +205,29 @@ export function issueCert(
   )
 }
 
+export interface MergeCertsRequest {
+  source_cert_ids: string[]
+  account_id?: string
+  challenge?: ChallengeMode
+  remark?: string
+}
+
+export interface MergeCertsResponse {
+  ok: boolean
+  task_id: string
+  cert_id: string
+  domains: string[]
+  source_cert_ids: string[]
+  affected_apps?: string[]
+  warnings?: string[]
+  data: IssueTask
+  message: string
+}
+
+export function mergeCerts(req: MergeCertsRequest) {
+  return unwrap<MergeCertsResponse>(http.post('/certs/merge', req))
+}
+
 export function getCertLog(id: string) {
   return unwrap<{ data: CertLog }>(http.get(`/certs/${id}/log`)).then((r) => r.data)
 }
@@ -327,7 +350,10 @@ export interface ProxyPending {
   upstream?: string
   account_id?: string
   challenge?: string
+  merge_cert_id?: string
+  separate_certs?: boolean
   task_id?: string
+  task_ids?: string[]
   status: 'issuing' | 'failed'
   error?: string
   created_at: string
@@ -347,6 +373,8 @@ export interface ProxyBindRequest {
   auto_issue?: boolean
   account_id?: string
   challenge?: string
+  merge_cert_id?: string
+  separate_certs?: boolean
 }
 
 export function bindProxy(appId: string, req: ProxyBindRequest) {

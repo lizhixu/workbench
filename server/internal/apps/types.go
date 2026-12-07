@@ -164,12 +164,28 @@ type ProxyPending struct {
 	WebSocket     *bool           `json:"websocket,omitempty"`
 	AccountID     string          `json:"account_id,omitempty"`
 	Challenge     string          `json:"challenge,omitempty"`
+	MergeCertID   string          `json:"merge_cert_id,omitempty"`
+	SeparateCerts bool            `json:"separate_certs,omitempty"`
 	TaskID        string          `json:"task_id,omitempty"`
+	TaskIDs       []string        `json:"task_ids,omitempty"`
 	Status        string          `json:"status"`
 	Error         string          `json:"error,omitempty"`
 	CreatedAt     time.Time       `json:"created_at"`
 	UpdatedAt     time.Time       `json:"updated_at,omitempty"`
 	ServingHostID string          `json:"serving_host_id,omitempty"`
+}
+
+func (p *ProxyPending) allTaskIDs() []string {
+	if p == nil {
+		return nil
+	}
+	if len(p.TaskIDs) > 0 {
+		return p.TaskIDs
+	}
+	if p.TaskID != "" {
+		return []string{p.TaskID}
+	}
+	return nil
 }
 
 // DomainBinding is one bound hostname plus the certificate that serves it.

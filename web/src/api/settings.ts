@@ -57,6 +57,8 @@ export const SETTING_KEYS = {
   panelSSLCertPEM: 'security.panel_ssl_cert_pem',
   panelSSLKeyPEM: 'security.panel_ssl_key_pem',
   panelForceHTTPS: 'security.panel_force_https',
+  // 面板监听端口 (system scope)：0 = 跟随 -http 启动参数；保存即热切换。
+  panelHTTPPort: 'security.panel_http_port',
 } as const
 
 export interface SettingSchemaEntry {
@@ -75,6 +77,8 @@ export interface SettingsResponse {
   schema: SettingSchemaEntry[]
   /** Keys the user explicitly saved; everything else in data is a server default. */
   stored_keys: string[]
+  /** 保存后面板实际监听的端口（端口热切换的立即回执；无 provider 时为空）。 */
+  panel_http_port?: string
 }
 
 // Defaults used before the first load resolves and when the server has no

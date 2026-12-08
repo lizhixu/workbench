@@ -155,8 +155,8 @@
 | --- | --- | --- |
 | GET | `/me/settings` | 当前用户设置（`data` + `schema` + `stored_keys`），作用域 user |
 | PUT | `/me/settings` | `{data: {key: value}}` 部分更新，原子校验；落盘失败不污染内存 |
-| GET | `/settings` | 全局设置（admin），作用域 system |
-| PUT | `/settings` | `{data: {key: value}}` 部分更新（admin） |
+| GET | `/settings` | 全局设置（admin），作用域 system；响应另含 `panel_http_port` = 面板当前实际监听端口 |
+| PUT | `/settings` | `{data: {key: value}}` 部分更新（admin）。写 `security.panel_http_port`（0 = 跟随 `-http`，80/443 拒绝）时先 `net.Listen` 绑定新端口，成功才落库并原子热切换监听、失败返回 400 且不落库；响应带 `panel_http_port` = 切换后实际生效端口 |
 
 键命名空间（点分）：`appearance.theme_mode`、`appearance.show_tips`、`terminal.theme`、`terminal.default_shell`、`terminal.font_family`、`terminal.font_size`、`terminal.cursor_blink`、`terminal.scrollback`、`navigation.default_host_tab`、`files.default_path`。
 

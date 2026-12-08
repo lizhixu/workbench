@@ -38,6 +38,7 @@ DATA_DIR="/opt/watchman/data"
 ASSUME_YES=0
 FORCE=0
 FORCE_NEW_KEYS=0
+PORT_EXPLICIT=0
 UNINSTALL=0
 PURGE=0
 
@@ -78,7 +79,7 @@ while [[ $# -gt 0 ]]; do
     --mirror)         MIRROR="$2"; shift 2 ;;
     --base-url)       BASE_URL="$2"; shift 2 ;;
     --repo)           REPO="$2"; shift 2 ;;
-    --port)           HTTP_PORT="$2"; shift 2 ;;
+    --port)           HTTP_PORT="$2"; PORT_EXPLICIT=1; shift 2 ;;
     --force)          FORCE=1; shift ;;
     --force-new-keys) FORCE_NEW_KEYS=1; shift ;;
     --uninstall)      UNINSTALL=1; shift ;;
@@ -88,6 +89,18 @@ while [[ $# -gt 0 ]]; do
     *)           die "未知参数: $1（用 --help 查看用法）" ;;
   esac
 done
+
+# 面板内保存的监听端口优先于默认值：管理员在「系统设置 → 面板域名与证书」
+# 里改过端口后，unit 的 -http 只是兜底，服务实际监听的是 settings.json 里
+# 的 security.panel_http_port。升级脚本的健康检查与 API 探测必须打实际端口，
+# 否则会在旧端口上等一个必然失败的请求。显式 --port 仍最高优先级。
+if [[ "$PORT_EXPLICIT" -eq 0 && -f "$DATA_DIR/settings.json" ]]; then
+  saved_port="$(grep -o '"security\.panel_http_port"[[:space:]]*:[[:space:]]*[0-9]\+' "$DATA_DIR/settings.json" 2>/dev/null | grep -o '[0-9]\+$' | tail -n 1 || true)"
+  if [[ -n "$saved_port" && "$saved_port" -gt 0 ]]; then
+    HTTP_PORT="$saved_port"
+    log_info "使用面板内保存的监听端口: $HTTP_PORT"
+  fi
+fi
 
 confirm() {
   # confirm "提示语"：-y 直接通过，否则交互确认

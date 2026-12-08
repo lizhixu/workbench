@@ -73,6 +73,11 @@ type settingsResponse struct {
 	// distinction: e.g. the theme migration must not mistake the default
 	// "dark" for an explicit user choice.
 	StoredKeys []string `json:"stored_keys"`
+	// PanelHTTPPort is the port the panel actually serves on right after this
+	// response is built. A saved port change swaps the live listener before
+	// the handler reads it back, so the client can show the exact new address
+	// instead of guessing (and 0/"follow -http" resolves to the real port).
+	PanelHTTPPort string `json:"panel_http_port,omitempty"`
 }
 
 type putBody struct {
@@ -109,9 +114,10 @@ func (h *Handlers) putUser(c *gin.Context) {
 func (h *Handlers) getSystem(c *gin.Context) {
 	data, stored := h.store.Snapshot(ScopeSystem, "")
 	c.JSON(http.StatusOK, settingsResponse{
-		Data:       data,
-		Schema:     h.store.Schema(ScopeSystem),
-		StoredKeys: stored,
+		Data:          data,
+		Schema:        h.store.Schema(ScopeSystem),
+		StoredKeys:    stored,
+		PanelHTTPPort: h.store.PrimaryPort(),
 	})
 }
 

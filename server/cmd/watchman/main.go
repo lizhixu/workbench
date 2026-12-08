@@ -18,7 +18,9 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -75,6 +77,7 @@ func main() {
 	resetSecureEntry := flag.Bool("reset-secure-entry", false, "lockout recovery: disable the secure entry (安全入口) by flipping security.secure_entry_enabled to false in -data, then exit")
 	resetPanelSSL := flag.Bool("reset-panel-ssl", false, "lockout recovery: disable panel SSL/HTTPS by flipping security.panel_ssl_enabled and security.panel_force_https to false in -data, then exit")
 	resetPanelDomain := flag.Bool("reset-panel-domain", false, "lockout recovery: unbind the panel domain (binding a domain auto-enables strict domain check) by clearing security.panel_domain in -data, then exit")
+	resetPanelPort := flag.Bool("reset-panel-port", false, "lockout recovery: drop the console-configured panel port (security.panel_http_port) so the panel follows the -http flag again, then exit")
 	showVersion := flag.Bool("version", false, "print watchman-server version and exit")
 	flag.Parse()
 
@@ -135,6 +138,27 @@ func main() {
 			os.Exit(1)
 		}
 		log.Info("panel domain unbound; panel SSL, force HTTPS and the certificate binding were cleared as well; restart watchman-server to apply, direct IP access is restored")
+		os.Exit(0)
+	}
+
+	// Panel port lockout recovery: runs before any other init and exits. A
+	// console-set port that the host cannot serve (firewall change, port taken
+	// by another service) would otherwise be retried on every boot — the server
+	// falls back to -http at startup, but dropping the setting is the durable
+	// fix and keeps the console's reported port equal to what it serves.
+	if *resetPanelPort {
+		st, err := settings.NewStore(*dataDir, log)
+		if err != nil {
+			log.Error("settings store init", "err", err)
+			os.Exit(1)
+		}
+		if err := st.SetMany(settings.ScopeSystem, "", map[string]json.RawMessage{
+			"security.panel_http_port": json.RawMessage("0"),
+		}); err != nil {
+			log.Error("reset panel port", "err", err)
+			os.Exit(1)
+		}
+		log.Info("console-configured panel port cleared; the panel follows the -http flag again after restart")
 		os.Exit(0)
 	}
 
@@ -296,6 +320,17 @@ func main() {
 	// of the retired server.public_url setting lives in settings.NewStore.
 	if *publicURL != "" {
 		log.Warn("-public-url is deprecated and ignored; bind a panel domain in 系统设置 → 面板域名与证书 instead", "value", *publicURL)
+	}
+
+	// Panel listen address: a port saved from the console
+	// (security.panel_http_port) wins over the -http flag, which stays the
+	// bootstrap/default and the recovery path. Only the port moves; the host
+	// part of -http (empty = all interfaces) is preserved.
+	httpHost, flagPortText := splitListenHostPort(*httpAddr)
+	flagPort, _ := strconv.Atoi(flagPortText)
+	panelListenAddr := *httpAddr
+	if configured := settingsStore.PanelHTTPPort(); configured > 0 {
+		panelListenAddr = net.JoinHostPort(httpHost, strconv.Itoa(configured))
 	}
 
 	// Control-plane backup/restore, so the whole dataset can be archived and
@@ -653,7 +688,7 @@ func main() {
 		http.MaxBytesHandler(hr, limit).ServeHTTP(w, r)
 	})
 	hs := &http.Server{
-		Addr:              *httpAddr,
+		Addr:              panelListenAddr,
 		Handler:           maxBytesHandler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -662,7 +697,24 @@ func main() {
 	// When panel SSL is enabled in Settings, incoming TLS connections are served
 	// via HTTPS using the dynamic certificate provider, while plaintext requests
 	// can be automatically 301 redirected to HTTPS on the same port without restart.
-	httpLis, err := net.Listen("tcp", *httpAddr)
+	//
+	// The configured port is tried first, but a port that cannot be bound must
+	// never keep the console offline: fall back to the -http flag (the bootstrap
+	// port), record what actually serves, and write the fallback back so the
+	// console reports the truth and the next boot does not retry a dead port.
+	httpLis, err := net.Listen("tcp", panelListenAddr)
+	if err != nil && panelListenAddr != *httpAddr {
+		log.Error("panel listen on the configured port failed; falling back to the -http flag",
+			"configured_addr", panelListenAddr, "fallback_addr", *httpAddr, "err", err)
+		httpLis, err = net.Listen("tcp", *httpAddr)
+		if err == nil && flagPort > 0 {
+			if werr := settingsStore.SetMany(settings.ScopeSystem, "", map[string]json.RawMessage{
+				"security.panel_http_port": json.RawMessage(strconv.Itoa(flagPort)),
+			}); werr != nil {
+				log.Warn("persist fallback panel port failed", "err", werr)
+			}
+		}
+	}
 	if err != nil {
 		log.Error("http listen", "err", err)
 		os.Exit(1)
@@ -684,25 +736,61 @@ func main() {
 	if *httpTLS && fallbackCert != nil {
 		panelTLSConfig.Certificates = []tls.Certificate{*fallbackCert}
 	}
-	dynamicHTTPListener := panelsec.NewDynamicListener(httpLis, panelTLSConfig, settingsStore, log)
+	reloadableLis := panelsec.NewReloadableListener(httpLis)
+	dynamicHTTPListener := panelsec.NewDynamicListener(reloadableLis, panelTLSConfig, settingsStore, log)
 
 	// The panel serves only on its primary port and never listens on :80/:443:
 	// those belong to the application reverse proxy, and the panel holding
 	// them starved it of its listeners. A bound panel domain therefore
 	// resolves to scheme://domain:<primary port> (see settings/baseurl.go).
+	// The live value is what httpLis actually bound (not the requested
+	// address): a boot fallback must be reflected in every advertised URL.
 	primaryPort := ""
-	if _, port, err := net.SplitHostPort(*httpAddr); err == nil {
+	if _, port, err := net.SplitHostPort(httpLis.Addr().String()); err == nil {
 		primaryPort = port
 	}
+	var livePort atomic.Value // string
+	livePort.Store(primaryPort)
 	settingsStore.SetServingStateProvider(func() settings.ServingState {
-		return settings.ServingState{PrimaryPort: primaryPort}
+		port, _ := livePort.Load().(string)
+		return settings.ServingState{PrimaryPort: port}
+	})
+
+	// Console-driven port switching: the settings store calls this before
+	// committing security.panel_http_port. Bind first (a port someone else owns
+	// must fail the save, not the next boot), swap after the write lands.
+	settingsStore.SetPanelPortHook(func(port int) (func(), func(), error) {
+		target := port
+		if target == 0 {
+			// "Follow the -http flag" sentinel.
+			if flagPort <= 0 {
+				return nil, nil, errors.New("启动参数 -http 未提供可用端口，无法恢复默认端口")
+			}
+			target = flagPort
+		}
+		if live, _ := livePort.Load().(string); live == strconv.Itoa(target) {
+			// Already serving there (the usual "follow -http" save on the flag
+			// port): nothing to bind and nothing to swap.
+			return func() {}, func() {}, nil
+		}
+		next, lerr := net.Listen("tcp", net.JoinHostPort(httpHost, strconv.Itoa(target)))
+		if lerr != nil {
+			return nil, nil, fmt.Errorf("端口 %d 无法监听（可能已被占用或无权限）: %w", target, lerr)
+		}
+		commit := func() {
+			reloadableLis.Swap(next)
+			livePort.Store(strconv.Itoa(target))
+			log.Info("panel listen port switched", "port", target)
+		}
+		abort := func() { _ = next.Close() }
+		return commit, abort, nil
 	})
 
 	// The serving-state provider is wired before the primary listener starts
 	// serving, so the first request already sees the live serving state
 	// instead of the setting-only fallback for the panel's advertised address.
 	go func() {
-		log.Info("http/https server listening", "addr", *httpAddr)
+		log.Info("http/https server listening", "addr", httpLis.Addr().String())
 		if err := hs.Serve(dynamicHTTPListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("http serve", "err", err)
 			cancel()
@@ -838,4 +926,14 @@ func (a *alertStoreAdapter) ListEvents(limit int) []ai.AlertEventProxy {
 		}
 	}
 	return out
+}
+
+// splitListenHostPort splits a listen address into host and port. A bare ":8080"
+// yields an empty host (all interfaces), which is what net.Listen expects when
+// the port is rebuilt with net.JoinHostPort.
+func splitListenHostPort(addr string) (host, port string) {
+	if h, p, err := net.SplitHostPort(addr); err == nil {
+		return h, p
+	}
+	return "", ""
 }

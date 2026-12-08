@@ -27,6 +27,7 @@ import {
   GlobeOutline,
   LockClosedOutline,
   RefreshOutline,
+  ServerOutline,
   ShieldCheckmarkOutline,
 } from '@vicons/ionicons5'
 import {
@@ -66,6 +67,11 @@ const ipDetecting = ref(false)
 const customCert = reactive({ cert_pem: '', key_pem: '' })
 const uploading = ref(false)
 
+// 面板监听端口：保存即热切换（服务端先绑定新端口、写入成功后原子换 listener），
+// 当前页面的连接会失效，所以必须把新地址明确交给管理员。0 = 跟随 -http 启动参数。
+const portInput = ref('')
+const savingPort = ref(false)
+
 // 签发任务轮询
 const job = ref<PanelCertJob | null>(null)
 const jobTimer = ref<number | null>(null)
@@ -102,6 +108,7 @@ async function loadData() {
     if (statusRes.status === 'fulfilled') {
       certStatus.value = statusRes.value
       domainInput.value = statusRes.value.panel_domain || domainInput.value
+      portInput.value = (statusRes.value.panel_http_port || '').trim()
     }
     // 未绑定域名时，自动检测公网 IP 供 IP 证书使用
     if (!certStatus.value?.panel_domain) {
@@ -149,6 +156,88 @@ function preferredPanelURL(): string {
   const domain = (certStatus.value?.panel_domain || '').trim()
   if (domain) return panelURL(domain)
   return panelURL(window.location.hostname)
+}
+
+// 端口切换成功弹窗：当前页面的连接已经失效，只给出新地址与前往入口，
+// 不自动跳转——新端口若没在安全组/防火墙放行，自动跳转只会留下一个白屏。
+function showPortMovedDialog(port: string, url: string, follow: boolean) {
+  dialog.success({
+    title: follow ? '已恢复跟随启动参数' : '面板端口已切换',
+    content: () =>
+      h('div', { style: 'line-height:1.8' }, [
+        h('p', `面板现在监听 ${port || '未知'} 端口，当前页面的连接已失效。`),
+        h(
+          'p',
+          { style: 'margin-top:8px;font-family:monospace;font-size:13px;word-break:break-all' },
+          url,
+        ),
+        h(
+          'p',
+          { style: 'margin-top:6px;font-size:12px;color:var(--text-secondary)' },
+          '打不开时先检查云安全组与本机防火墙是否放行该端口；仍不行可在服务器执行 watchman-server -reset-panel-port -data /opt/watchman/data 后重启。',
+        ),
+      ]),
+    positiveText: '前往新地址',
+    negativeText: '稍后手动打开',
+    onPositiveClick: () => {
+      window.location.href = url
+    },
+  })
+}
+
+async function switchPanelPort(follow: boolean) {
+  let next = 0
+  if (!follow) {
+    next = Number(portInput.value.trim())
+    if (!Number.isInteger(next) || next < 1 || next > 65535) {
+      message.warning('端口需为 1-65535 的整数')
+      return
+    }
+    if (next === 80 || next === 443) {
+      message.warning('80/443 归应用反代容器独占，请改用其他端口')
+      return
+    }
+    if (next === Number(certStatus.value?.panel_http_port || 0)) {
+      message.info('面板已经在该端口上，无需修改')
+      return
+    }
+  }
+  const apply = async () => {
+    savingPort.value = true
+    try {
+      const res = await saveSystemSettings({ [SETTING_KEYS.panelHTTPPort]: next })
+      const live = String(
+        res.panel_http_port || (next > 0 ? next : certStatus.value?.panel_http_port || ''),
+      ).trim()
+      if (live && certStatus.value) {
+        certStatus.value = { ...certStatus.value, panel_http_port: live }
+      }
+      const scheme = window.location.protocol === 'https:' ? 'https' : 'http'
+      showPortMovedDialog(live, panelURL(window.location.hostname, scheme), follow)
+    } catch (e: any) {
+      message.error(e?.message || '切换端口失败')
+    } finally {
+      savingPort.value = false
+    }
+  }
+  if (follow) {
+    dialog.warning({
+      title: '恢复跟随启动参数？',
+      content:
+        '将清除保存的端口，面板改回 -http 启动参数（安装脚本默认 18789）监听，立即生效。',
+      positiveText: '恢复',
+      negativeText: '取消',
+      onPositiveClick: apply,
+    })
+    return
+  }
+  dialog.warning({
+    title: `切换面板端口到 ${next}？`,
+    content: `保存后面板立即改用 ${next} 端口监听，当前页面会断开。请先确认云安全组与本机防火墙已放行该端口；否则面板会暂时无法访问（可用 watchman-server -reset-panel-port -data /opt/watchman/data 救援）。`,
+    positiveText: '确认切换',
+    negativeText: '取消',
+    onPositiveClick: apply,
+  })
 }
 
 // 绑定/解绑后当前地址立即失效（严格域名限制，旧地址的接口请求会被 403，
@@ -544,6 +633,36 @@ onUnmounted(stopJobPoll)
 
     <NSpin :show="loading">
       <NSpace vertical size="large">
+        <!-- 0. 面板访问端口：保存即热切换，无需改 systemd unit / 重启 -->
+        <div>
+          <div class="section-title">
+            <NIcon style="vertical-align: middle; margin-right: 6px"><ServerOutline /></NIcon>
+            面板访问端口
+          </div>
+
+          <NSpace align="center" :size="8">
+            <NInput
+              v-model:value="portInput"
+              style="width: 140px"
+              placeholder="18789"
+              :disabled="savingPort"
+            />
+            <NButton type="primary" :loading="savingPort" @click="switchPanelPort(false)">
+              保存端口
+            </NButton>
+            <NButton quaternary :disabled="savingPort" @click="switchPanelPort(true)">
+              跟随启动参数
+            </NButton>
+          </NSpace>
+          <p class="muted tip-hint" style="margin: 8px 0 0">
+            当前生效端口：<code>{{ certStatus?.panel_http_port || '未知' }}</code>。
+            保存立即生效、无需重启；新端口需先在云安全组与本机防火墙放行，否则面板将无法访问。
+            80/443 归应用反代容器独占，面板不能使用。
+          </p>
+        </div>
+
+        <NDivider style="margin: 4px 0" />
+
         <!-- 1. 域名绑定：绑定即严格，只能通过域名访问 -->
         <div>
           <div class="section-title">

@@ -197,6 +197,13 @@ var Definitions = []Definition{
 	{Key: "security.panel_ssl_key_pem", Scope: ScopeSystem, Kind: KindString, Title: "自定义私钥 (PEM)", Default: "", MaxLen: 65536},
 	{Key: "security.panel_force_https", Scope: ScopeSystem, Kind: KindBool, Title: "强制 HTTPS 访问", Default: false},
 
+	// 面板监听端口（system 域，管理员专属）：在面板里直接改主监听端口，
+	// 保存即热切换，不用改 systemd unit、不用重启。0 = 跟随 -http 启动
+	// 参数（安装脚本默认 18789），也是启动端口不可用时的兜底。80/443 拒绝，
+	// 宝塔模式下两个端口归应用反代容器独占。
+	{Key: "security.panel_http_port", Scope: ScopeSystem, Kind: KindInt, Title: "面板监听端口", Default: panelPortKeyFollowFlag,
+		Min: panelPortMin, Max: panelPortMax, Validate: validatePanelHTTPPort},
+
 	// 证书中心（system 域，管理员专属）：
 	// 自动续期在「到期前 N 天」触发；手动签发/手动上传的证书不会自动续期，
 	// 到期前 N 天经告警中心提醒一次。短期证书两侧都按有效期 1/3 自适应收紧（取较小者）。
@@ -475,6 +482,10 @@ type Store struct {
 	// the new dial address to every connected agent the same instant
 	// it commits; settings itself stays decoupled from the rpc package.
 	onAgentGRPCHostChange func()
+	// onPanelPortChange, when set, binds a new panel listen port before a
+	// write that changes security.panel_http_port is committed (see
+	// PanelPortHook in panel_port.go).
+	onPanelPortChange PanelPortHook
 	// servingProvider reports what the panel actually serves right now
 	// (standard-port listeners + primary port), supplied by the panel
 	// security layer. Nil when not wired (tests, reset tools); BaseURL
@@ -924,6 +935,27 @@ func (s *Store) setManyLocked(scope Scope, username string, items map[string]jso
 				"domain", string(normed["security.panel_domain"]))
 		}
 	}
+	// A panel port change must be proven bindable before it is persisted:
+	// bind the new socket here (the write is still uncommitted), swap it in
+	// only after the write succeeds, and release it when the write fails. A
+	// bind error aborts the whole write, so a dead port is never stored.
+	var portCommit, portAbort func()
+	if scope == ScopeSystem {
+		if raw, ok := normed["security.panel_http_port"]; ok {
+			var port int
+			_ = json.Unmarshal(raw, &port)
+			// 0 means "follow the -http flag": only the listener owner knows that
+			// port, so always hand it to the hook, which no-ops when the target
+			// already is the live port.
+			if (port == panelPortKeyFollowFlag || port != s.effectivePanelPortLocked()) && s.onPanelPortChange != nil {
+				commit, abort, err := s.onPanelPortChange(port)
+				if err != nil {
+					return nil, err
+				}
+				portCommit, portAbort = commit, abort
+			}
+		}
+	}
 	// Build the candidate document as copies: the live maps must not be
 	// mutated until the write has succeeded.
 	newSystem := make(map[string]json.RawMessage, len(s.system)+len(normed))
@@ -952,6 +984,9 @@ func (s *Store) setManyLocked(scope Scope, username string, items map[string]jso
 		return nil, fmt.Errorf("未知的作用域: %s", scope)
 	}
 	if err := writeDocument(s.dataDir, document{System: newSystem, Users: newUsers}); err != nil {
+		if portAbort != nil {
+			portAbort()
+		}
 		return nil, err
 	}
 	s.system = newSystem
@@ -965,13 +1000,14 @@ func (s *Store) setManyLocked(scope Scope, username string, items map[string]jso
 			grpcHostTouched = true
 		}
 	}
-	if !domainChanged && !grpcHostTouched {
+	if !domainChanged && !grpcHostTouched && portCommit == nil {
 		return s.onChange, nil
 	}
 	// Compose the post-commit callback: the standard-port reconciliation
-	// keeps its head start, then the domain-change and dial-address hooks
-	// observe the already committed state (all run outside the store
-	// lock via SetMany).
+	// keeps its head start, then the domain-change, dial-address and panel
+	// port hooks observe the already committed state (all run outside the
+	// store lock via SetMany). The port swap runs last: the settings write
+	// has already landed, so moving the listener can no longer be undone.
 	onChange := s.onChange
 	onDomainChange := s.onPanelDomainChange
 	onGRPCHostChange := s.onAgentGRPCHostChange
@@ -984,6 +1020,9 @@ func (s *Store) setManyLocked(scope Scope, username string, items map[string]jso
 		}
 		if grpcHostTouched && onGRPCHostChange != nil {
 			onGRPCHostChange()
+		}
+		if portCommit != nil {
+			portCommit()
 		}
 	}, nil
 }

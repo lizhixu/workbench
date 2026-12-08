@@ -630,6 +630,12 @@ func main() {
 	// every scan; the hook below makes the pause land the instant the domain
 	// binds instead of waiting up to 6 hours.
 	certHub.SetPanelDomainProvider(func() string { return settingsStore.PanelSecurity().PanelDomain })
+	settingsStore.SetPanelCertResolver(func(domain string) string {
+		if c, ok := certHub.FindUsableByDomain(domain); ok && c != nil {
+			return c.ID
+		}
+		return ""
+	})
 	settingsStore.SetOnPanelDomainChange(func(oldDomain, newDomain string) { certHub.PauseOrphanedIPCerts() })
 	alertMonitor.SetCertExpiryReminderDays(func() int { return settingsStore.CertExpiryReminderDays() })
 	go alertMonitor.Start(ctx, 30*time.Second)

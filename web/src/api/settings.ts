@@ -142,6 +142,8 @@ export interface PanelCertStatus {
   ssl_cert_id: string
   panel_domain: string
   strict_domain: boolean
+  ip_access_grace?: boolean
+  fallback_tls?: boolean
   force_https: boolean
   public_url: string
   active: boolean

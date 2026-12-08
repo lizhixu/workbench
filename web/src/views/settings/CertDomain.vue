@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, h, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   NAlert,
@@ -32,11 +32,13 @@ import {
 } from '@vicons/ionicons5'
 import {
   detectPublicIP,
+  getCertCover,
   getPanelCertJob,
   importCert,
   issuePanelCert,
   confirmPanelCertIssue,
   cancelPanelCertIssue,
+  type CertCover,
   type ChallengeMode,
   type PanelCertJob,
 } from '../../api/certs'
@@ -66,6 +68,41 @@ const ipInput = ref('')
 const ipDetecting = ref(false)
 const customCert = reactive({ cert_pem: '', key_pem: '' })
 const uploading = ref(false)
+
+// 绑定域名时可同时上传证书（如 Cloudflare 源站证书），避免 8443 等仅 HTTPS 端口死锁。
+const bindCert = reactive({ cert_pem: '', key_pem: '' })
+const bindingDomain = ref(false)
+const certCover = ref<CertCover | null>(null)
+let coverTimer: number | null = null
+
+const CF_HTTPS_ONLY_PORTS = new Set([2053, 2083, 2087, 2096, 8443])
+function isCFHTTPSOnlyPort(port?: string | number): boolean {
+  const n = Number(String(port ?? '').trim())
+  return Number.isInteger(n) && CF_HTTPS_ONLY_PORTS.has(n)
+}
+
+function stopCoverProbe() {
+  if (coverTimer !== null) {
+    window.clearTimeout(coverTimer)
+    coverTimer = null
+  }
+}
+
+watch(domainInput, (val) => {
+  stopCoverProbe()
+  const v = val.trim()
+  if (certStatus.value?.panel_domain || !v || v.includes('://') || v.includes(':') || /\s/.test(v) || !v.includes('.')) {
+    certCover.value = null
+    return
+  }
+  coverTimer = window.setTimeout(async () => {
+    try {
+      certCover.value = await getCertCover(v)
+    } catch {
+      certCover.value = null
+    }
+  }, 350)
+})
 
 // 面板监听端口：保存即热切换（服务端先绑定新端口、写入成功后原子换 listener），
 // 当前页面的连接会失效，所以必须把新地址明确交给管理员。0 = 跟随 -http 启动参数。
@@ -160,7 +197,7 @@ function preferredPanelURL(): string {
 
 // 端口切换成功弹窗：当前页面的连接已经失效，只给出新地址与前往入口，
 // 不自动跳转——新端口若没在安全组/防火墙放行，自动跳转只会留下一个白屏。
-function showPortMovedDialog(port: string, url: string, follow: boolean) {
+function showPortMovedDialog(port: string, url: string, follow: boolean, extraHint?: string) {
   dialog.success({
     title: follow ? '已恢复跟随启动参数' : '面板端口已切换',
     content: () =>
@@ -171,6 +208,15 @@ function showPortMovedDialog(port: string, url: string, follow: boolean) {
           { style: 'margin-top:8px;font-family:monospace;font-size:13px;word-break:break-all' },
           url,
         ),
+        ...(extraHint
+          ? [
+              h(
+                'p',
+                { style: 'margin-top:6px;font-size:12px;color:#d03050' },
+                extraHint,
+              ),
+            ]
+          : []),
         h(
           'p',
           { style: 'margin-top:6px;font-size:12px;color:var(--text-secondary)' },
@@ -202,6 +248,9 @@ async function switchPanelPort(follow: boolean) {
       return
     }
   }
+  const boundDomain = (certStatus.value?.panel_domain || '').trim()
+  const cfHTTPSPort = !follow && isCFHTTPSOnlyPort(next)
+  const noFormalCert = !certStatus.value?.active
   const apply = async () => {
     savingPort.value = true
     try {
@@ -212,8 +261,17 @@ async function switchPanelPort(follow: boolean) {
       if (live && certStatus.value) {
         certStatus.value = { ...certStatus.value, panel_http_port: live }
       }
-      const scheme = window.location.protocol === 'https:' ? 'https' : 'http'
-      showPortMovedDialog(live, panelURL(window.location.hostname, scheme), follow)
+      const scheme: 'http' | 'https' =
+        certStatus.value?.active || window.location.protocol === 'https:' || (cfHTTPSPort && boundDomain !== '')
+          ? 'https'
+          : 'http'
+      const targetHost = cfHTTPSPort && boundDomain ? boundDomain : window.location.hostname
+      const targetURL = `${scheme}://${targetHost}${live && !((scheme === 'http' && live === '80') || (scheme === 'https' && live === '443')) ? ':' + live : ''}`
+      const extraHint =
+        cfHTTPSPort && noFormalCert
+          ? `提示：${next} 为 Cloudflare 仅 HTTPS 端口。若域名已启用 CF 代理且处于 Full (Strict) 模式，需先用服务器 IP（http://${window.location.hostname}:${live}）访问并配置正式证书，或将 CF SSL 暂设为 Full（面板已提供临时自签 TLS 兜底）。`
+          : undefined
+      showPortMovedDialog(live, targetURL, follow, extraHint)
     } catch (e: any) {
       message.error(e?.message || '切换端口失败')
     } finally {
@@ -231,9 +289,13 @@ async function switchPanelPort(follow: boolean) {
     })
     return
   }
+  const portWarning =
+    cfHTTPSPort && noFormalCert
+      ? `保存后面板立即改用 ${next} 端口监听，当前页面会断开。注意：${next} 属于 Cloudflare 仅 HTTPS 端口，当前尚未配置正式证书（CF Full 模式可通过面板临时自签 TLS 访问，Full Strict 需先配置正式证书或临时通过服务器 IP 访问完成配置）。请先确认云安全组与本机防火墙已放行该端口。`
+      : `保存后面板立即改用 ${next} 端口监听，当前页面会断开。请先确认云安全组与本机防火墙已放行该端口；否则面板会暂时无法访问（可用 watchman-server -reset-panel-port -data /opt/watchman/data 救援）。`
   dialog.warning({
     title: `切换面板端口到 ${next}？`,
-    content: `保存后面板立即改用 ${next} 端口监听，当前页面会断开。请先确认云安全组与本机防火墙已放行该端口；否则面板会暂时无法访问（可用 watchman-server -reset-panel-port -data /opt/watchman/data 救援）。`,
+    content: portWarning,
     positiveText: '确认切换',
     negativeText: '取消',
     onPositiveClick: apply,
@@ -243,15 +305,19 @@ async function switchPanelPort(follow: boolean) {
 // 绑定/解绑后当前地址立即失效（严格域名限制，旧地址的接口请求会被 403，
 // 无法再回读状态）或 TLS 已关闭，必须直接引导管理员到新地址，而不是留在
 // 旧页面里对着 403 / 连接失败发呆。
-function showMoveDialog(domain: string, opts: { title: string; sslReset?: boolean; ipCertPaused?: boolean }) {
-  const primary = panelURL(domain)
+function showMoveDialog(
+  domain: string,
+  opts: { title: string; scheme?: 'http' | 'https'; sslReset?: boolean; ipCertPaused?: boolean },
+) {
+  const scheme = opts.scheme || (certStatus.value?.ssl_enabled ? 'https' : 'http')
+  const primary = panelURL(domain, scheme)
   const children = [
     h('p', `请使用以下地址重新打开面板：`),
     h('p', { style: 'margin-top:8px;font-family:monospace;font-size:13px' }, primary),
     h(
       'p',
       { style: 'margin-top:6px;font-size:12px;color:var(--text-secondary)' },
-      `打不开时可在服务器本机用 ${panelURL('127.0.0.1')} 访问，或用解绑命令恢复 IP 访问。`,
+      `打不开时可在服务器本机用 ${panelURL('127.0.0.1', scheme)} 访问，或用解绑命令恢复 IP 访问。`,
     ),
   ]
   if (opts.sslReset) {
@@ -284,23 +350,45 @@ function showMoveDialog(domain: string, opts: { title: string; sslReset?: boolea
 }
 
 async function doBind(v: string, sslWasReset: boolean) {
+  const hasCertPEM = bindCert.cert_pem.trim() !== ''
+  const hasKeyPEM = bindCert.key_pem.trim() !== ''
+  bindingDomain.value = true
   try {
-    await saveSystemSettings({ [SETTING_KEYS.panelDomain]: v })
+    let payload: Record<string, any> = { [SETTING_KEYS.panelDomain]: v }
+    if (hasCertPEM && hasKeyPEM) {
+      const crt = await importCert(bindCert.cert_pem.trim(), bindCert.key_pem.trim())
+      payload = {
+        [SETTING_KEYS.panelDomain]: v,
+        [SETTING_KEYS.panelSSLMode]: 'cert_center',
+        [SETTING_KEYS.panelSSLCertID]: crt.id,
+        [SETTING_KEYS.panelSSLEnabled]: true,
+      }
+    }
+    const res = await saveSystemSettings(payload)
+    bindCert.cert_pem = ''
+    bindCert.key_pem = ''
+    const savedSSLEnabled = Boolean(res.data?.[SETTING_KEYS.panelSSLEnabled])
+    const current = window.location.hostname.toLowerCase()
+    if (savedSSLEnabled) {
+      if (current !== v.toLowerCase()) {
+        showMoveDialog(v, { title: '面板域名与证书已绑定', scheme: 'https', ipCertPaused: true })
+        return
+      }
+      await refreshStatus()
+      message.success(`已绑定域名 ${v} 并启用 HTTPS`)
+      return
+    }
+    // 无正式证书时处于防锁死宽限态（IP 仍可访问），直接原地刷新状态并提示继续配证书。
+    await refreshStatus()
+    message.success(`已绑定域名 ${v}，请在下方继续签发或上传正式证书（完成前保留 IP 访问）`)
+    if (sslWasReset) {
+      message.info('原域名证书绑定已清除，请为新域名签发或上传证书')
+    }
   } catch (e: any) {
     message.error(e?.message || '绑定域名失败')
     await refreshStatus(true)
-    return
-  }
-  const current = window.location.hostname.toLowerCase()
-  if (current !== v.toLowerCase()) {
-    // 旧地址的后续请求会被严格域名限制拦截，这里不再回读状态。
-    showMoveDialog(v, { title: '面板域名已绑定', sslReset: sslWasReset, ipCertPaused: true })
-    return
-  }
-  await refreshStatus()
-  message.success(`已绑定域名 ${v}`)
-  if (sslWasReset) {
-    message.info('面板 SSL 与证书绑定已清除，请重新签发或绑定证书')
+  } finally {
+    bindingDomain.value = false
   }
 }
 
@@ -310,13 +398,22 @@ function bindDomain() {
     message.warning('请先填写要绑定的域名')
     return
   }
+  const hasCertPEM = bindCert.cert_pem.trim() !== ''
+  const hasKeyPEM = bindCert.key_pem.trim() !== ''
+  if (hasCertPEM !== hasKeyPEM) {
+    message.warning('若在绑定时上传证书，请同时填写证书内容与私钥内容')
+    return
+  }
   const current = (certStatus.value?.panel_domain || '').trim()
   const changing = current !== '' && current.toLowerCase() !== v.toLowerCase()
   const sslActive = !!(certStatus.value?.ssl_enabled || certStatus.value?.force_https)
+  const willHaveCert = Boolean((hasCertPEM && hasKeyPEM) || (certCover.value?.covered && certCover.value?.usable))
   const children = [
     h(
       'p',
-      `绑定后只能通过 ${v} 访问（IP / 其他域名返回 403）。请确认 DNS 已解析到本服务器。`,
+      willHaveCert
+        ? `绑定后将自动关联可用证书并启用 HTTPS，面板只能通过 ${v} 访问（IP / 其他域名返回 403）。`
+        : `绑定后将禁止未授权域名访问；在正式证书签发/上传完成前，系统会保留直连 IP 访问并提供临时自签 TLS 兜底（防止 8443 等仅 HTTPS 端口锁死），正式证书生效后自动封锁直连 IP。`,
     ),
     // IP 证书在绑定后失去唯一入口，恒提示建议删除（不挂在 SSL 分支下）。
     h('p', { style: 'margin-top:8px' }, [
@@ -339,7 +436,7 @@ function bindDomain() {
   if (changing) {
     children.push(h('p', { style: 'margin-top:8px' }, `当前绑定域名为 ${current}，将切换为 ${v}。`))
   }
-  if (sslActive) {
+  if (sslActive && !willHaveCert) {
     children.push(
       h(
         'p',
@@ -444,6 +541,10 @@ async function setSSLEnabled(v: boolean) {
     await saveSystemSettings({ [SETTING_KEYS.panelSSLEnabled]: v })
     message.success(v ? '已启用面板 HTTPS' : '已关闭面板 HTTPS')
     await refreshStatus()
+    const bound = (certStatus.value?.panel_domain || '').trim()
+    if (v && certStatus.value?.active && bound && window.location.hostname.toLowerCase() !== bound.toLowerCase()) {
+      showMoveDialog(bound, { title: 'HTTPS 已启用，请通过绑定域名访问', scheme: 'https' })
+    }
   } catch (e: any) {
     message.error(e?.message || '保存失败')
     await refreshStatus()
@@ -489,6 +590,11 @@ function pollJob(jobId: string) {
         stopJobPoll()
         if (j.status === 'done') {
           message.success('证书签发成功，已自动绑定并启用 HTTPS')
+          const bound = (certStatus.value?.panel_domain || '').trim()
+          if (bound && window.location.hostname.toLowerCase() !== bound.toLowerCase()) {
+            showMoveDialog(bound, { title: '证书已启用，请通过绑定域名访问', scheme: 'https' })
+            return
+          }
         } else {
           message.error(j.error || '证书签发失败')
         }
@@ -602,6 +708,11 @@ async function uploadCustomCert() {
     message.success(`自定义证书已导入证书中心并启用 HTTPS（${crt.domains.join('、') || crt.id}）`)
     customCert.cert_pem = ''
     customCert.key_pem = ''
+    const bound = (certStatus.value?.panel_domain || '').trim()
+    if (bound && window.location.hostname.toLowerCase() !== bound.toLowerCase()) {
+      showMoveDialog(bound, { title: '证书已启用，请通过绑定域名访问', scheme: 'https' })
+      return
+    }
     await refreshStatus()
   } catch (e: any) {
     message.error(e?.message || '上传证书失败')
@@ -612,8 +723,14 @@ async function uploadCustomCert() {
 
 onMounted(loadData)
 onActivated(loadData)
-onDeactivated(stopJobPoll)
-onUnmounted(stopJobPoll)
+onDeactivated(() => {
+  stopJobPoll()
+  stopCoverProbe()
+})
+onUnmounted(() => {
+  stopJobPoll()
+  stopCoverProbe()
+})
 </script>
 
 <template>
@@ -678,12 +795,26 @@ onUnmounted(stopJobPoll)
             <NButton size="small" type="error" ghost @click="unbindDomain">解绑</NButton>
           </div>
           <p v-if="certStatus?.panel_domain" class="muted tip-hint bound-tip">
-            仅可通过该域名访问（IP / 其他域名返回 403）。
+            <template v-if="certStatus?.ip_access_grace">
+              当前处于防锁死宽限态：尚未配置正式证书，保留字面 IP 访问；正式证书生效后将自动封锁直连 IP（未授权域名仍返回 403）。
+            </template>
+            <template v-else>
+              仅可通过该域名访问（IP / 其他域名返回 403）。
+            </template>
             <template v-if="panelEntryURL">面板地址：<code>{{ panelEntryURL }}</code>。</template>
             Agent 安装包地址使用该域名，内网请确保能解析。
           </p>
-          <NForm v-else label-placement="top" :show-feedback="false">
-            <NFormItem label="绑定域名后，面板只能通过该域名访问">
+          <NAlert
+            v-if="certStatus?.panel_domain && certStatus?.ip_access_grace"
+            type="warning"
+            :show-icon="true"
+            size="small"
+            style="margin-top: 10px"
+          >
+            已绑定域名但尚未启用正式证书：在下方完成证书签发或上传（如 Cloudflare 源站证书）前，直连 IP 仍可访问，且面板已开启临时自签 TLS 兜底以兼容 Cloudflare Full 模式。
+          </NAlert>
+          <NForm v-else-if="!certStatus?.panel_domain" label-placement="top" :show-feedback="false">
+            <NFormItem label="绑定域名后，正式证书生效即只允许通过该域名访问">
               <NSpace style="width: 100%">
                 <NInput
                   v-model:value="domainInput"
@@ -691,10 +822,50 @@ onUnmounted(stopJobPoll)
                   clearable
                   style="flex: 1"
                 />
-                <NButton type="primary" @click="bindDomain">绑定域名</NButton>
+                <NButton type="primary" :loading="bindingDomain" @click="bindDomain">绑定域名</NButton>
               </NSpace>
             </NFormItem>
           </NForm>
+          <NAlert
+            v-if="!certStatus?.panel_domain && certCover?.covered && certCover?.usable"
+            type="success"
+            :show-icon="true"
+            size="small"
+            style="margin-top: 10px"
+          >
+            证书中心已有覆盖该域名的可用证书（{{ certCover.cert?.domains?.join('、') || domainInput.trim() }}），绑定时将自动关联并启用 HTTPS。
+          </NAlert>
+          <NAlert
+            v-else-if="!certStatus?.panel_domain && isCFHTTPSOnlyPort(certStatus?.panel_http_port)"
+            type="warning"
+            :show-icon="true"
+            size="small"
+            style="margin-top: 10px"
+          >
+            当前面板端口（{{ certStatus?.panel_http_port }}）属于 Cloudflare 仅 HTTPS 端口。若域名已开启 CF 代理，建议在下方直接粘贴 Cloudflare 源站证书随域名原子绑定；留空绑定则会先以临时自签 TLS 兜底并保留 IP 访问以便后续配证书。
+          </NAlert>
+          <NCollapse v-if="!certStatus?.panel_domain" class="upload-cert-collapse" style="margin-top: 8px">
+            <NCollapseItem title="绑定时同时上传证书（可选，如 Cloudflare 源站证书）" name="bind-cert">
+              <NForm class="upload-cert-form" label-placement="top" :show-feedback="false">
+                <NFormItem label="证书内容 (PEM)">
+                  <NInput
+                    v-model:value="bindCert.cert_pem"
+                    type="textarea"
+                    :rows="5"
+                    placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"
+                  />
+                </NFormItem>
+                <NFormItem label="私钥内容 (PEM)">
+                  <NInput
+                    v-model:value="bindCert.key_pem"
+                    type="textarea"
+                    :rows="4"
+                    placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"
+                  />
+                </NFormItem>
+              </NForm>
+            </NCollapseItem>
+          </NCollapse>
           <p class="muted tip-hint" style="margin: 8px 0 0">
             绑定后请用「域名:主端口」访问面板；更换域名会清除原证书绑定并关闭 HTTPS。
           </p>
@@ -756,7 +927,12 @@ onUnmounted(stopJobPoll)
             </div>
           </div>
           <NAlert v-else type="warning" :show-icon="true" size="small" style="margin-bottom: 12px">
-            {{ certStatus?.error || '当前未启用 HTTPS，面板以 HTTP 明文运行。' }}
+            {{
+              certStatus?.error ||
+              (certStatus?.fallback_tls
+                ? '当前未配置正式 HTTPS 证书（面板支持 HTTP 明文访问，同时对 HTTPS 连接提供临时自签证书兜底；建议尽快签发或上传正式证书）。'
+                : '当前未启用 HTTPS，面板以 HTTP 明文运行。')
+            }}
           </NAlert>
 
           <!-- 一键签发 -->

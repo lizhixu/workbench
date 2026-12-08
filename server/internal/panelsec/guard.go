@@ -14,8 +14,9 @@ import (
 
 // Guard enforces panel domain restrictions and force-HTTPS policies.
 type Guard struct {
-	settings *settings.Store
-	log      *slog.Logger
+	settings  *settings.Store
+	log       *slog.Logger
+	certReady func() bool
 
 	mu       sync.Mutex
 	lastWarn time.Time
@@ -27,6 +28,39 @@ func NewGuard(st *settings.Store, log *slog.Logger) *Guard {
 		log = slog.Default()
 	}
 	return &Guard{settings: st, log: log}
+}
+
+// SetCertReadyCheck registers a callback that reports whether a real
+// configured panel HTTPS certificate is currently valid. When a panel domain is
+// bound without an active formal certificate, DomainMiddleware enters grace
+// mode and keeps literal IP access open so the admin cannot get locked out.
+func (g *Guard) SetCertReadyCheck(fn func() bool) {
+	g.mu.Lock()
+	g.certReady = fn
+	g.mu.Unlock()
+}
+
+func (g *Guard) hasActiveCert(sec settings.PanelSecurityConfig) bool {
+	if !sec.SSLEnabled {
+		return false
+	}
+	g.mu.Lock()
+	fn := g.certReady
+	g.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return true
+}
+
+func domainExemptPath(method, p string) bool {
+	if exemptPath(p) {
+		return true
+	}
+	// Allow polling an in-flight panel cert issuance job even right after it
+	// binds a formal cert and enables strict IP blocking (protected by adminOnly
+	// JWT middleware).
+	return method == http.MethodGet && strings.HasPrefix(p, "/api/v1/system/panel-cert/issue/")
 }
 
 // exemptPath returns true if the path is an essential infrastructure endpoint
@@ -87,7 +121,7 @@ func (g *Guard) DomainMiddleware() gin.HandlerFunc {
 		}
 
 		path := c.Request.URL.Path
-		if exemptPath(path) {
+		if domainExemptPath(c.Request.Method, path) {
 			c.Next()
 			return
 		}
@@ -109,6 +143,20 @@ func (g *Guard) DomainMiddleware() gin.HandlerFunc {
 
 		wantDomain := strings.TrimSpace(strings.ToLower(sec.PanelDomain))
 		if !strings.EqualFold(host, wantDomain) {
+			// Anti-lockout grace mode: when a domain is bound without an active
+			// formal HTTPS certificate (e.g. on Cloudflare 8443 before cert
+			// issuance/upload completes), keep literal IP access open while
+			// still blocking unauthorized domain names.
+			if net.ParseIP(host) != nil && !g.hasActiveCert(sec) {
+				g.warnThrottled("panel domain bound without active HTTPS certificate; allowing direct IP access in grace mode",
+					"requested_host", c.Request.Host,
+					"bound_domain", wantDomain,
+					"client_ip", c.ClientIP(),
+				)
+				c.Next()
+				return
+			}
+
 			g.log.Warn("blocked direct IP or unauthorized domain access to panel",
 				"requested_host", c.Request.Host,
 				"allowed_domain", wantDomain,

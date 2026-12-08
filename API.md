@@ -156,7 +156,7 @@
 | GET | `/me/settings` | 当前用户设置（`data` + `schema` + `stored_keys`），作用域 user |
 | PUT | `/me/settings` | `{data: {key: value}}` 部分更新，原子校验；落盘失败不污染内存 |
 | GET | `/settings` | 全局设置（admin），作用域 system；响应另含 `panel_http_port` = 面板当前实际监听端口 |
-| PUT | `/settings` | `{data: {key: value}}` 部分更新（admin）。写 `security.panel_http_port`（0 = 跟随 `-http`，80/443 拒绝）时先 `net.Listen` 绑定新端口，成功才落库并原子热切换监听、失败返回 400 且不落库；响应带 `panel_http_port` = 切换后实际生效端口 |
+| PUT | `/settings` | `{data: {key: value}}` 部分更新（admin）。写 `security.panel_domain` 时支持同次携带证书原子绑定或自动匹配证书中心可用证书并启用 HTTPS；写 `security.panel_http_port`（0 = 跟随 `-http`，80/443 拒绝）时先 `net.Listen` 绑定新端口，成功才落库并原子热切换监听、失败返回 400 且不落库；响应带 `panel_http_port` = 切换后实际生效端口 |
 
 键命名空间（点分）：`appearance.theme_mode`、`appearance.show_tips`、`terminal.theme`、`terminal.default_shell`、`terminal.font_family`、`terminal.font_size`、`terminal.cursor_blink`、`terminal.scrollback`、`navigation.default_host_tab`、`files.default_path`。
 
@@ -401,7 +401,7 @@ Body `{domains: [{domain, cert_id?, https?, force_https?}], mode: local|gateway,
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/system/panel-cert` | 面板证书状态（`ssl_enabled` / `panel_domain` / `strict_domain` / `active` / `source` / `subject` / `issuer` / `dns_names` / `days_left` / `panel_http_port`） |
+| GET | `/system/panel-cert` | 面板证书状态（`ssl_enabled` / `panel_domain` / `strict_domain`（仅 `panel_domain != "" && active` 为 true）/ `ip_access_grace` / `fallback_tls` / `active` / `source` / `subject` / `issuer` / `dns_names` / `days_left` / `panel_http_port`） |
 | POST | `/system/panel-cert/issue` | 启动异步签发 `{mode: domain\|ip, ip?, challenge?}`。202 返回 job |
 | GET | `/system/panel-cert/issue/:job_id` | 签发任务进度 `{status: running\|awaiting_dns\|done\|error, cert_id?, error?, pending_id?, dns_records?}` |
 | POST | `/system/panel-cert/issue/:job_id/confirm` | 手动 DNS-01 任务：管理员添加 TXT 解析后通知 CA 开始验证（异步 202；成功自动绑定面板并启用 HTTPS） |

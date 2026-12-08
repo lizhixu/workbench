@@ -1058,3 +1058,59 @@ func TestRetiredPublicURLPortHandling(t *testing.T) {
 		}
 	}
 }
+
+func TestPanelDomainAtomicCertBindAndResolver(t *testing.T) {
+	s := newTestStore(t)
+
+	// 1. Binding domain + explicit cert_id + ssl_enabled in one atomic write
+	// must preserve the certificate and SSL enabled instead of wiping it.
+	if err := s.SetMany(ScopeSystem, "", map[string]json.RawMessage{
+		"security.panel_domain":      raw(t, "panel.example.com"),
+		"security.panel_ssl_mode":    raw(t, "cert_center"),
+		"security.panel_ssl_cert_id": raw(t, "crt_cf_origin"),
+		"security.panel_ssl_enabled": raw(t, true),
+	}); err != nil {
+		t.Fatalf("atomic bind with explicit cert: %v", err)
+	}
+	got := s.PanelSecurity()
+	if got.PanelDomain != "panel.example.com" || !got.SSLEnabled || got.SSLCertID != "crt_cf_origin" || got.SSLMode != "cert_center" {
+		t.Fatalf("atomic bind state mismatch: %+v", got)
+	}
+
+	// 2. Changing domain without explicit cert invokes PanelCertResolver and
+	// auto-binds the matched cert + enables SSL atomically.
+	resolverCalls := 0
+	s.SetPanelCertResolver(func(domain string) string {
+		resolverCalls++
+		if domain == "auto.example.com" {
+			return "crt_auto_matched"
+		}
+		return ""
+	})
+	if err := s.SetMany(ScopeSystem, "", map[string]json.RawMessage{
+		"security.panel_domain": raw(t, "auto.example.com"),
+	}); err != nil {
+		t.Fatalf("bind with resolver: %v", err)
+	}
+	if resolverCalls != 1 {
+		t.Fatalf("resolverCalls = %d, want 1", resolverCalls)
+	}
+	got = s.PanelSecurity()
+	if got.PanelDomain != "auto.example.com" || !got.SSLEnabled || got.SSLCertID != "crt_auto_matched" || got.ForceHTTPS {
+		t.Fatalf("auto-matched cert state mismatch: %+v", got)
+	}
+
+	// 3. Unbinding clears SSL and does not invoke resolver.
+	if err := s.SetMany(ScopeSystem, "", map[string]json.RawMessage{
+		"security.panel_domain": raw(t, ""),
+	}); err != nil {
+		t.Fatalf("unbind: %v", err)
+	}
+	if resolverCalls != 1 {
+		t.Fatalf("unbind should not call resolver, got %d calls", resolverCalls)
+	}
+	got = s.PanelSecurity()
+	if got.PanelDomain != "" || got.SSLEnabled || got.SSLCertID != "" {
+		t.Fatalf("unbind state mismatch: %+v", got)
+	}
+}

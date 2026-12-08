@@ -173,12 +173,14 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 	r.Use(entryGuard.Middleware())
 
 	// Panel security: strict domain access check and force HTTPS redirection.
+	panelCertProvider := panelsec.NewCertProvider(settingsStore, certHub, nil, log)
 	panelGuard := panelsec.NewGuard(settingsStore, log)
+	panelGuard.SetCertReadyCheck(panelCertProvider.HasActiveCert)
 	r.Use(panelGuard.HTTPSMiddleware(), panelGuard.DomainMiddleware())
 
 	v1 := r.Group("/api/v1")
 	entryGuard.RegisterRoutes(v1)
-	h := &handlers{reg: reg, log: log, sess: sessStore, auth: authStore, metrics: metricsStore, policy: policyStore, audit: auditStore, groups: groupStore, settings: settingsStore, certHub: certHub, panelCert: panelsec.NewPanelCertIssuer(settingsStore, certHub, log), alertMon: alertMon, opGRPCAddr: opGRPCAddr}
+	h := &handlers{reg: reg, log: log, sess: sessStore, auth: authStore, metrics: metricsStore, policy: policyStore, audit: auditStore, groups: groupStore, settings: settingsStore, certHub: certHub, panelCert: panelsec.NewPanelCertIssuer(settingsStore, certHub, log), panelCertProvider: panelCertProvider, alertMon: alertMon, opGRPCAddr: opGRPCAddr}
 
 	// ---- Public routes (no auth) ----
 	// Auth login.
@@ -744,9 +746,10 @@ type handlers struct {
 	audit     *audit.Store
 	groups    *groups.Store
 	settings  *settings.Store
-	certHub   *cert.Hub
-	panelCert *panelsec.PanelCertIssuer
-	alertMon  *alert.Monitor
+	certHub           *cert.Hub
+	panelCert         *panelsec.PanelCertIssuer
+	panelCertProvider *panelsec.CertProvider
+	alertMon          *alert.Monitor
 	// opGRPCAddr is the -opgrpc listen address ("" = operator tunnel data
 	// plane disabled); used by /tunnels/client-info to advertise the endpoint.
 	opGRPCAddr string
@@ -847,18 +850,26 @@ func (h *handlers) getPanelCertStatus(c *gin.Context) {
 		"ssl_mode":     sec.SSLMode,
 		"ssl_cert_id":  sec.SSLCertID,
 		"panel_domain": sec.PanelDomain,
-		// 绑定域名即自动启用严格域名限制（仅允许该域名与回环地址访问）。
-		"strict_domain": sec.PanelDomain != "",
-		"force_https":   sec.ForceHTTPS,
-		"public_url":    publicBase,
-		"active":        false,
+		// 仅当绑定域名且已有生效正式证书时，严格域名限制才拦截直连 IP；
+		// 尚未配置证书时处于防锁死宽限态（ip_access_grace=true）。
+		"strict_domain":   false,
+		"ip_access_grace": false,
+		"fallback_tls":    true,
+		"force_https":     sec.ForceHTTPS,
+		"public_url":      publicBase,
+		"active":          false,
 		// The panel serves only on its primary port; the UI builds the panel
 		// address as scheme://domain:<primary port> from this.
 		"panel_http_port": h.settings.PrimaryPort(),
 	}
+	active := false
 	if h.certHub != nil || sec.SSLMode == "custom" {
-		cp := panelsec.NewCertProvider(h.settings, h.certHub, nil, h.log)
+		cp := h.panelCertProvider
+		if cp == nil {
+			cp = panelsec.NewCertProvider(h.settings, h.certHub, nil, h.log)
+		}
 		if summary, err := cp.InspectActiveCert(); err == nil && summary != nil {
+			active = summary.Valid
 			res["active"] = summary.Valid
 			if sec.SSLMode == "custom" {
 				res["source"] = "自定义上传"
@@ -874,6 +885,9 @@ func (h *handlers) getPanelCertStatus(c *gin.Context) {
 			res["error"] = err.Error()
 		}
 	}
+	res["strict_domain"] = sec.PanelDomain != "" && active
+	res["ip_access_grace"] = sec.PanelDomain != "" && !active
+	res["fallback_tls"] = !active
 	c.JSON(http.StatusOK, res)
 }
 

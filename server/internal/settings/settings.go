@@ -491,7 +491,14 @@ type Store struct {
 	// security layer. Nil when not wired (tests, reset tools); BaseURL
 	// then falls back to the setting-only rule.
 	servingProvider func() ServingState
+	// panelCertResolver, when set, looks up an already-usable certificate ID in
+	// the Certificate Center covering a newly bound panel domain so binding
+	// enables HTTPS atomically instead of locking out HTTPS-only ports.
+	panelCertResolver PanelCertResolver
 }
+
+// PanelCertResolver resolves an existing usable certificate ID for a domain.
+type PanelCertResolver func(domain string) (certID string)
 
 // NewStore loads settings from disk, migrating the legacy term_prefs.json on
 // first run.
@@ -879,6 +886,21 @@ func (s *Store) SetServingStateProvider(fn func() ServingState) {
 	s.mu.Unlock()
 }
 
+// SetPanelCertResolver registers a lookup hook used when binding or changing
+// security.panel_domain to automatically attach a usable covering certificate
+// from the Certificate Center.
+func (s *Store) SetPanelCertResolver(fn PanelCertResolver) {
+	s.mu.Lock()
+	s.panelCertResolver = fn
+	s.mu.Unlock()
+}
+
+func (s *Store) getPanelCertResolver() PanelCertResolver {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.panelCertResolver
+}
+
 func (s *Store) servingStateProvider() func() ServingState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -892,8 +914,25 @@ func (s *Store) servingStateProvider() func() ServingState {
 // succeeds, so a disk failure leaves the previous in-memory document — and
 // therefore every subsequent read — untouched.
 func (s *Store) SetMany(scope Scope, username string, items map[string]json.RawMessage) error {
+	// Resolve any matching Certificate Center record BEFORE acquiring s.mu so
+	// Store.mu is never held while calling into cert.Hub.
+	var autoCertID string
+	if scope == ScopeSystem {
+		if rawDom, hasDom := items["security.panel_domain"]; hasDom && !itemsHaveExplicitCert(items) {
+			var candDomain string
+			if json.Unmarshal(rawDom, &candDomain) == nil {
+				candDomain = strings.TrimSpace(candDomain)
+				if candDomain != "" {
+					if resolver := s.getPanelCertResolver(); resolver != nil {
+						autoCertID = strings.TrimSpace(resolver(candDomain))
+					}
+				}
+			}
+		}
+	}
+
 	s.mu.Lock()
-	hook, err := s.setManyLocked(scope, username, items)
+	hook, err := s.setManyLocked(scope, username, items, autoCertID)
 	s.mu.Unlock()
 	if err != nil {
 		return err
@@ -904,7 +943,7 @@ func (s *Store) SetMany(scope Scope, username string, items map[string]json.RawM
 	return nil
 }
 
-func (s *Store) setManyLocked(scope Scope, username string, items map[string]json.RawMessage) (func(), error) {
+func (s *Store) setManyLocked(scope Scope, username string, items map[string]json.RawMessage, autoCertID string) (func(), error) {
 	normed := make(map[string]json.RawMessage, len(items))
 	for key, raw := range items {
 		def, ok := defByKey[key]
@@ -928,11 +967,12 @@ func (s *Store) setManyLocked(scope Scope, username string, items map[string]jso
 	domainChanged := false
 	var prevDomain, nextDomain string
 	if scope == ScopeSystem {
-		if changed, oldDomain, newDomain := s.resetPanelCertOnDomainChange(normed); changed {
+		if changed, oldDomain, newDomain := s.resetPanelCertOnDomainChange(normed, autoCertID); changed {
 			domainChanged = true
 			prevDomain, nextDomain = oldDomain, newDomain
-			s.log.Info("panel domain changed; panel certificate binding cleared and HTTPS disabled",
-				"domain", string(normed["security.panel_domain"]))
+			s.log.Info("panel domain changed; panel certificate state reconciled",
+				"domain", string(normed["security.panel_domain"]),
+				"auto_cert_id", autoCertID)
 		}
 	}
 	// A panel port change must be proven bindable before it is persisted:
@@ -1027,12 +1067,33 @@ func (s *Store) setManyLocked(scope Scope, username string, items map[string]jso
 	}, nil
 }
 
+func decodeNonEmptyJSONString(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var v string
+	if json.Unmarshal(raw, &v) != nil {
+		return ""
+	}
+	return strings.TrimSpace(v)
+}
+
+func itemsHaveExplicitCert(items map[string]json.RawMessage) bool {
+	if decodeNonEmptyJSONString(items["security.panel_ssl_cert_id"]) != "" {
+		return true
+	}
+	return decodeNonEmptyJSONString(items["security.panel_ssl_cert_pem"]) != "" &&
+		decodeNonEmptyJSONString(items["security.panel_ssl_key_pem"]) != ""
+}
+
 // resetPanelCertOnDomainChange inspects a system-scope write: if it changes
-// security.panel_domain (including unbinding), it overwrites the SSL keys in
-// place so the same atomic write also clears the certificate binding, disables
-// panel SSL and force-HTTPS, and drops custom PEMs. Returns whether the reset
-// fired, plus the previous and next domain values for the post-commit hook.
-func (s *Store) resetPanelCertOnDomainChange(normed map[string]json.RawMessage) (bool, string, string) {
+// security.panel_domain (including unbinding), it reconciles SSL keys in place:
+//   - If the same write supplies an explicit certificate (cert_id or custom PEM),
+//     preserve it and only normalize unused mode fields.
+//   - Else if autoCertID is non-empty for the new domain, bind it and enable SSL.
+//   - Otherwise (unbinding or no cert available), clear the certificate binding,
+//     disable panel SSL and force-HTTPS, and drop custom PEMs.
+func (s *Store) resetPanelCertOnDomainChange(normed map[string]json.RawMessage, autoCertID string) (bool, string, string) {
 	rawNew, ok := normed["security.panel_domain"]
 	if !ok {
 		return false, "", ""
@@ -1041,13 +1102,45 @@ func (s *Store) resetPanelCertOnDomainChange(normed map[string]json.RawMessage) 
 	if json.Unmarshal(rawNew, &next) != nil {
 		return false, "", ""
 	}
+	next = strings.TrimSpace(next)
 	var prev string
 	if oldRaw, ok := s.system["security.panel_domain"]; ok {
 		_ = json.Unmarshal(oldRaw, &prev)
 	}
-	if strings.EqualFold(strings.TrimSpace(next), strings.TrimSpace(prev)) {
+	if strings.EqualFold(next, strings.TrimSpace(prev)) {
 		return false, "", ""
 	}
+
+	if next != "" && itemsHaveExplicitCert(normed) {
+		if decodeNonEmptyJSONString(normed["security.panel_ssl_cert_id"]) != "" {
+			if _, hasMode := normed["security.panel_ssl_mode"]; !hasMode {
+				normed["security.panel_ssl_mode"] = json.RawMessage(`"cert_center"`)
+			}
+			normed["security.panel_ssl_cert_pem"] = json.RawMessage(`""`)
+			normed["security.panel_ssl_key_pem"] = json.RawMessage(`""`)
+		} else {
+			if _, hasMode := normed["security.panel_ssl_mode"]; !hasMode {
+				normed["security.panel_ssl_mode"] = json.RawMessage(`"custom"`)
+			}
+			normed["security.panel_ssl_cert_id"] = json.RawMessage(`""`)
+		}
+		if _, hasForce := normed["security.panel_force_https"]; !hasForce {
+			normed["security.panel_force_https"] = json.RawMessage("false")
+		}
+		return true, prev, next
+	}
+
+	if next != "" && autoCertID != "" {
+		encodedID, _ := json.Marshal(autoCertID)
+		normed["security.panel_ssl_enabled"] = json.RawMessage("true")
+		normed["security.panel_force_https"] = json.RawMessage("false")
+		normed["security.panel_ssl_mode"] = json.RawMessage(`"cert_center"`)
+		normed["security.panel_ssl_cert_id"] = encodedID
+		normed["security.panel_ssl_cert_pem"] = json.RawMessage(`""`)
+		normed["security.panel_ssl_key_pem"] = json.RawMessage(`""`)
+		return true, prev, next
+	}
+
 	normed["security.panel_ssl_enabled"] = json.RawMessage("false")
 	normed["security.panel_force_https"] = json.RawMessage("false")
 	normed["security.panel_ssl_mode"] = json.RawMessage(`"cert_center"`)

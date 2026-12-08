@@ -80,8 +80,9 @@ func TestDomainMiddleware(t *testing.T) {
 	r.Use(guard.DomainMiddleware())
 	r.GET("/test", func(c *gin.Context) { c.String(http.StatusOK, "ok") })
 	r.GET("/api/v1/hosts/enroll", func(c *gin.Context) { c.String(http.StatusOK, "enroll-ok") })
+	r.GET("/api/v1/system/panel-cert/issue/:job_id", func(c *gin.Context) { c.String(http.StatusOK, "job-ok") })
 
-	// When strict domain is disabled:
+	// When no domain is bound:
 	req := httptest.NewRequest("GET", "/test", nil)
 	req.Host = "192.168.1.100:18789"
 	w := httptest.NewRecorder()
@@ -90,11 +91,36 @@ func TestDomainMiddleware(t *testing.T) {
 		t.Fatalf("disabled: got status %d, want 200", w.Code)
 	}
 
-	// Bind a domain: strict domain check is now automatic (no separate switch)
+	// Bind a domain WITHOUT an active certificate: grace mode keeps literal IP
+	// access open so 8443/CF setups are never locked out, while still blocking
+	// unrelated domain names.
 	if err := st.SetMany(settings.ScopeSystem, "", map[string]json.RawMessage{
 		"security.panel_domain": rawJSON(t, "panel.example.com"),
 	}); err != nil {
 		t.Fatalf("SetMany: %v", err)
+	}
+
+	req = httptest.NewRequest("GET", "/test", nil)
+	req.Host = "1.2.3.4:8443"
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("direct IP in grace mode (no cert): got status %d, want 200", w.Code)
+	}
+
+	req = httptest.NewRequest("GET", "/test", nil)
+	req.Host = "other.example.com:8443"
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("unauthorized domain in grace mode: got status %d, want 403", w.Code)
+	}
+
+	// Enable SSL (cert active): strict IP blocking engages.
+	if err := st.SetMany(settings.ScopeSystem, "", map[string]json.RawMessage{
+		"security.panel_ssl_enabled": rawJSON(t, true),
+	}); err != nil {
+		t.Fatalf("SetMany ssl: %v", err)
 	}
 
 	// 1. Direct IP access -> 403 Forbidden
@@ -133,6 +159,16 @@ func TestDomainMiddleware(t *testing.T) {
 		t.Fatalf("exempt path on direct IP: got status %d, want 200", w.Code)
 	}
 
+	// 4b. Panel cert issuance poll stays exempt on direct IP so an in-flight
+	// issuance from grace mode receives its final done status cleanly.
+	req = httptest.NewRequest("GET", "/api/v1/system/panel-cert/issue/piss_123", nil)
+	req.Host = "1.2.3.4:8443"
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("panel-cert poll on direct IP: got status %d, want 200", w.Code)
+	}
+
 	// 5. Bracketed IPv6 loopback without port -> 200 OK (maintenance exception)
 	for _, h := range []string{"[::1]", "[::1]:18789", "localhost", "localhost:18789"} {
 		req = httptest.NewRequest("GET", "/test", nil)
@@ -142,6 +178,17 @@ func TestDomainMiddleware(t *testing.T) {
 		if w.Code != http.StatusOK {
 			t.Fatalf("loopback host %q: got status %d, want 200", h, w.Code)
 		}
+	}
+
+	// 6. With certReady check reporting false even when SSLEnabled is true
+	// (e.g. cert missing/expired), grace mode keeps IP access open.
+	guard.SetCertReadyCheck(func() bool { return false })
+	req = httptest.NewRequest("GET", "/test", nil)
+	req.Host = "1.2.3.4:8443"
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("direct IP when certReady=false: got status %d, want 200", w.Code)
 	}
 }
 
@@ -388,4 +435,98 @@ func TestDynamicListenerAcceptsPlaintextAndTLS(t *testing.T) {
 		t.Fatalf("tls resp = %q, want SECURE_PONG", string(tlsResp))
 	}
 	<-tlsDone
+}
+
+func TestDynamicListenerFallbackSelfSignedWhenSSLDisabled(t *testing.T) {
+	st := newTestSettings(t)
+	if err := st.SetMany(settings.ScopeSystem, "", map[string]json.RawMessage{
+		"security.panel_domain": rawJSON(t, "panel.example.com"),
+	}); err != nil {
+		t.Fatalf("SetMany: %v", err)
+	}
+
+	cp := NewCertProvider(st, nil, nil, nil)
+	if cp.HasActiveCert() {
+		t.Fatal("HasActiveCert must be false when SSL is disabled")
+	}
+	if sum, err := cp.InspectActiveCert(); err != nil || sum != nil {
+		t.Fatalf("InspectActiveCert = (%v, %v), want (nil, nil)", sum, err)
+	}
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer l.Close()
+
+	dynListener := NewDynamicListener(l, &tls.Config{GetCertificate: cp.GetCertificate}, st, nil)
+
+	// Plaintext HTTP still works.
+	plainDone := make(chan struct{})
+	go func() {
+		defer close(plainDone)
+		conn, err := dynListener.Accept()
+		if err != nil {
+			t.Errorf("Accept plain: %v", err)
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 4)
+		_, _ = io.ReadFull(conn, buf)
+		_, _ = conn.Write([]byte("PONG"))
+	}()
+	c1, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatalf("Dial plain: %v", err)
+	}
+	_, _ = c1.Write([]byte("PING"))
+	r1 := make([]byte, 4)
+	_, _ = io.ReadFull(c1, r1)
+	c1.Close()
+	if string(r1) != "PONG" {
+		t.Fatalf("plain resp = %q, want PONG", string(r1))
+	}
+	<-plainDone
+
+	// TLS handshake also works via ephemeral self-signed fallback (CF Full compat).
+	tlsDone := make(chan struct{})
+	go func() {
+		defer close(tlsDone)
+		conn, err := dynListener.Accept()
+		if err != nil {
+			t.Errorf("Accept tls: %v", err)
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 4)
+		_, _ = io.ReadFull(conn, buf)
+		_, _ = conn.Write([]byte("TLOK"))
+	}()
+	c2, err := tls.Dial("tcp", l.Addr().String(), &tls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         "panel.example.com",
+	})
+	if err != nil {
+		t.Fatalf("TLS Dial fallback: %v", err)
+	}
+	state := c2.ConnectionState()
+	if len(state.PeerCertificates) == 0 {
+		t.Fatal("expected ephemeral self-signed peer certificate")
+	}
+	if err := state.PeerCertificates[0].VerifyHostname("panel.example.com"); err != nil {
+		t.Errorf("ephemeral cert should cover bound domain: %v", err)
+	}
+	_, _ = c2.Write([]byte("PING"))
+	r2 := make([]byte, 4)
+	_, _ = io.ReadFull(c2, r2)
+	c2.Close()
+	if string(r2) != "TLOK" {
+		t.Fatalf("tls resp = %q, want TLOK", string(r2))
+	}
+	<-tlsDone
+
+	// Formal cert status remains inactive.
+	if cp.HasActiveCert() {
+		t.Fatal("HasActiveCert must remain false after serving self-signed fallback")
+	}
 }

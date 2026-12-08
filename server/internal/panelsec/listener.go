@@ -53,15 +53,12 @@ func (l *DynamicListener) Accept() (net.Conn, error) {
 			return nil, err
 		}
 
-		sslActive := false
-		if l.settings != nil {
-			sslActive = l.settings.PanelSecurity().SSLEnabled
-		}
-		if !sslActive && l.tlsConfig != nil && len(l.tlsConfig.Certificates) > 0 {
-			sslActive = true
-		}
-
-		if !sslActive {
+		// Always sniff the first byte when tlsConfig is available so HTTPS
+		// connections (e.g. Cloudflare Full mode on port 8443 before a formal
+		// cert is configured) receive a TLS handshake instead of failing with
+		// HTTP 525. Plaintext HTTP requests do not start with 0x16 and pass
+		// through unchanged.
+		if l.tlsConfig == nil {
 			return rawConn, nil
 		}
 

@@ -27,6 +27,7 @@ import {
 import { useWorkspaceStore } from '../../stores/workspace'
 import AppAiAssistant from '../../components/apps/AppAiAssistant.vue'
 import AppTopologyPreview from '../../components/apps/AppTopologyPreview.vue'
+import CodeEditor from '../../components/common/CodeEditor.vue'
 import CertLogModal from '../../components/cert/CertLogModal.vue'
 import { useCertIssuance } from '../../composables/useCertIssuance'
 import type { AppFormDraft, AppFormSnapshot } from '../../api/ai'
@@ -2048,13 +2049,9 @@ onMounted(loadData)
                   <NButton size="tiny" secondary @click="form.compose_content = defaultComposeTemplate">Web + Redis</NButton>
                   <NButton size="tiny" secondary @click="form.compose_content = wordpressTemplate">WordPress + MySQL</NButton>
                 </NSpace>
-                <NInput
-                  v-model:value="form.compose_content"
-                  type="textarea"
-                  :rows="12"
-                  placeholder="services:&#10;  app:&#10;    image: ...&#10;    ports:&#10;      - '8080:80'"
-                  style="font-family: 'JetBrains Mono', Consolas, monospace; font-size: 12px"
-                />
+                <div class="compose-editor-wrap">
+                  <CodeEditor v-model="form.compose_content" filename="compose.yaml" />
+                </div>
               </NSpace>
             </NFormItem>
           </template>
@@ -2763,6 +2760,11 @@ onMounted(loadData)
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+
+.compose-editor-wrap {
+  height: 320px;
+  min-height: 240px;
 }
 
 .create-header {

@@ -58,6 +58,7 @@ import OpsTunnelModal from '../../components/tunnels/OpsTunnelModal.vue'
 import AppMigrateModal from '../../components/apps/AppMigrateModal.vue'
 import AppRuntimeLogs from '../../components/apps/AppRuntimeLogs.vue'
 import TerminalPane from '../../components/host/TerminalPane.vue'
+import CodeEditor from '../../components/common/CodeEditor.vue'
 import CertLogModal from '../../components/cert/CertLogModal.vue'
 import { useCertIssuance } from '../../composables/useCertIssuance'
 
@@ -5065,12 +5066,14 @@ onUnmounted(() => {
             <NAlert type="info" :show-icon="true" style="margin-bottom: 12px">
               当前应用为 Docker Compose 复合微服务栈。您可直接在此修改 YAML 编排内容，保存后系统会自动在目标主机更新配置并重新发布。
             </NAlert>
-            <NInput
-              v-model:value="composeEditContent"
-              type="textarea"
-              :rows="16"
-              style="font-family: 'JetBrains Mono', Consolas, monospace; font-size: 12px"
-            />
+            <div class="compose-editor-wrap">
+              <CodeEditor
+                v-model="composeEditContent"
+                filename="compose.yaml"
+                :readonly="!canWrite"
+                @save="saveAndRedeployCompose"
+              />
+            </div>
             <NSpace style="margin-top: 12px" justify="end">
               <NButton type="primary" :loading="savingCompose || deploying" @click="saveAndRedeployCompose">
                 保存并重新部署
@@ -5881,6 +5884,11 @@ onUnmounted(() => {
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 10px 2px 0 0;
+}
+
+.compose-editor-wrap {
+  height: min(60vh, 520px);
+  min-height: 300px;
 }
 
 /* 运行日志页签：滚动只由 AppRuntimeLogs 内部的 .log-box 承担，

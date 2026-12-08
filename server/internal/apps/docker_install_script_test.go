@@ -72,20 +72,20 @@ func TestDockerInstallScriptAutoByRegion(t *testing.T) {
 // (overseas region, SAR, empty geo lookup) is not.
 func TestDockerInstallRegionOf(t *testing.T) {
 	cases := map[string]dockerInstallRegion{
-		"浙江省-杭州市":       dockerInstallRegionCN,
-		"浙江 杭州":         dockerInstallRegionCN,
+		"浙江省-杭州市":        dockerInstallRegionCN,
+		"浙江 杭州":          dockerInstallRegionCN,
 		"Zhejiang-杭州":    dockerInstallRegionCN,
 		"Inner Mongolia": dockerInstallRegionCN,
-		"广东省深圳市":        dockerInstallRegionCN,
-		"中国":            dockerInstallRegionCN,
-		"中国大陆":          dockerInstallRegionCN,
-		"Tokyo":         dockerInstallRegionIntl,
-		"东京":            dockerInstallRegionIntl,
-		"Singapore":     dockerInstallRegionIntl,
-		"香港":            dockerInstallRegionIntl,
-		"中国香港":          dockerInstallRegionIntl,
-		"":              dockerInstallRegionUnknown,
-		"   ":           dockerInstallRegionUnknown,
+		"广东省深圳市":         dockerInstallRegionCN,
+		"中国":             dockerInstallRegionCN,
+		"中国大陆":           dockerInstallRegionCN,
+		"Tokyo":          dockerInstallRegionIntl,
+		"东京":             dockerInstallRegionIntl,
+		"Singapore":      dockerInstallRegionIntl,
+		"香港":             dockerInstallRegionIntl,
+		"中国香港":           dockerInstallRegionIntl,
+		"":               dockerInstallRegionUnknown,
+		"   ":            dockerInstallRegionUnknown,
 	}
 	for location, want := range cases {
 		if got := dockerInstallRegionOf(location); got != want {
@@ -148,5 +148,40 @@ func TestDockerInstallScriptSupportsAlinux3(t *testing.T) {
 	}
 	if !strings.Contains(dockerInstallScript, `s/\$releasever/8/g`) {
 		t.Error("install_rpm must pin $releasever to 8 in docker-ce.repo on Alibaba Cloud Linux 3")
+	}
+}
+
+// A host whose dpkg frontend lock is held by another apt/dpkg process (a
+// boot-time unattended-upgrades run, a manual upgrade) used to fail every
+// mirror with the same "Could not get lock" error: three mirrors x two package
+// sets = six identical failures, then the official fallback died the same way.
+// The installer must wait for the lock, and when it truly stays busy stop the
+// mirror loop instead of repeating the error and tear down its own repo file.
+func TestDockerInstallScriptWaitsForDpkgLock(t *testing.T) {
+	for _, want := range []string{
+		// apt waits instead of dying on the lock.
+		"DPkg::Lock::Timeout=120",
+		// Lock errors are recognised, not just echoed.
+		"Could not get lock",
+		// No remaining path is worth trying while the lock is held.
+		`[ "$_rc" -eq 2 ] && lock_busy=1`,
+		"Another apt/dpkg process holds the dpkg frontend lock",
+		"while fuser /var/lib/dpkg/lock-frontend",
+	} {
+		if !strings.Contains(dockerInstallScript, want) {
+			t.Errorf("install script missing %q", want)
+		}
+	}
+	// A lock hit must abort the mirror loop before trying the next mirror:
+	// the per-mirror failure text has to come after the rc=2 branch.
+	lockBranch := strings.Index(dockerInstallScript, `if [ "$_rc" -eq 2 ]; then`)
+	nextMirror := strings.Index(dockerInstallScript, "mirror failed, trying the next one")
+	if lockBranch < 0 || nextMirror < 0 || lockBranch > nextMirror {
+		t.Error("dpkg-lock branch must precede the next-mirror retry inside the mirror loop")
+	}
+	// Downloads retry transient resets rather than failing the whole path on
+	// one curl 35.
+	if !strings.Contains(dockerInstallScript, "--retry 2") {
+		t.Error("fetch must retry transient connection resets")
 	}
 }

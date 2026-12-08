@@ -154,15 +154,44 @@ fi
 log() { echo "[watchman] $*"; }
 
 # fetch URL OUTFILE — curl first, wget fallback (minimal images often lack curl).
+# Transient TLS resets (curl 35 "Recv failure: Connection reset by peer") are
+# common on filtered links; retry a couple of times before declaring the URL
+# unreachable, otherwise a single reset costs us the whole mirror/official path.
 fetch() {
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 8 --max-time 30 "$1" -o "$2"
+        curl -fsSL --connect-timeout 8 --max-time 30 --retry 2 --retry-delay 1 "$1" -o "$2"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -T 30 -O "$2" "$1"
+        wget -q -T 30 -t 2 -O "$2" "$1"
     else
         log "neither curl nor wget is available"
         return 1
     fi
+}
+
+# Another apt/dpkg process (unattended-upgrades, a manual upgrade, a distro
+# installer) holds the dpkg frontend lock right after boot. Report it in the
+# operator's terms and hand over the exact wait command instead of echoing
+# apt's raw error once per mirror.
+apt_lock_hint() {
+    _pids=""
+    if command -v fuser >/dev/null 2>&1; then
+        _pids="$(fuser /var/lib/dpkg/lock-frontend 2>/dev/null | tr -s ' ' ' ')"
+    fi
+    if [ -n "$_pids" ]; then
+        log "the dpkg frontend lock is held by pid(s):$_pids"
+    fi
+    log "wait for it to finish, then retry:"
+    log "  while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do sleep 2; done"
+}
+
+APT_LOCK_FILE=/tmp/watchman-apt.log
+
+# apt_try LOGFILE ARGS... — apt-get that waits for the dpkg lock instead of
+# dying on it. A fresh host routinely has an unattended-upgrades run in flight;
+# failing instantly turned one busy host into "all three mirrors failed".
+apt_try() {
+    _log="$1"; shift
+    apt-get -o DPkg::Lock::Timeout=120 "$@" >"$_log" 2>&1
 }
 
 # Start the daemon and enable it at boot; best effort on both init systems.
@@ -221,15 +250,40 @@ install_apt() {
     export DEBIAN_FRONTEND=noninteractive
     # A broken third-party source elsewhere in sources.list must not abort
     # the whole run; if this repo is unusable the install below fails and the
-    # next mirror is tried.
-    apt-get update -y >/dev/null 2>&1 || true
-    apt-get install -y -o Dpkg::Options::=--force-confold \
-        docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin && return 0
+    # next mirror is tried. A dpkg lock error is different: every mirror would
+    # repeat it verbatim, so stop the loop and tell the operator why.
+    apt_try "$APT_LOCK_FILE" update -y
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+        if grep -qi 'Could not get lock' "$APT_LOCK_FILE" 2>/dev/null; then
+            log "apt-get update could not acquire the dpkg lock"
+            apt_lock_hint
+            return 2
+        fi
+    fi
+    apt_try "$APT_LOCK_FILE" install -y -o Dpkg::Options::=--force-confold \
+        docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+    _rc=$?
+    cat "$APT_LOCK_FILE" 2>/dev/null || true
+    if [ "$_rc" -eq 0 ]; then return 0; fi
+    if grep -qi 'Could not get lock' "$APT_LOCK_FILE" 2>/dev/null; then
+        log "apt-get install could not acquire the dpkg lock"
+        apt_lock_hint
+        return 2
+    fi
     # Older repositories may not carry the buildx/compose plugin packages;
     # retry with the core set so the engine still gets installed.
     log "full package set unavailable, retrying with the core packages"
-    apt-get install -y -o Dpkg::Options::=--force-confold \
-        docker-ce docker-ce-cli containerd.io && return 0
+    apt_try "$APT_LOCK_FILE" install -y -o Dpkg::Options::=--force-confold \
+        docker-ce docker-ce-cli containerd.io
+    _rc=$?
+    cat "$APT_LOCK_FILE" 2>/dev/null || true
+    if [ "$_rc" -eq 0 ]; then return 0; fi
+    if grep -qi 'Could not get lock' "$APT_LOCK_FILE" 2>/dev/null; then
+        log "apt-get install could not acquire the dpkg lock"
+        apt_lock_hint
+        return 2
+    fi
     # Leave no half-configured source behind: a broken docker.list would make
     # every later apt-get update on this host fail too.
     rm -f /etc/apt/sources.list.d/docker.list
@@ -321,9 +375,19 @@ install_from_mirrors() {
     do
         log "trying docker-ce mirror: ${mirror}"
         case "$repo_distro" in
-            ubuntu|debian) install_apt "$mirror" "$repo_distro" && { mirror_ok "$mirror"; return 0; } ;;
-            *) install_rpm "$mirror" "$repo_distro" && { mirror_ok "$mirror"; return 0; } ;;
+            ubuntu|debian) install_apt "$mirror" "$repo_distro"; _rc=$? ;;
+            *) install_rpm "$mirror" "$repo_distro"; _rc=$? ;;
         esac
+        if [ "$_rc" -eq 0 ]; then
+            mirror_ok "$mirror"
+            return 0
+        fi
+        if [ "$_rc" -eq 2 ]; then
+            # Lock contention, not a mirror problem: another mirror cannot
+            # help and neither can the official script (it runs apt too).
+            restore_repo_files
+            return 2
+        fi
         log "mirror failed, trying the next one"
     done
     restore_repo_files
@@ -343,43 +407,58 @@ install_from_official() {
 
 log "starting one-click Docker installation (source: ${DOCKER_INSTALL_SOURCE})"
 installed=0
+lock_busy=0
 case "$DOCKER_INSTALL_SOURCE" in
     official)
         log "using the official convenience script only"
-        install_from_official && installed=1
+        install_from_official; _rc=$?
+        [ "$_rc" -eq 0 ] && installed=1
         ;;
     mirror)
         log "using the domestic docker-ce mirrors only"
-        install_from_mirrors && installed=1
+        install_from_mirrors; _rc=$?
+        [ "$_rc" -eq 0 ] && installed=1
+        [ "$_rc" -eq 2 ] && lock_busy=1
         ;;
     *)
         # auto: dispatch on where this host actually is, so neither side pays
         # the other path's timeouts. Unknown region keeps the historic
-        # mirrors-then-official order.
+        # mirrors-then-official order. A dpkg-lock hit (rc=2) skips every
+        # remaining path: the official script runs apt as well.
         case "$DOCKER_INSTALL_REGION" in
             cn)
                 log "auto: mainland-China host, using the domestic docker-ce mirrors"
-                install_from_mirrors && installed=1
-                if [ "$installed" != "1" ]; then
+                install_from_mirrors; _rc=$?
+                [ "$_rc" -eq 0 ] && installed=1
+                if [ "$_rc" -eq 2 ]; then
+                    lock_busy=1
+                elif [ "$installed" != "1" ]; then
                     log "the domestic mirrors failed, falling back to the official script"
-                    install_from_official && installed=1
+                    install_from_official; _rc=$?
+                    [ "$_rc" -eq 0 ] && installed=1
                 fi
                 ;;
             intl)
                 log "auto: overseas host, using the official convenience script"
-                install_from_official && installed=1
+                install_from_official; _rc=$?
+                [ "$_rc" -eq 0 ] && installed=1
                 if [ "$installed" != "1" ]; then
                     log "the official script failed, falling back to the domestic mirrors"
-                    install_from_mirrors && installed=1
+                    install_from_mirrors; _rc=$?
+                    [ "$_rc" -eq 0 ] && installed=1
+                    [ "$_rc" -eq 2 ] && lock_busy=1
                 fi
                 ;;
             *)
                 log "auto: host region unknown, trying the domestic mirrors first"
-                if install_from_mirrors; then
-                    installed=1
-                else
+                install_from_mirrors; _rc=$?
+                [ "$_rc" -eq 0 ] && installed=1
+                if [ "$_rc" -eq 2 ]; then
+                    lock_busy=1
+                elif [ "$installed" != "1" ]; then
                     log "all domestic mirrors were unusable, falling back to the official script"
-                    install_from_official && installed=1
+                    install_from_official; _rc=$?
+                    [ "$_rc" -eq 0 ] && installed=1
                 fi
                 ;;
         esac
@@ -388,6 +467,12 @@ esac
 
 if [ "$installed" != "1" ]; then
     log "ERROR: Docker could not be installed."
+    if [ "$lock_busy" = "1" ]; then
+        log "Another apt/dpkg process holds the dpkg frontend lock, so no mirror or official script could install packages."
+        log "Wait for it to finish, then retry the one-click install:"
+        log "  while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do sleep 2; done"
+        exit 1
+    fi
     case "$DOCKER_INSTALL_SOURCE" in
         official)
             log "get.docker.com was unreachable from this host. Check DNS/proxy, or retry with the domestic mirror source."

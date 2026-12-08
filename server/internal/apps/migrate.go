@@ -973,6 +973,9 @@ func (e *Engine) deployOnTargetHost(ctx context.Context, hub *rpc.Hub, app *Appl
 			return fmt.Errorf("写入 Compose 配置失败: %v", firstErr(err, res))
 		}
 		upCmd := fmt.Sprintf("docker compose -f %s -p %s up -d --remove-orphans", shellQuote(composePath), shellQuote("watchman-"+app.ID))
+		if err := e.ensureExternalNetworks(ctx, hub, app.ComposeContent, "mig-compose-net-"+randomToken(4), logBuf); err != nil {
+			return err
+		}
 		logBuf.WriteString("$ " + upCmd + "\n")
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1053,6 +1056,9 @@ func (e *Engine) deployOnTargetHost(ctx context.Context, hub *rpc.Hub, app *Appl
 
 	if app.BuildType == "compose" {
 		workDir, composeFile := gitComposeLocation(repoDir, app)
+		if err := e.ensureExternalNetworksFromFile(ctx, hub, workDir, composeFile, "mig-compose-net-"+randomToken(4), logBuf); err != nil {
+			return err
+		}
 		upCmd := fmt.Sprintf("docker compose -f %s -p %s up -d --build --remove-orphans",
 			shellQuote(composeFile), shellQuote("watchman-"+app.ID))
 		logBuf.WriteString(fmt.Sprintf("$ (cd %s && %s)\n", workDir, upCmd))

@@ -2340,6 +2340,31 @@ func (h *handlers) dockerGetMirrors(c *gin.Context) {
 	}
 }
 
+// buildWindowsDockerMirrorsScript builds a PowerShell 5.1+ compatible script
+// that updates %ProgramData%\Docker\config\daemon.json without UTF-8 BOM.
+func buildWindowsDockerMirrorsScript(mirrorsJSON string) string {
+	escaped := strings.ReplaceAll(mirrorsJSON, "'", "''")
+	return fmt.Sprintf(`$cfgPath = "$env:ProgramData\Docker\config\daemon.json"
+$dir = Split-Path $cfgPath
+if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+$cfg = New-Object PSObject
+if (Test-Path $cfgPath) {
+    try {
+        $raw = Get-Content $cfgPath -Raw
+        if ($raw) {
+            $parsed = $raw | ConvertFrom-Json
+            if ($parsed -is [PSCustomObject]) { $cfg = $parsed }
+        }
+    } catch {}
+}
+$m = @('%s' | ConvertFrom-Json)
+$cfg | Add-Member -MemberType NoteProperty -Name "registry-mirrors" -Value $m -Force
+$json = $cfg | ConvertTo-Json -Depth 10
+[System.IO.File]::WriteAllText($cfgPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+Restart-Service docker -ErrorAction SilentlyContinue
+`, escaped)
+}
+
 // dockerSetMirrors updates the Docker daemon registry-mirrors configuration on the agent and reloads Docker.
 func (h *handlers) dockerSetMirrors(c *gin.Context) {
 	hostID := c.Param("id")
@@ -2372,18 +2397,7 @@ func (h *handlers) dockerSetMirrors(c *gin.Context) {
 	var cmd, shell string
 	if isWindows {
 		shell = "powershell"
-		cmd = fmt.Sprintf(`$cfgPath = "$env:ProgramData\Docker\config\daemon.json"
-$dir = Split-Path $cfgPath
-if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-$cfg = @{}
-if (Test-Path $cfgPath) {
-    try { $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json -AsHashtable } catch { $cfg = @{} }
-}
-$m = '%s' | ConvertFrom-Json
-$cfg["registry-mirrors"] = $m
-$cfg | ConvertTo-Json -Depth 10 | Set-Content $cfgPath -Encoding UTF8
-Restart-Service docker -ErrorAction SilentlyContinue
-`, string(mirrorsJSON))
+		cmd = buildWindowsDockerMirrorsScript(string(mirrorsJSON))
 	} else {
 		shell = "sh"
 		cmd = fmt.Sprintf(`set -e

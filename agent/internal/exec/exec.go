@@ -298,24 +298,10 @@ func (m *Manager) run(req *agentpb.ExecRequest, entry *runningExec) {
 		shell = defaultShell()
 	}
 
-	var cmd *exec.Cmd
+	name, args := buildShellCommand(runtime.GOOS, shell, req.GetCommand(), req.GetIsScript())
+	cmd := exec.CommandContext(runCtx, name, args...)
 	if req.GetIsScript() {
-		// Run as a script piped to the shell. PowerShell 必须以
-		// `-Command -` 的管道脚本模式启动：裸 `powershell` 接 stdin 会进入
-		// 交互模式，把启动 banner、`PS C:\>` 提示符和每条被回显的命令都写进
-		// stdout（面板侧会把这一段当成命令输出，例如应用状态列曾显示出
-		// PowerShell 版权 banner）；cmd/bash 的 `shell` 本身即读 stdin，无需参数。
-		if runtime.GOOS == "windows" && isPowerShell(shell) {
-			cmd = exec.CommandContext(runCtx, shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-")
-		} else {
-			cmd = exec.CommandContext(runCtx, shell)
-		}
 		cmd.Stdin = bytes.NewReader([]byte(req.GetCommand()))
-	} else {
-		cmd = exec.CommandContext(runCtx, shell, "-c", req.GetCommand())
-		if runtime.GOOS == "windows" && (shell == "cmd" || shell == "cmd.exe") {
-			cmd = exec.CommandContext(runCtx, shell, "/c", req.GetCommand())
-		}
 	}
 
 	// A timeout must kill the whole process tree, not just the shell.
@@ -426,4 +412,36 @@ func isPowerShell(shell string) bool {
 		return true
 	}
 	return false
+}
+
+func isCmdShell(shell string) bool {
+	switch strings.ToLower(filepath.Base(shell)) {
+	case "cmd", "cmd.exe":
+		return true
+	}
+	return false
+}
+
+// buildShellCommand builds the executable and arguments for an exec request.
+// On Windows PowerShell, both script and one-shot commands pass
+// `-NoLogo -NoProfile -NonInteractive` so user profiles never pollute stdout.
+func buildShellCommand(goos, shell, command string, isScript bool) (string, []string) {
+	if goos == "windows" {
+		if isPowerShell(shell) {
+			if isScript {
+				return shell, []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"}
+			}
+			return shell, []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command}
+		}
+		if isCmdShell(shell) {
+			if isScript {
+				return shell, nil
+			}
+			return shell, []string{"/c", command}
+		}
+	}
+	if isScript {
+		return shell, nil
+	}
+	return shell, []string{"-c", command}
 }

@@ -199,8 +199,37 @@ func (m *Manager) scanWindows(req *agentpb.ScanRequest) []Finding {
 	m.sendProgress(req.GetScanId(), 0.1, false, nil, "")
 
 	// Check Windows Firewall status
-	firewallStatus := runBash(3*time.Second, "powershell -Command \"Get-NetFirewallProfile | Select-Object Name,Enabled | Format-Table -HideTableHeaders\"")
-	for _, line := range strings.Split(firewallStatus, "\n") {
+	firewallStatus := runPowerShell(5*time.Second, "Get-NetFirewallProfile | Select-Object Name,Enabled | Format-Table -HideTableHeaders")
+	findings = append(findings, parseWindowsFirewallFindings(firewallStatus)...)
+
+	m.sendProgress(req.GetScanId(), 0.4, false, nil, "")
+
+	// Check for RDP enabled
+	rdpStatus := runPowerShell(5*time.Second, "(Get-ItemProperty -Path 'HKLM:\\System\\CurrentControlSet\\Control\\Terminal Server' -Name fDenyTSConnections -ErrorAction SilentlyContinue).fDenyTSConnections")
+	if f := parseWindowsRDPFinding(rdpStatus); f != nil {
+		findings = append(findings, *f)
+	}
+
+	m.sendProgress(req.GetScanId(), 0.6, false, nil, "")
+
+	// Check Windows Defender
+	defenderStatus := runPowerShell(5*time.Second, "Get-MpComputerStatus -ErrorAction SilentlyContinue | Select-Object -ExpandProperty AMRunningMode")
+	if f := parseWindowsDefenderFinding(defenderStatus); f != nil {
+		findings = append(findings, *f)
+	}
+
+	// Check for recent failed logins (Event Log)
+	failedLogins := runPowerShell(8*time.Second, "@(Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625} -MaxEvents 20 -ErrorAction SilentlyContinue).Count")
+	if f := parseWindowsFailedLoginFinding(failedLogins); f != nil {
+		findings = append(findings, *f)
+	}
+
+	return findings
+}
+
+func parseWindowsFirewallFindings(out string) []Finding {
+	var findings []Finding
+	for _, line := range strings.Split(out, "\n") {
 		lower := strings.ToLower(line)
 		if containsAny(lower, "domain", "public", "private") && strings.Contains(lower, "false") {
 			addIf(&findings, true, "firewall", "high", "Windows 防火墙配置文件未启用",
@@ -208,35 +237,45 @@ func (m *Manager) scanWindows(req *agentpb.ScanRequest) []Finding {
 				"启用防火墙: Netsh advfirewall set allprofiles state on")
 		}
 	}
-
-	m.sendProgress(req.GetScanId(), 0.4, false, nil, "")
-
-	// Check for RDP enabled
-	rdpStatus := runBash(3*time.Second, "powershell -Command \"(Get-ItemProperty -Path 'HKLM:\\System\\CurrentControlSet\\Control\\Terminal Server' -Name fDenyTSConnections).fDenyTSConnections\"")
-	if rdpStatus == "0" {
-		addIf(&findings, true, "rdp", "medium", "RDP 远程桌面已启用",
-			"远程桌面协议(RDP)已启用，确保使用强密码+网络级认证(NLA)。",
-			"确保 NLA 已启用，考虑限制 RDP 可访问的 IP 范围")
-	}
-
-	m.sendProgress(req.GetScanId(), 0.6, false, nil, "")
-
-	// Check Windows Defender
-	defenderStatus := runBash(3*time.Second, "powershell -Command \"Get-MpComputerStatus | Select-Object AMRunningMode | Format-Table -HideTableHeaders\"")
-	if containsAny(defenderStatus, "not running", "disabled") {
-		addIf(&findings, true, "antivirus", "medium", "Windows Defender 未运行",
-			"Windows Defender 防病毒未运行或已禁用。",
-			"启用 Windows Defender: powershell -Command Set-MpPreference -DisableRealtimeMonitoring $false")
-	}
-
-	// Check for recent failed logins (Event Log)
-	failedLogins := runBash(5*time.Second, "powershell -Command \"Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625} -MaxEvents 20 2>$null | Measure-Object | Select-Object -ExpandProperty Count\"")
-	count := parseIntSafe(strings.TrimSpace(failedLogins))
-	if count > 10 {
-		addIf(&findings, true, "login", "medium", "检测到多次登录失败",
-			"最近有 "+itoa(count)+" 次失败的登录尝试（事件ID 4625）。",
-			"检查失败登录的来源IP，考虑启用账户锁定策略")
-	}
-
 	return findings
+}
+
+func parseWindowsRDPFinding(out string) *Finding {
+	if strings.TrimSpace(out) == "0" {
+		return &Finding{
+			Category:   "rdp",
+			Severity:   "medium",
+			Title:      "RDP 远程桌面已启用",
+			Detail:     "远程桌面协议(RDP)已启用，确保使用强密码+网络级认证(NLA)。",
+			Suggestion: "确保 NLA 已启用，考虑限制 RDP 可访问的 IP 范围",
+		}
+	}
+	return nil
+}
+
+func parseWindowsDefenderFinding(out string) *Finding {
+	if containsAny(out, "not running", "disabled") {
+		return &Finding{
+			Category:   "antivirus",
+			Severity:   "medium",
+			Title:      "Windows Defender 未运行",
+			Detail:     "Windows Defender 防病毒未运行或已禁用。",
+			Suggestion: "启用 Windows Defender: powershell -Command Set-MpPreference -DisableRealtimeMonitoring $false",
+		}
+	}
+	return nil
+}
+
+func parseWindowsFailedLoginFinding(out string) *Finding {
+	count := parseIntSafe(strings.TrimSpace(out))
+	if count > 10 {
+		return &Finding{
+			Category:   "login",
+			Severity:   "medium",
+			Title:      "检测到多次登录失败",
+			Detail:     "最近有 " + itoa(count) + " 次失败的登录尝试（事件ID 4625）。",
+			Suggestion: "检查失败登录的来源IP，考虑启用账户锁定策略",
+		}
+	}
+	return nil
 }

@@ -138,6 +138,21 @@ func runBash(timeout time.Duration, script string) string {
 	return strings.TrimSpace(string(out))
 }
 
+// runPowerShell runs a PowerShell snippet on Windows with UTF-8 output and
+// returns trimmed output (empty on timeout).
+func runPowerShell(timeout time.Duration, script string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	wrapped := "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " + script
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", wrapped)
+	cmd.WaitDelay = 2 * time.Second
+	out, err := cmd.CombinedOutput()
+	if err != nil && ctx.Err() == context.DeadlineExceeded {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
 func containsAny(s string, subs ...string) bool {
 	lower := strings.ToLower(s)
 	for _, sub := range subs {

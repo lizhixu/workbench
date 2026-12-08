@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -87,5 +88,30 @@ func TestHandleKeepsDataDir(t *testing.T) {
 
 	if _, err := os.Stat(dir); err != nil {
 		t.Fatalf("data dir should be kept, stat err: %v", err)
+	}
+}
+
+func TestBuildWindowsCleanupBatch(t *testing.T) {
+	b := buildWindowsCleanupBatch(`C:\Program Files\Watchman\watchman-agent.exe`, `C:\ProgramData\Watchman`, true)
+	for _, want := range []string{
+		`del /f /q "C:\Program Files\Watchman\watchman-agent.exe"`,
+		`del /f /q "C:\Program Files\Watchman\watchman-agent.exe.old"`,
+		`del /f /q "C:\Program Files\Watchman\watchman-agent-watchdog.ps1"`,
+		`rmdir /s /q "C:\Program Files\Watchman"`,
+		`rmdir /s /q "C:\ProgramData\Watchman"`,
+	} {
+		if !strings.Contains(b, want) {
+			t.Errorf("batch missing %q:\n%s", want, b)
+		}
+	}
+
+	// Unsafe install/state dir (no "watchman" in path) must never be rmdir'd,
+	// and removeData=false must keep the state dir.
+	unsafe := buildWindowsCleanupBatch(`C:\Temp\agent.exe`, `C:\ProgramData\Watchman`, false)
+	if strings.Contains(unsafe, `rmdir /s /q "C:\Temp"`) {
+		t.Errorf("unsafe install dir must not be rmdir'd: %s", unsafe)
+	}
+	if strings.Contains(unsafe, `rmdir /s /q "C:\ProgramData\Watchman"`) {
+		t.Errorf("removeData=false must not remove state dir: %s", unsafe)
 	}
 }

@@ -146,11 +146,7 @@ type User struct {
 
 func (m *Manager) userList() ([]byte, error) {
 	if runtime.GOOS == "windows" {
-		out, err := exec.Command("net", "user").Output()
-		if err != nil {
-			return nil, err
-		}
-		return json.Marshal(map[string]any{"raw": string(out), "entries": []any{}})
+		return collectWindowsUsers()
 	}
 	var raw []byte
 	out, err := exec.Command("getent", "passwd").Output()
@@ -203,11 +199,7 @@ func parsePasswd(s string) []User {
 
 func (m *Manager) loginHistory() ([]byte, error) {
 	if runtime.GOOS == "windows" {
-		out, err := exec.Command("query", "user").Output()
-		if err != nil {
-			return json.Marshal(map[string]string{"raw": ""})
-		}
-		return json.Marshal(map[string]string{"raw": string(out)})
+		return collectWindowsLogins()
 	}
 	out, err := exec.Command("last", "-F", "-n", "30").Output()
 	if err != nil {

@@ -4,6 +4,7 @@ package exec
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"strconv"
@@ -28,7 +29,10 @@ func killProcessGroup(cmd *exec.Cmd) error {
 	}
 	out, err := exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(cmd.Process.Pid)).CombinedOutput()
 	if err != nil {
-		if bytes.Contains(out, []byte("not found")) {
+		// Exit code 128 means the process is already gone across all Windows
+		// locales (including zh-CN where the message is localized, not "not found").
+		var exitErr *exec.ExitError
+		if (errors.As(err, &exitErr) && exitErr.ExitCode() == 128) || bytes.Contains(bytes.ToLower(out), []byte("not found")) {
 			return os.ErrProcessDone
 		}
 		return err

@@ -3,6 +3,7 @@ package exec
 import (
 	"fmt"
 	"log/slog"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -241,5 +242,68 @@ func TestCancelUnknownExecIsNoop(t *testing.T) {
 	}
 	if m.Cancel(nil) {
 		t.Error("Cancel(nil) = true, want false")
+	}
+}
+
+func TestBuildShellCommand(t *testing.T) {
+	cases := []struct {
+		name     string
+		goos     string
+		shell    string
+		cmd      string
+		isScript bool
+		wantArgs []string
+	}{
+		{
+			name:     "windows powershell inline",
+			goos:     "windows",
+			shell:    "powershell",
+			cmd:      "Get-Date",
+			isScript: false,
+			wantArgs: []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Get-Date"},
+		},
+		{
+			name:     "windows pwsh script",
+			goos:     "windows",
+			shell:    `C:\Program Files\PowerShell\7\pwsh.exe`,
+			cmd:      "echo hi",
+			isScript: true,
+			wantArgs: []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"},
+		},
+		{
+			name:     "windows cmd uppercase path",
+			goos:     "windows",
+			shell:    `C:\Windows\System32\CMD.EXE`,
+			cmd:      "dir",
+			isScript: false,
+			wantArgs: []string{"/c", "dir"},
+		},
+		{
+			name:     "linux bash inline",
+			goos:     "linux",
+			shell:    "bash",
+			cmd:      "ls",
+			isScript: false,
+			wantArgs: []string{"-c", "ls"},
+		},
+		{
+			name:     "linux bash script",
+			goos:     "linux",
+			shell:    "bash",
+			cmd:      "ls",
+			isScript: true,
+			wantArgs: nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotName, gotArgs := buildShellCommand(tc.goos, tc.shell, tc.cmd, tc.isScript)
+			if gotName != tc.shell {
+				t.Fatalf("name = %q, want %q", gotName, tc.shell)
+			}
+			if !reflect.DeepEqual(gotArgs, tc.wantArgs) {
+				t.Fatalf("args = %#v, want %#v", gotArgs, tc.wantArgs)
+			}
+		})
 	}
 }

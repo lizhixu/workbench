@@ -6,7 +6,6 @@ package pty
 import (
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 
 	"github.com/UserExistsError/conpty"
@@ -18,36 +17,16 @@ type windowsPTY struct {
 }
 
 func Open(cfg Config) (PTY, error) {
-	shell := cfg.Shell
-	if shell == "" {
-		// Prefer PowerShell, fall back to cmd.
-		if p, err := exec.LookPath("powershell.exe"); err == nil {
-			shell = p
-		} else {
-			shell = "cmd.exe"
-		}
-	}
+	commandLine := resolveWindowsShell(cfg.Shell, exec.LookPath)
 
-	// conpty requires a working directory; default to the agent's cwd.
-	cwd := cfg.Cwd
-	if cwd == "" {
-		cwd, _ = os.Getwd()
-	}
-
-	// Build the command line. For built-in shells use the full path.
-	var commandLine string
-	if filepath.IsAbs(shell) {
-		commandLine = shell
-	} else {
-		// Let Windows resolve it via the system path by using the name as-is
-		// in CreateProcess; conpty accepts a command line string.
-		commandLine = shell
-	}
+	home, _ := os.UserHomeDir()
+	wd, _ := os.Getwd()
+	cwd := resolveWindowsCwd(cfg.Cwd, home, os.Getenv("SystemDrive"), wd)
 
 	c, err := conpty.Start(commandLine, conpty.ConPtyDimensions(int(cfg.Cols), int(cfg.Rows)), conpty.ConPtyWorkDir(cwd))
 	if err != nil {
-		// Fallback: try with an explicit path resolution / cmd.exe.
-		if strings.HasSuffix(strings.ToLower(shell), "powershell.exe") {
+		// Fallback: try with powershell.exe or cmd.exe if the requested shell failed.
+		if strings.Contains(strings.ToLower(commandLine), "powershell") {
 			c, err = conpty.Start("powershell.exe", conpty.ConPtyDimensions(int(cfg.Cols), int(cfg.Rows)), conpty.ConPtyWorkDir(cwd))
 			if err != nil {
 				return nil, err

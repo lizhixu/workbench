@@ -292,4 +292,22 @@ func TestWindowsInstallScript_WatchdogSelfRelaunch(t *testing.T) {
 	if !strings.Contains(script, "Get-CimInstance Win32_Process") || !strings.Contains(script, "watchman-agent-watchdog") {
 		t.Errorf("uninstall must kill the watchdog powershell process by command line")
 	}
+
+	// Reinstall / TLS 1.2 / ARM64 / short-token safety checks.
+	for _, want := range []string{
+		"[Net.SecurityProtocolType]::Tls12",
+		"PROCESSOR_ARCHITECTURE -match 'ARM64'",
+		"arch=$WatchmanArch",
+		"if ($WatchmanToken.Length -gt 8)",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("windowsInstallScript missing %q", want)
+		}
+	}
+	// Stop running agent/watchdog before Invoke-WebRequest overwrites the binary.
+	stopIdx := strings.Index(script, `Get-Process -Name "watchman-agent" -ErrorAction SilentlyContinue | Stop-Process`)
+	dlIdx := strings.Index(script, "Invoke-WebRequest -Uri \"$WatchmanServer/api/v1/agent/binary")
+	if stopIdx == -1 || dlIdx == -1 || stopIdx > dlIdx {
+		t.Errorf("windowsInstallScript must stop running watchman-agent before downloading new binary")
+	}
 }

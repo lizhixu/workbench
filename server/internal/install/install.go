@@ -668,6 +668,7 @@ func windowsInstallScript(serverURL, token, upgradePubKey, grpcHostOverride stri
 param([switch]$Uninstall)
 
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $WatchmanServer = "%[1]s"
 $WatchmanGrpc   = "%[5]s"
@@ -696,8 +697,16 @@ Write-Host ">>> Creating directories..."
 New-Item -ItemType Directory -Force -Path $WatchmanDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Split-Path $WatchmanState) | Out-Null
 
-Write-Host ">>> Downloading agent binary..."
-Invoke-WebRequest -Uri "$WatchmanServer/api/v1/agent/binary?os=windows&arch=amd64" -OutFile $WatchmanBin -UseBasicParsing
+# Stop any running task, watchdog, and agent process before overwriting the
+# binary (Windows locks a running .exe in place).
+Stop-ScheduledTask -TaskName "WatchmanAgent" -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*watchman-agent-watchdog*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Get-Process -Name "watchman-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 2
+
+$WatchmanArch = if ($env:PROCESSOR_ARCHITECTURE -match 'ARM64') { "arm64" } else { "amd64" }
+Write-Host ">>> Downloading agent binary ($WatchmanArch)..."
+Invoke-WebRequest -Uri "$WatchmanServer/api/v1/agent/binary?os=windows&arch=$WatchmanArch" -OutFile $WatchmanBin -UseBasicParsing
 
 Write-Host ">>> Installing watchdog launcher..."
 $watchdog = Join-Path $WatchmanDir "watchman-agent-watchdog.ps1"
@@ -731,11 +740,12 @@ if ($grpcReachable) {
     Write-Host ">>> WARNING: cannot reach control plane at $WatchmanGrpc — the agent will keep retrying but never register. Check the address (a panel domain behind a proxy may not forward :9090; set agent.grpc_host to a direct address in Settings → 安装部署)."
 }
 
+$tokenPreview = if ($WatchmanToken.Length -gt 8) { $WatchmanToken.Substring(0,8) + "..." } else { $WatchmanToken }
 Write-Host ""
 Write-Host "✅ Watchman Agent installed successfully!"
 Write-Host "   Server: $WatchmanServer"
 Write-Host "   gRPC:   $WatchmanGrpc"
-Write-Host "   Token:  $($WatchmanToken.Substring(0,8))..."
+Write-Host "   Token:  $tokenPreview"
 `, serverURL, token, serverURL, token, grpcHost, token)
 	// Inject the watchdog wrapper body after Sprintf: the PowerShell here-string
 	// must not be parsed by fmt (its $ signs and braces would corrupt the format).

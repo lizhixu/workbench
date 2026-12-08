@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -94,5 +95,25 @@ func TestFormatDockerPayloadListOpsAlwaysReturnSlice(t *testing.T) {
 	logs := formatDockerPayload("logs", []byte(`{"not":"json"}`+"\nline2"))
 	if logs["raw"] == "" {
 		t.Errorf("logs 应保留 raw 文本，实际 %+v", logs)
+	}
+}
+
+func TestBuildWindowsDockerMirrorsScript(t *testing.T) {
+	script := buildWindowsDockerMirrorsScript(`["https://mirror.example.com"]`)
+	if strings.Contains(script, "-AsHashtable") {
+		t.Errorf("script must not use PowerShell 6+ only -AsHashtable")
+	}
+	if strings.Contains(script, "Set-Content") && strings.Contains(script, "-Encoding UTF8") {
+		t.Errorf("script must not use Set-Content -Encoding UTF8 (writes BOM on PS 5.1)")
+	}
+	for _, want := range []string{
+		"Add-Member",
+		"UTF8Encoding($false)",
+		"WriteAllText",
+		`["https://mirror.example.com"]`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("script missing %q:\n%s", want, script)
+		}
 	}
 }

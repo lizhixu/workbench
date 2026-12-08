@@ -40,9 +40,10 @@ type Manager struct {
 	// Previous cumulative counters for computing per-second rates.
 	prevNetRx     float64
 	prevNetTx     float64
+	prevNetTs     time.Time
 	prevDiskRead  float64
 	prevDiskWrite float64
-	prevTs        time.Time
+	prevDiskTs    time.Time
 
 	// Monthly traffic accounting (persisted next to the agent state file).
 	traffic *trafficTracker
@@ -285,8 +286,8 @@ func (m *Manager) collect() *agentpb.MetricsSample {
 		}
 		fRx, fTx := float64(curRx), float64(curTx)
 		m.mu.Lock()
-		if !m.prevTs.IsZero() {
-			elapsed := now.Sub(m.prevTs).Seconds()
+		if !m.prevNetTs.IsZero() {
+			elapsed := now.Sub(m.prevNetTs).Seconds()
 			if elapsed > 0 {
 				sample.NetRx = max64(fRx-m.prevNetRx, 0) / elapsed
 				sample.NetTx = max64(fTx-m.prevNetTx, 0) / elapsed
@@ -294,6 +295,7 @@ func (m *Manager) collect() *agentpb.MetricsSample {
 		}
 		m.prevNetRx = fRx
 		m.prevNetTx = fTx
+		m.prevNetTs = now
 		m.mu.Unlock()
 
 		// Monthly traffic accounting from the same per-interface counters.
@@ -316,8 +318,8 @@ func (m *Manager) collect() *agentpb.MetricsSample {
 		curRead := float64(read)
 		curWrite := float64(write)
 		m.mu.Lock()
-		if !m.prevTs.IsZero() {
-			elapsed := now.Sub(m.prevTs).Seconds()
+		if !m.prevDiskTs.IsZero() {
+			elapsed := now.Sub(m.prevDiskTs).Seconds()
 			if elapsed > 0 {
 				sample.DiskRead = max64(curRead-m.prevDiskRead, 0) / elapsed
 				sample.DiskWrite = max64(curWrite-m.prevDiskWrite, 0) / elapsed
@@ -325,7 +327,7 @@ func (m *Manager) collect() *agentpb.MetricsSample {
 		}
 		m.prevDiskRead = curRead
 		m.prevDiskWrite = curWrite
-		m.prevTs = now
+		m.prevDiskTs = now
 		m.mu.Unlock()
 	}
 

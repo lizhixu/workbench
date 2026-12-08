@@ -304,14 +304,14 @@ Body `{domains: [{domain, cert_id?, https?, force_https?}], mode: local|gateway,
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET/PUT | `/network/config` | 组网配置；PUT 保存 Headscale 地址时先做格式校验与可达性探测（5 秒），不通返回 400 + `code: control_plane_unreachable`，传 `force=true` 可强制保存；地址变更后已入网在线节点标记需重新加入 |
+| GET/PUT | `/network/config` | 组网配置（含 `netfilter_mode`: `auto\|on\|nodivert\|off`，默认 `auto`，非法值返回 400）；PUT 保存 Headscale 地址时先做格式校验与可达性探测（5 秒），不通返回 400 + `code: control_plane_unreachable`，传 `force=true` 可强制保存；地址变更后已入网在线节点标记需重新加入 |
 | GET | `/network/control-plane/health` | 控制面健康探测（只读免审计）：`{server_url, reachable, is_headscale, latency_ms, checked_at, error}`；TCP 通 + 匿名指纹命中即确认是 Headscale——先 `GET /health`（免认证存活端点，与版本无关，要求 200 且响应 JSON 含 `databaseConnectivity` 或 `status: "Pass"` 特征，排除普通 200 `/health` 服务），未通过再退 `GET /key?v=<能力版本>`（Headscale 的 Noise 公钥端点，必须带 `v`：裸 GET 返回 400「capability version must be set」，漏带 `v` 会把真实 Headscale 误判为「不是 Headscale」），任一确认即 `is_headscale=true` |
 | GET | `/network/nodes` | 组网节点列表（节点带 `server_url` / `needs_rejoin`：上次加入的登录服务器地址与控制面变更后是否需重新加入） |
 | GET | `/network/nodes/:id` | 单个节点 |
 | POST | `/network/nodes/:id/check` | 节点连通检查 |
 | POST | `/network/nodes/:id/install` | 节点安装组网客户端（异步：立即返回 `202 {task_id, status:"running"}`，轮询任务接口取结果） |
-| POST | `/network/nodes/:id/join` | 选中主机加入组网（异步：立即返回 `202 {task_id, status:"running"}`，轮询任务接口取结果；成功回 `ip` / `previous_ip` / `ip_changed`；加入前先探测登录服务器可达性，不通直接 400 + `code: control_plane_unreachable`，不下发任务；加入失败时若输出含取控制密钥失败，detail 前附控制面不可达提示） |
-| GET | `/network/nodes/:id/tasks/:taskId` | 组网任务状态（`{task_id, host_id, kind, status: running\|success\|failed, message, detail, ip, previous_ip, ip_changed, duration_ms}`；只读免审计；结果保留 10 分钟） |
+| POST | `/network/nodes/:id/join` | 选中主机加入组网（可选 `netfilter_mode`，缺省继承全局配置；Linux 且为 `auto` 时入网前自动探测 `/etc/resolv.conf`、`/run/systemd/resolve/resolv.conf` 与主路由表是否使用 `100.64.0.0/10`，普通节点检测到冲突自动传 `--netfilter-mode=off`，子网广播/出口节点保持 `on` 并回告警；Windows 忽略该旗标；异步：立即返回 `202 {task_id, status:"running"}`，轮询任务接口取结果；成功回 `ip` / `previous_ip` / `ip_changed`；加入前先探测登录服务器可达性，不通直接 400 + `code: control_plane_unreachable`，不下发任务；加入失败时若输出含取控制密钥失败，detail 前附控制面不可达提示） |
+| GET | `/network/nodes/:id/tasks/:taskId` | 组网任务状态（`{task_id, host_id, kind, status: running\|success\|failed, message, detail, warning, netfilter_mode, ip, previous_ip, ip_changed, duration_ms}`；只读免审计；结果保留 10 分钟） |
 | POST | `/network/nodes/:id/leave` | 节点离开组网 |
 | POST | `/network/nodes/:id/ping` | 节点间 ping |
 | GET | `/network/nodes/:id/mesh-ip` | 只读实时探测主机组网 IP（live 优先、缓存兜底，返回 `source: live\|cache\|""`）；挂 authed 读分组、免审计 |

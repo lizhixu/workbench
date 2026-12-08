@@ -1,5 +1,14 @@
 import { http, unwrap } from './http'
 
+export type NetfilterMode = 'auto' | 'on' | 'nodivert' | 'off'
+
+export const NETFILTER_MODE_OPTIONS: { label: string; value: NetfilterMode }[] = [
+  { label: '自动检测（推荐，阿里云等 CGNAT 内网自动避让）', value: 'auto' },
+  { label: '关闭 (off) — 不接管防火墙，适合普通节点', value: 'off' },
+  { label: '仅建链不引流 (nodivert) — 手动编排防火墙', value: 'nodivert' },
+  { label: '开启 (on) — Tailscale 默认，子网路由/出口节点必需', value: 'on' },
+]
+
 export interface NetworkConfig {
   control_plane: 'headscale' | 'tailscale'
   server_url: string
@@ -7,6 +16,7 @@ export interface NetworkConfig {
   auth_key_set?: boolean // GET 返回是否已配置密钥
   accept_routes: boolean
   advertise_exit_node: boolean
+  netfilter_mode?: NetfilterMode
   updated_at?: string
 }
 
@@ -61,6 +71,7 @@ export interface JoinRequest {
   advertise_exit_node?: boolean
   hostname?: string
   reset?: boolean
+  netfilter_mode?: NetfilterMode
 }
 
 export interface PingResult {
@@ -115,6 +126,8 @@ export interface NetworkTask {
   status: 'running' | 'success' | 'failed'
   message: string
   detail?: string
+  warning?: string
+  netfilter_mode?: string
   ip?: string
   previous_ip?: string
   ip_changed?: boolean

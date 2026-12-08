@@ -76,10 +76,14 @@ func TestTaskStoreSetJoinResult(t *testing.T) {
 	s := NewTaskStore()
 	task, _ := s.Start("host-1", TaskKindJoin)
 	s.SetJoinResult(task, "100.64.0.9", "100.64.0.7", true)
+	s.SetJoinNetfilter(task, NetfilterOff, "test warning")
 	s.Finish(task, TaskSuccess, "ok", "")
 	got, _ := s.Get(task.ID)
 	if got.IP != "100.64.0.9" || got.PreviousIP != "100.64.0.7" || !got.IPChanged {
 		t.Fatalf("join result not recorded: %+v", got)
+	}
+	if got.NetfilterMode != NetfilterOff || got.Warning != "test warning" {
+		t.Fatalf("join netfilter not recorded: %+v", got)
 	}
 }
 

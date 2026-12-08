@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
 import {
-  NCard, NSpace, NTag, NButton, NInput, NSwitch, NAlert, NPopconfirm,
+  NCard, NSpace, NTag, NButton, NInput, NSelect, NSwitch, NAlert, NPopconfirm,
   NIcon, useMessage, NDescriptions, NDescriptionsItem, NDivider, NSpin, NForm, NFormItem,
   NModal, NText,
 } from 'naive-ui'
@@ -13,8 +13,8 @@ import {
 import {
   checkNetworkNode, startInstallNetworkNode, startJoinNetworkNode, runNetworkTask,
   leaveNetworkNode,
-  pingNetworkNode, getNetworkConfig, type NetworkNode, type NetworkConfig,
-  type PingResult,
+  pingNetworkNode, getNetworkConfig, NETFILTER_MODE_OPTIONS,
+  type NetworkNode, type NetworkConfig, type PingResult, type NetfilterMode,
 } from '../../api/network'
 import { copyToClipboard } from '../../utils/clipboard'
 import OpsTunnelModal from '../tunnels/OpsTunnelModal.vue'
@@ -43,6 +43,7 @@ const joinForm = ref({
   accept_routes: true,
   advertise_routes: '',
   advertise_exit_node: false,
+  netfilter_mode: 'auto' as NetfilterMode,
   reset: false,
 })
 
@@ -137,6 +138,7 @@ function openJoinModal() {
     accept_routes: config.value?.accept_routes ?? true,
     advertise_routes: '',
     advertise_exit_node: config.value?.advertise_exit_node ?? false,
+    netfilter_mode: config.value?.netfilter_mode || 'auto',
     reset: false,
   }
   showJoinModal.value = true
@@ -153,6 +155,7 @@ async function doJoin() {
         accept_routes: joinForm.value.accept_routes,
         advertise_routes: joinForm.value.advertise_routes.trim(),
         advertise_exit_node: joinForm.value.advertise_exit_node,
+        netfilter_mode: joinForm.value.netfilter_mode,
         reset: joinForm.value.reset,
       }),
     )
@@ -161,8 +164,13 @@ async function doJoin() {
         `注意：组网 IP 已从 ${task.previous_ip} 变为 ${task.ip}（本次启用了状态重置）`,
         { duration: 8000 },
       )
+    } else if (task.detail) {
+      message.success(task.message || '成功加入虚拟局域网！', { duration: 6000 })
     } else {
       message.success(task.message || '成功加入虚拟局域网！')
+    }
+    if (task.warning) {
+      message.warning(task.warning, { duration: 10000 })
     }
     showJoinModal.value = false
     await handleCheck()
@@ -375,6 +383,19 @@ onMounted(loadData)
             :input-props="{ autocomplete: 'off' }"
             placeholder="留空表示不广播子网路由"
           />
+        </NFormItem>
+
+        <NFormItem
+          v-if="!(props.os || '').toLowerCase().includes('windows')"
+          label="Linux 防火墙模式 (--netfilter-mode)"
+        >
+          <NSelect
+            v-model:value="joinForm.netfilter_mode"
+            :options="NETFILTER_MODE_OPTIONS"
+          />
+          <template #feedback>
+            自动检测会在入网前检查宿主机 DNS/路由是否使用 100.64.0.0/10（如阿里云内网 DNS），普通节点自动关闭接管以防断网
+          </template>
         </NFormItem>
 
         <NFormItem>

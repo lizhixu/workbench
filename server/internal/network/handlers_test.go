@@ -30,7 +30,7 @@ func newTestHandlers(t *testing.T) *Handlers {
 // arbitrary commands on the remote host under a benign "join" audit record.
 func TestBuildJoinArgsQuotesInjection(t *testing.T) {
 	args := buildJoinArgs("bash", "tskey-auth-abc123", "https://hs.example.com", true,
-		"10.0.0.0/8; evil", false, "web; rm -rf / #", false)
+		"10.0.0.0/8; evil", false, "web; rm -rf / #", false, NetfilterOn)
 	cmd := strings.Join(args, " ")
 
 	// Both hostile values must appear only inside single quotes.
@@ -340,11 +340,11 @@ func TestJoinFailureHint(t *testing.T) {
 
 // TestBuildJoinArgsResetOptIn: --reset must never appear unless explicitly requested.
 func TestBuildJoinArgsResetOptIn(t *testing.T) {
-	plain := strings.Join(buildJoinArgs("bash", "k", "", true, "", false, "", false), " ")
+	plain := strings.Join(buildJoinArgs("bash", "k", "", true, "", false, "", false, NetfilterOn), " ")
 	if strings.Contains(plain, "--reset") {
 		t.Errorf("--reset must not be present unless explicitly requested: %q", plain)
 	}
-	withReset := strings.Join(buildJoinArgs("bash", "k", "", true, "", false, "", true), " ")
+	withReset := strings.Join(buildJoinArgs("bash", "k", "", true, "", false, "", true, NetfilterOn), " ")
 	if !strings.Contains(withReset, "--reset") {
 		t.Errorf("--reset missing when requested: %q", withReset)
 	}

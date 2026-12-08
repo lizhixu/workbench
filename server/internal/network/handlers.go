@@ -126,10 +126,15 @@ type networkConfigView struct {
 	AuthKeySet        bool      `json:"auth_key_set"`
 	AcceptRoutes      bool      `json:"accept_routes"`
 	AdvertiseExitNode bool      `json:"advertise_exit_node"`
+	NetfilterMode     string    `json:"netfilter_mode"`
 	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 func toConfigView(cfg NetworkConfig) networkConfigView {
+	nfMode, ok := normalizeNetfilterMode(cfg.NetfilterMode)
+	if !ok {
+		nfMode = NetfilterAuto
+	}
 	return networkConfigView{
 		ControlPlane:      cfg.ControlPlane,
 		ServerURL:         cfg.ServerURL,
@@ -137,6 +142,7 @@ func toConfigView(cfg NetworkConfig) networkConfigView {
 		AuthKeySet:        cfg.AuthKey != "",
 		AcceptRoutes:      cfg.AcceptRoutes,
 		AdvertiseExitNode: cfg.AdvertiseExitNode,
+		NetfilterMode:     nfMode,
 		UpdatedAt:         cfg.UpdatedAt,
 	}
 }
@@ -173,6 +179,12 @@ func (h *Handlers) updateConfig(c *gin.Context) {
 	if cfg.AuthKey == "" {
 		cfg.AuthKey = h.store.GetConfig().AuthKey
 	}
+	nfMode, ok := normalizeNetfilterMode(cfg.NetfilterMode)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的 netfilter_mode，可选值：auto、on、nodivert、off"})
+		return
+	}
+	cfg.NetfilterMode = nfMode
 
 	// Saving a dead login-server address used to silently break every
 	// later join — the failure only surfaced 90s into `tailscale up`
@@ -545,6 +557,7 @@ type JoinRequest struct {
 	AdvertiseExitNode bool   `json:"advertise_exit_node"` // e.g. "--advertise-exit-node"
 	Hostname          string `json:"hostname"`
 	Reset             bool   `json:"reset"`
+	NetfilterMode     string `json:"netfilter_mode"`
 }
 
 // buildJoinArgs assembles the `tailscale up` argument list.
@@ -554,7 +567,7 @@ type JoinRequest struct {
 // unquoted value such as --hostname='x; rm -rf / #' would run arbitrary
 // commands on the remote host (the audit record only says "join network",
 // hiding the real command).
-func buildJoinArgs(shell, authKey, serverURL string, acceptRoutes bool, advertiseRoutes string, advertiseExitNode bool, hostname string, reset bool) []string {
+func buildJoinArgs(shell, authKey, serverURL string, acceptRoutes bool, advertiseRoutes string, advertiseExitNode bool, hostname string, reset bool, netfilterMode string) []string {
 	args := []string{"tailscale", "up", "--authkey=" + shellQuoteArg(shell, authKey)}
 
 	if serverURL != "" {
@@ -566,6 +579,10 @@ func buildJoinArgs(shell, authKey, serverURL string, acceptRoutes bool, advertis
 	// Always disable MagicDNS override on managed servers to prevent host DNS hijacking
 	// and avoid deadlock loops with Docker containers relying on public DNS.
 	args = append(args, "--accept-dns=false")
+
+	if shell != "powershell" && netfilterMode != "" {
+		args = append(args, "--netfilter-mode="+netfilterMode)
+	}
 
 	if advertiseRoutes != "" {
 		args = append(args, "--advertise-routes="+shellQuoteArg(shell, advertiseRoutes))
@@ -651,6 +668,18 @@ func (h *Handlers) joinNode(c *gin.Context) {
 		acceptRoutes = globalCfg.AcceptRoutes
 	}
 
+	nfMode := NetfilterAuto
+	if strings.TrimSpace(req.NetfilterMode) != "" {
+		var ok bool
+		nfMode, ok = normalizeNetfilterMode(req.NetfilterMode)
+		if !ok {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "无效的 netfilter_mode，可选值：auto、on、nodivert、off"})
+			return
+		}
+	} else if normalized, ok := normalizeNetfilterMode(globalCfg.NetfilterMode); ok {
+		nfMode = normalized
+	}
+
 	task, ok := h.tasks.Start(hostID, TaskKindJoin)
 	if !ok {
 		c.JSON(http.StatusConflict, gin.H{
@@ -662,8 +691,6 @@ func (h *Handlers) joinNode(c *gin.Context) {
 	}
 
 	agentShell := agentShellFor(agent)
-	args := buildJoinArgs(agentShell, authKey, serverURL, acceptRoutes, req.AdvertiseRoutes, req.AdvertiseExitNode, req.Hostname, req.Reset)
-	cmd := strings.Join(args, " ")
 
 	// Remember the previous address so we can report whether it changed.
 	prevStatus, _ := h.store.GetNodeStatus(hostID)
@@ -671,7 +698,19 @@ func (h *Handlers) joinNode(c *gin.Context) {
 
 	h.recordAudit(c, "join", "network_node", hostID, "执行 tailscale up 加入异地组网")
 
-	go h.runJoinTask(task, hub, agentShell, cmd, prevStatus, prevIP, serverURL)
+	go h.runJoinTask(task, hub, joinTaskParams{
+		shell:             agentShell,
+		authKey:           authKey,
+		serverURL:         serverURL,
+		acceptRoutes:      acceptRoutes,
+		advertiseRoutes:   req.AdvertiseRoutes,
+		advertiseExitNode: req.AdvertiseExitNode,
+		hostname:          req.Hostname,
+		reset:             req.Reset,
+		netfilterMode:     nfMode,
+		prevStatus:        prevStatus,
+		prevIP:            prevIP,
+	})
 
 	c.JSON(http.StatusAccepted, gin.H{
 		"ok":      true,
@@ -681,10 +720,35 @@ func (h *Handlers) joinNode(c *gin.Context) {
 	})
 }
 
+type joinTaskParams struct {
+	shell             string
+	authKey           string
+	serverURL         string
+	acceptRoutes      bool
+	advertiseRoutes   string
+	advertiseExitNode bool
+	hostname          string
+	reset             bool
+	netfilterMode     string
+	prevStatus        NodeStatus
+	prevIP            string
+}
+
 // runJoinTask runs `tailscale up` in the background and records the outcome
 // on the task, including the new mesh IP and whether it changed.
-func (h *Handlers) runJoinTask(task *NetworkTask, hub *rpc.Hub, shell, cmd string, prevStatus NodeStatus, prevIP, serverURL string) {
-	res, err := h.runExecWithTimeout(hub, cmd, shell, 90)
+func (h *Handlers) runJoinTask(task *NetworkTask, hub *rpc.Hub, p joinTaskParams) {
+	hasRouterRole := strings.TrimSpace(p.advertiseRoutes) != "" || p.advertiseExitNode
+	var conflict bool
+	var reasons []string
+	if p.shell != "powershell" && p.netfilterMode == NetfilterAuto {
+		if probeRes, probeErr := h.runExecWithTimeout(hub, cgnatProbeCmd, p.shell, 10); probeErr == nil && probeRes != nil {
+			conflict, reasons = detectCGNATConflict(string(probeRes.Stdout))
+		}
+	}
+	nf := resolveNetfilterMode(p.shell, p.netfilterMode, hasRouterRole, conflict, reasons)
+	cmd := strings.Join(buildJoinArgs(p.shell, p.authKey, p.serverURL, p.acceptRoutes, p.advertiseRoutes, p.advertiseExitNode, p.hostname, p.reset, nf.EffectiveMode), " ")
+
+	res, err := h.runExecWithTimeout(hub, cmd, p.shell, 90)
 	if err != nil {
 		h.tasks.Finish(task, TaskFailed, "加入组网失败: 执行命令超时 (90s)",
 			"超时通常由于目标客户端版本过旧被 Headscale 拒绝握手、网络不通、控制面不可达或未启动 tailscaled")
@@ -710,15 +774,15 @@ func (h *Handlers) runJoinTask(task *NetworkTask, hub *rpc.Hub, shell, cmd strin
 
 	// Give it a brief moment to assign IP, then read it back.
 	time.Sleep(2 * time.Second)
-	ipStr, ip6Str := h.querySelfIPs(hub, shell, task.HostID)
+	ipStr, ip6Str := h.querySelfIPs(hub, p.shell, task.HostID)
 
-	st := prevStatus
+	st := p.prevStatus
 	st.HostID = task.HostID
 	st.Installed = true
 	st.Online = true
 	// Record which control plane this join landed on and clear the
 	// migration flag: this node is now on the current address.
-	st.ServerURL = serverURL
+	st.ServerURL = p.serverURL
 	st.NeedsRejoin = false
 	if ipStr != "" {
 		st.IP = ipStr
@@ -729,8 +793,15 @@ func (h *Handlers) runJoinTask(task *NetworkTask, hub *rpc.Hub, shell, cmd strin
 	st.LastChecked = time.Now()
 	_ = h.store.SetNodeStatus(st)
 
-	h.tasks.SetJoinResult(task, ipStr, prevIP, prevIP != "" && ipStr != "" && prevIP != ipStr)
-	h.tasks.Finish(task, TaskSuccess, "成功加入异地虚拟网络！", "")
+	h.tasks.SetJoinResult(task, ipStr, p.prevIP, p.prevIP != "" && ipStr != "" && p.prevIP != ipStr)
+	h.tasks.SetJoinNetfilter(task, nf.EffectiveMode, nf.Warning)
+	successMsg := "成功加入异地虚拟网络！"
+	successDetail := ""
+	if nf.AutoMitigated {
+		successMsg = "成功加入异地虚拟网络（已自动启用 --netfilter-mode=off 避开 CGNAT 冲突）"
+		successDetail = nf.Notice
+	}
+	h.tasks.Finish(task, TaskSuccess, successMsg, successDetail)
 }
 
 // getTask returns one async install/join task for polling. The task must

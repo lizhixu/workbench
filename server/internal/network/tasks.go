@@ -43,18 +43,20 @@ const (
 // NetworkTask is one async install/join operation. It is the polling
 // payload of GET /network/nodes/:id/tasks/:taskId.
 type NetworkTask struct {
-	ID         string     `json:"task_id"`
-	HostID     string     `json:"host_id"`
-	Kind       TaskKind   `json:"kind"`
-	Status     TaskStatus `json:"status"`
-	Message    string     `json:"message"`
-	Detail     string     `json:"detail,omitempty"`
-	IP         string     `json:"ip,omitempty"`
-	PreviousIP string     `json:"previous_ip,omitempty"`
-	IPChanged  bool       `json:"ip_changed,omitempty"`
-	DurationMs int64      `json:"duration_ms,omitempty"`
-	CreatedAt  time.Time  `json:"created_at"`
-	FinishedAt *time.Time `json:"finished_at,omitempty"`
+	ID            string     `json:"task_id"`
+	HostID        string     `json:"host_id"`
+	Kind          TaskKind   `json:"kind"`
+	Status        TaskStatus `json:"status"`
+	Message       string     `json:"message"`
+	Detail        string     `json:"detail,omitempty"`
+	Warning       string     `json:"warning,omitempty"`
+	NetfilterMode string     `json:"netfilter_mode,omitempty"`
+	IP            string     `json:"ip,omitempty"`
+	PreviousIP    string     `json:"previous_ip,omitempty"`
+	IPChanged     bool       `json:"ip_changed,omitempty"`
+	DurationMs    int64      `json:"duration_ms,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	FinishedAt    *time.Time `json:"finished_at,omitempty"`
 }
 
 // taskResultTTL bounds how long a finished task stays pollable. The
@@ -146,6 +148,18 @@ func (s *TaskStore) SetJoinResult(task *NetworkTask, ip, prevIP string, changed 
 	task.IP = ip
 	task.PreviousIP = prevIP
 	task.IPChanged = changed
+}
+
+// SetJoinNetfilter records the effective --netfilter-mode and any conflict
+// warning for a join task. Call it before Finish.
+func (s *TaskStore) SetJoinNetfilter(task *NetworkTask, mode, warning string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if task == nil {
+		return
+	}
+	task.NetfilterMode = mode
+	task.Warning = warning
 }
 
 // Finish marks the task terminal, records its outcome, and releases the

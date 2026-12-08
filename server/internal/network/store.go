@@ -17,6 +17,7 @@ type NetworkConfig struct {
 	AuthKey           string    `json:"auth_key"`            // Pre-shared enrollment auth key
 	AcceptRoutes      bool      `json:"accept_routes"`       // Pass --accept-routes=true
 	AdvertiseExitNode bool      `json:"advertise_exit_node"` // Allow advertising as exit node
+	NetfilterMode     string    `json:"netfilter_mode"`      // "auto" | "on" | "nodivert" | "off" (Linux only)
 	UpdatedAt         time.Time `json:"updated_at"`
 }
 
@@ -65,11 +66,12 @@ func NewStore(dataDir string, log *slog.Logger) (*Store, error) {
 		log:     log,
 		nodes:   make(map[string]NodeStatus),
 		config: NetworkConfig{
-			ControlPlane: "headscale",
-			ServerURL:    "",
-			AuthKey:      "",
-			AcceptRoutes: true,
-			UpdatedAt:    time.Now(),
+			ControlPlane:  "headscale",
+			ServerURL:     "",
+			AuthKey:       "",
+			AcceptRoutes:  true,
+			NetfilterMode: NetfilterAuto,
+			UpdatedAt:     time.Now(),
 		},
 	}
 
@@ -93,6 +95,9 @@ func NewStore(dataDir string, log *slog.Logger) (*Store, error) {
 
 	if state.Config.ControlPlane != "" {
 		s.config = state.Config
+	}
+	if s.config.NetfilterMode == "" {
+		s.config.NetfilterMode = NetfilterAuto
 	}
 	if state.Nodes != nil {
 		s.nodes = state.Nodes

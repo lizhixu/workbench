@@ -15,7 +15,8 @@ import {
   getNetworkConfig, updateNetworkConfig, listNetworkNodes,
   checkNetworkNode, startInstallNetworkNode, startJoinNetworkNode, runNetworkTask,
   leaveNetworkNode, getControlPlaneHealth,
-  pingNetworkNode, type NetworkConfig, type NetworkNode, type PingResult, type ControlPlaneHealth,
+  pingNetworkNode, NETFILTER_MODE_OPTIONS,
+  type NetworkConfig, type NetworkNode, type PingResult, type ControlPlaneHealth, type NetfilterMode,
 } from '../../api/network'
 import { copyToClipboard } from '../../utils/clipboard'
 import { fmtDateTime } from '../../utils/time'
@@ -39,6 +40,7 @@ const config = ref<NetworkConfig>({
   auth_key: '',
   accept_routes: true,
   advertise_exit_node: false,
+  netfilter_mode: 'auto',
 })
 const showConfigModal = ref(false)
 const savingConfig = ref(false)
@@ -61,6 +63,7 @@ const joinForm = ref({
   accept_routes: true,
   advertise_routes: '',
   advertise_exit_node: false,
+  netfilter_mode: 'auto' as NetfilterMode,
   // 默认关闭：--reset 会丢弃节点状态并以新节点身份重新注册，
   // Headscale 会重新分配 100.x.y.z，导致组网 IP 变化。
   reset: false,
@@ -195,10 +198,15 @@ async function loadData() {
         auth_key: '',
         accept_routes: true,
         advertise_exit_node: false,
+        netfilter_mode: 'auto' as NetfilterMode,
       })),
       listNetworkNodes().catch(() => []),
     ])
-    config.value = cfg as NetworkConfig
+    const loadedCfg = cfg as NetworkConfig
+    config.value = {
+      ...loadedCfg,
+      netfilter_mode: loadedCfg.netfilter_mode || 'auto',
+    }
     authKeySet.value = !!(cfg as NetworkConfig).auth_key_set
     nodes.value = list as NetworkNode[]
     // 刷新后清掉已不存在的主机勾选，避免批量操作带上幽灵 ID
@@ -314,6 +322,7 @@ function openJoinModal(node: NetworkNode) {
     accept_routes: config.value.accept_routes,
     advertise_routes: '',
     advertise_exit_node: config.value.advertise_exit_node,
+    netfilter_mode: config.value.netfilter_mode || 'auto',
     reset: false,
   }
   showJoinModal.value = true
@@ -332,6 +341,7 @@ async function doJoin() {
         accept_routes: joinForm.value.accept_routes,
         advertise_routes: joinForm.value.advertise_routes.trim(),
         advertise_exit_node: joinForm.value.advertise_exit_node,
+        netfilter_mode: joinForm.value.netfilter_mode,
         reset: joinForm.value.reset,
       }),
     )
@@ -340,8 +350,13 @@ async function doJoin() {
         `注意：组网 IP 已从 ${task.previous_ip} 变为 ${task.ip}（本次启用了状态重置）`,
         { duration: 8000 },
       )
+    } else if (task.detail) {
+      message.success(task.message || '成功加入虚拟网络！', { duration: 6000 })
     } else {
       message.success(task.message || '成功加入虚拟网络！')
+    }
+    if (task.warning) {
+      message.warning(task.warning, { duration: 10000 })
     }
     showJoinModal.value = false
     await handleCheck(targetNode.value)
@@ -404,6 +419,7 @@ function batchJoinParams() {
     accept_routes: config.value.accept_routes,
     advertise_routes: '',
     advertise_exit_node: config.value.advertise_exit_node,
+    netfilter_mode: config.value.netfilter_mode || 'auto',
     reset: false,
   }
 }
@@ -452,6 +468,7 @@ async function runBatch(kind: 'install' | 'join' | 'leave' | 'rejoin', targets: 
   let done = 0
   let failed = 0
   let ipChanged = 0
+  let warningCount = 0
 
   // 每台独立链路：安装 →（加入时）加入；（离开时）离开；3 台并发，失败一台不影响其他。
   // install/join 都是异步任务：先 POST 拿 task_id 再轮询，不再挂长请求。
@@ -461,6 +478,7 @@ async function runBatch(kind: 'install' | 'join' | 'leave' | 'rejoin', targets: 
     while (queue.length > 0) {
       const node = queue.shift()!
       try {
+        let rowNote: string | undefined
         if (kind === 'leave') {
           opStatus.value[node.host_id] = { phase: 'leaving' }
           await leaveNetworkNode(node.host_id, 'down')
@@ -479,6 +497,10 @@ async function runBatch(kind: 'install' | 'join' | 'leave' | 'rejoin', targets: 
               startJoinNetworkNode(node.host_id, batchJoinParams()),
             )
             if (task.ip_changed) ipChanged += 1
+            if (task.warning) {
+              warningCount += 1
+              rowNote = task.warning
+            }
           }
         }
         // 成功后探活一次，把行内状态（installed/online/IP）刷新为准；
@@ -488,7 +510,7 @@ async function runBatch(kind: 'install' | 'join' | 'leave' | 'rejoin', targets: 
           const idx = nodes.value.findIndex((n) => n.host_id === node.host_id)
           if (idx !== -1) nodes.value[idx] = { ...nodes.value[idx], ...updated }
         } catch { /* ignore */ }
-        opStatus.value[node.host_id] = { phase: 'done' }
+        opStatus.value[node.host_id] = rowNote ? { phase: 'done', message: rowNote } : { phase: 'done' }
         done += 1
       } catch (e: any) {
         opStatus.value[node.host_id] = { phase: 'failed', message: e.message || '执行出错' }
@@ -504,10 +526,13 @@ async function runBatch(kind: 'install' | 'join' | 'leave' | 'rejoin', targets: 
   const verb = kind === 'install' ? '安装' : kind === 'join' ? '加入' : kind === 'rejoin' ? '重新加入' : '离开'
   const skipText = skipped > 0 ? `，跳过 ${skipped} 台` : ''
   const ipText = ipChanged > 0 ? `，其中 ${ipChanged} 台组网 IP 已变化` : ''
-  if (failed === 0) {
+  const warnText = warningCount > 0 ? `，${warningCount} 台有配置告警` : ''
+  if (failed === 0 && warningCount === 0) {
     message.success(`批量${verb}完成：成功 ${done} 台${skipText}${ipText}`)
+  } else if (failed === 0) {
+    message.warning(`批量${verb}完成：成功 ${done} 台${skipText}${ipText}${warnText}，请查看对应主机提示`)
   } else {
-    message.warning(`批量${verb}完成：成功 ${done} 台，失败 ${failed} 台${skipText}${ipText}，可点「重试失败」只重跑失败的主机`)
+    message.warning(`批量${verb}完成：成功 ${done} 台，失败 ${failed} 台${skipText}${ipText}${warnText}，可点「重试失败」只重跑失败的主机`)
   }
 }
 
@@ -1078,6 +1103,16 @@ onMounted(loadData)
           <NSwitch v-model:value="config.advertise_exit_node" />
         </NFormItem>
 
+        <NFormItem label="Linux 防火墙模式 (--netfilter-mode)">
+          <NSelect
+            v-model:value="config.netfilter_mode"
+            :options="NETFILTER_MODE_OPTIONS"
+          />
+          <template #feedback>
+            阿里云 ECS 等内网 DNS（100.100.2.136）与 Tailscale 同处 100.64.0.0/10，默认「自动检测」会在普通 Linux 节点自动切换为 off 避免断网
+          </template>
+        </NFormItem>
+
         <NAlert type="info" :bordered="false">
           提示：配置保存后，所有主机在执行「加入组网」时将默认使用上述控制端地址与预设密钥。地址变更后，已入网主机会标记为「需重新加入」，重新加入不重置节点身份、组网 IP 不变。
         </NAlert>
@@ -1153,8 +1188,21 @@ onMounted(loadData)
           <NInput
             v-model:value="joinForm.advertise_routes"
             :input-props="{ autocomplete: 'off' }"
-            placeholder="留空表示不广播子网，多段用逗号分隔"
+            placeholder="留空表示不广播子网路由，多段用逗号分隔"
           />
+        </NFormItem>
+
+        <NFormItem
+          v-if="!(targetNode.os || '').toLowerCase().includes('windows')"
+          label="Linux 防火墙模式 (--netfilter-mode)"
+        >
+          <NSelect
+            v-model:value="joinForm.netfilter_mode"
+            :options="NETFILTER_MODE_OPTIONS"
+          />
+          <template #feedback>
+            自动检测会在入网前检查宿主机 DNS/路由是否使用 100.64.0.0/10（如阿里云内网 DNS），普通节点自动关闭接管以防断网
+          </template>
         </NFormItem>
 
         <NFormItem>

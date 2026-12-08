@@ -1331,6 +1331,12 @@ network_routes(host_id, dest_host_id, type)          # direct/relay
     - **需重新加入标记**：`NodeStatus` 记 `server_url`（该节点上次加入用的登录服务器地址）与 `needs_rejoin`（地址变更后是否需重新加入）。保存时地址变了，全部在线已入网节点置标记；加入成功（`runJoinTask`）写回本次地址并清标记；`logout` 离开清空两者；`checkNode`/`install` 探测只携带、不改写。标记只作展示，不影响节点在旧控制面的现有连接。
     - **健康探测端点**：`GET /network/control-plane/health`（只读、免审计）对当前配置地址做同一套探测，返回 `{server_url, reachable, is_headscale, latency_ms, checked_at, error}`；未配置 Headscale 地址时 `reachable=false` 并给出原因。前端只在控制面设置弹窗里按需调用（打开自动测一次 + 手动检测按钮），不随列表刷新。
 
+11. **Linux 内网 CGNAT（100.64.0.0/10）冲突自动避让（`--netfilter-mode`）**：
+    - **根因**：阿里云 ECS 等云厂商内网 DNS（`100.100.2.136` / `100.100.2.138`）、元数据服务（`100.100.100.200`）与内网路由位于 `100.64.0.0/10` 网段；`buildJoinArgs` 固定传递 `--accept-dns=false` 保留宿主机原有 DNS，而 Linux 下 `tailscaled` 默认 `--netfilter-mode=on` 会在 `ts-input` 链注入 `-s 100.64.0.0/10 ! -i tailscale0 -j DROP` 防伪造规则，导致物理网卡收到的内网 DNS 回包被静默丢弃、服务器无法联网。
+    - **配置与请求选项**：`NetworkConfig.netfilter_mode` 与 `JoinRequest.netfilter_mode` 支持 `auto`（默认，空值向后兼容归一为 `auto`）、`on`、`nodivert`、`off`，非法值返回 400。
+    - **自动探测规则**：仅在 Linux 主机且 `netfilter_mode=auto` 时于 `runJoinTask` 异步任务内执行（10 秒超时、不阻塞 `POST .../join` 的 202 返回，探测失败不影响正常入网），同时检查 `/etc/resolv.conf`、`/run/systemd/resolve/resolv.conf`（覆盖 `systemd-resolved` 仅在 `/etc/resolv.conf` 写入 `127.0.0.53` 的场景）与 `ip -4 route show table main`（Alpine/BusyBox 回退 `ip route show`）；跳过 `dev tailscale*`、`dev lo`、`default`/掩码短于 `/10` 的路由以及 Tailscale 自用的 MagicDNS（`100.100.100.100`），避免二次入网误报。
+    - **处理策略**：普通 Linux 节点检测到冲突时自动传递 `--netfilter-mode=off`（`tailscaled` 原生持久化该设置），并在任务 `message` / `detail` 中说明避让原因；启用了子网广播（`advertise_routes`）或出口节点（`advertise_exit_node`）的主机因需要转发与 NAT 规则，保持 `--netfilter-mode=on` 并通过 `NetworkTask.warning` 回传可操作的修复指引（如改用公共 DNS `223.5.5.5` 或手动放行内网网段）；Windows（`powershell`）无 `--netfilter-mode` 旗标，始终不传。
+
 ### 8.8 组件选用与页面布局进阶规范
 
 前端组件选型、页面排版、卡片分层与设计令牌规范已完整收录于 `DESIGN.md §9`，遵循以下核心原则：

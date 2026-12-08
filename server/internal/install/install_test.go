@@ -236,3 +236,34 @@ func TestInstallCmdForOS_NoCaretEscape(t *testing.T) {
 		t.Fatalf("windowsInstallScript missing single-quoted Uninstall command")
 	}
 }
+
+func TestWindowsInstallScript_WatchdogSelfRelaunch(t *testing.T) {
+	script := windowsInstallScript("http://10.0.0.5:18789", "tok123", "pubkeyhex", "")
+
+	// The scheduled task must launch the watchdog wrapper, not the agent
+	// binary directly: the agent self-upgrade exits 0, which the Task
+	// Scheduler treats as success and does not restart.
+	if !strings.Contains(script, "watchman-agent-watchdog.ps1") {
+		t.Fatalf("install script must write the watchdog wrapper")
+	}
+	if !strings.Contains(script, "New-ScheduledTaskAction -Execute \"powershell.exe\"") {
+		t.Fatalf("scheduled task action must run powershell.exe (watchdog)")
+	}
+	if strings.Contains(script, "New-ScheduledTaskAction -Execute $WatchmanBin") {
+		t.Fatalf("scheduled task must not launch the agent binary directly")
+	}
+
+	// Watchdog body must poll for the agent process and relaunch it when
+	// missing, and carry the same enroll token / server / pubkey args.
+	for _, want := range []string{
+		"Get-Process -Name 'watchman-agent'",
+		"Start-Process -FilePath",
+		"-enroll tok123",
+		"-upgrade-pubkey pubkeyhex",
+		"C:\\ProgramData\\Watchman\\state.json",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("watchdog body missing %q", want)
+		}
+	}
+}

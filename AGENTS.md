@@ -835,7 +835,7 @@ Agent internal/shell
   2. 从控制端公开接口（见 API.md「安装与下载」）下载对应架构的 `watchman-agent` 二进制；
   3. 服务持久化注册：
      - Linux：安装至 `/opt/watchman/watchman-agent`，注册 `watchman-agent.service` systemd 服务并开机自启；
-     - Windows：安装至 `C:\Program Files\Watchman\watchman-agent.exe`，注册名为 `WatchmanAgent` 的计划任务开机启动；
+     - Windows：安装至 `C:\Program Files\Watchman\watchman-agent.exe`，注册名为 `WatchmanAgent` 的计划任务开机启动。**计划任务不直接拉起 agent 二进制，而是运行同目录的看门狗包装脚本 `watchman-agent-watchdog.ps1`**：看门狗每 10 秒轮询 `watchman-agent` 进程，缺失就以隐藏窗口重新拉起。原因是 Agent 在线自升级完成后以 `os.Exit(0)` 退出，Windows 任务计划把「退出码 0」当作成功动作，`RestartOnFailure` 失败重启不会触发；直接挂二进制的任务在升级退出后不会被再次拉起，面板表现为「升级后直接离线」。看门狗同时覆盖升级重启、进程崩溃与开机自启；卸载时先注销任务、停看门狗与 agent 进程，再清理目录。
   4. 携带参数启动：`-server <server-ip:9090> -token <enroll_token> [-upgrade-pubkey <pubkey>]`；其中 `-server` 地址默认由面板对外地址推导（面板域名或访问 IP）+ `:9090`，面板域名走 Cloudflare 等不转发 9090 的代理时新 Agent 连不上控制面、注册失败（安装时表现为反复 `open stream` 超时重试）；系统设置 `agent.grpc_host`（系统设置 → 安装部署，仅管理员）可指定直连地址（如 `direct.example.com`，裸主机名默认 `:9090`），安装脚本即用它生成 `-server` 参数，保存即时生效、无需重启；安装脚本启动后还会对该地址做 5 秒 TCP 连通性预检，不通只打印 WARNING、不中断安装（Agent 本身仍会继续重试）。Agent 启动时有效回连地址 = 已持久化的重定向（非空时）> `-server` 旗标；改 `-server` 旗标或重装后重定向自动清除（见 §3.1.1）。
   5. Agent 首次向控制端 gRPC 端口发起 `RegisterRequest` 换取长期凭证 `auth_token` 并持久化到 `agent-state.json`，随后立即清空 `enroll_token` 进入稳定心跳和监控上报状态。
 

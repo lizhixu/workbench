@@ -642,18 +642,36 @@ func windowsInstallScript(serverURL, token, upgradePubKey, grpcHostOverride stri
 	if upgradePubKey != "" {
 		pubkeyArg = " -upgrade-pubkey " + upgradePubKey
 	}
-	return fmt.Sprintf(`# Watchman Agent - one-line installer (Windows)
+	// Watchdog PowerShell written alongside the agent binary. The scheduled
+	// task launches this wrapper instead of the agent directly: the agent
+	// self-upgrade finishes with os.Exit(0), and the Task Scheduler treats a
+	// zero-exit action as success, so RestartOnFailure never fires for it.
+	// The watchdog polls for the agent process and relaunches it whenever it
+	// is missing, covering upgrade restarts, crashes and reboots.
+	watchdogBody := "$ErrorActionPreference = 'SilentlyContinue'\n" +
+		"$bin = 'C:\\Program Files\\Watchman\\watchman-agent.exe'\n" +
+		"$agentArgs = '-server " + grpcHost + " -enroll " + token + " -state C:\\ProgramData\\Watchman\\state.json" + pubkeyArg + "'\n" +
+		"while (`$true) {\n" +
+		"    `$proc = Get-Process -Name 'watchman-agent' -ErrorAction SilentlyContinue\n" +
+		"    if (-not `$proc) {\n" +
+		"        Start-Process -FilePath `$bin -ArgumentList `$agentArgs -WindowStyle Hidden\n" +
+		"        Start-Sleep -Seconds 3\n" +
+		"    } else {\n" +
+		"        Start-Sleep -Seconds 10\n" +
+		"    }\n" +
+		"}\n"
+	script := fmt.Sprintf(`# Watchman Agent - one-line installer (Windows)
 # Run in PowerShell as Administrator:
-#   Install:   irm '%s/install?os_type=windows&token=%s' | iex
-#   Uninstall: $f="$env:TEMP\watchman-install.ps1"; irm '%s/install?os_type=windows&token=%s' -OutFile $f; & $f -Uninstall
+#   Install:   irm '%[1]s/install?os_type=windows&token=%[2]s' | iex
+#   Uninstall: $f="$env:TEMP\watchman-install.ps1"; irm '%[3]s/install?os_type=windows&token=%[4]s' -OutFile $f; & $f -Uninstall
 #     (piping to iex cannot pass the -Uninstall switch, so save to a file first)
 param([switch]$Uninstall)
 
 $ErrorActionPreference = "Stop"
 
-$WatchmanServer = "%s"
-$WatchmanGrpc   = "%s"
-$WatchmanToken  = "%s"
+$WatchmanServer = "%[1]s"
+$WatchmanGrpc   = "%[5]s"
+$WatchmanToken  = "%[6]s"
 $WatchmanBin    = "C:\Program Files\Watchman\watchman-agent.exe"
 $WatchmanDir    = "C:\Program Files\Watchman"
 $WatchmanState  = "C:\ProgramData\Watchman\state.json"
@@ -678,10 +696,16 @@ New-Item -ItemType Directory -Force -Path (Split-Path $WatchmanState) | Out-Null
 Write-Host ">>> Downloading agent binary..."
 Invoke-WebRequest -Uri "$WatchmanServer/api/v1/agent/binary?os=windows&arch=amd64" -OutFile $WatchmanBin -UseBasicParsing
 
-Write-Host ">>> Registering as scheduled task..."
-$action = New-ScheduledTaskAction -Execute $WatchmanBin -Argument "-server $WatchmanGrpc -enroll $WatchmanToken -state $WatchmanState%s"
+Write-Host ">>> Installing watchdog launcher..."
+$watchdog = Join-Path $WatchmanDir "watchman-agent-watchdog.ps1"
+Set-Content -Path $watchdog -Value @'
+WATCHDOG_BODY_PLACEHOLDER
+'@ -Encoding UTF8
+
+Write-Host ">>> Registering watchdog as scheduled task..."
+$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ('-NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $watchdog + '"')
 $trigger = New-ScheduledTaskTrigger -AtStartup
-$settings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -DontStopIfGoingOnBatteries -AllowStartIfOnBatteries
+$settings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -DontStopIfGoingOnBatteries -AllowStartIfOnBatteries -MultipleInstances IgnoreNew
 $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
 
 Register-ScheduledTask -TaskName "WatchmanAgent" -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
@@ -709,7 +733,10 @@ Write-Host "✅ Watchman Agent installed successfully!"
 Write-Host "   Server: $WatchmanServer"
 Write-Host "   gRPC:   $WatchmanGrpc"
 Write-Host "   Token:  $($WatchmanToken.Substring(0,8))..."
-`, serverURL, token, serverURL, token, serverURL, grpcHost, token, pubkeyArg)
+`, serverURL, token, serverURL, token, grpcHost, token)
+	// Inject the watchdog wrapper body after Sprintf: the PowerShell here-string
+	// must not be parsed by fmt (its $ signs and braces would corrupt the format).
+	return strings.ReplaceAll(script, "WATCHDOG_BODY_PLACEHOLDER", watchdogBody)
 }
 
 // InstallCmdForOS returns the one-line install command for the given OS and token.

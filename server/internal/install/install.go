@@ -651,10 +651,10 @@ func windowsInstallScript(serverURL, token, upgradePubKey, grpcHostOverride stri
 	watchdogBody := "$ErrorActionPreference = 'SilentlyContinue'\n" +
 		"$bin = 'C:\\Program Files\\Watchman\\watchman-agent.exe'\n" +
 		"$agentArgs = '-server " + grpcHost + " -enroll " + token + " -state C:\\ProgramData\\Watchman\\state.json" + pubkeyArg + "'\n" +
-		"while (`$true) {\n" +
-		"    `$proc = Get-Process -Name 'watchman-agent' -ErrorAction SilentlyContinue\n" +
-		"    if (-not `$proc) {\n" +
-		"        Start-Process -FilePath `$bin -ArgumentList `$agentArgs -WindowStyle Hidden\n" +
+		"while ($true) {\n" +
+		"    $proc = Get-Process -Name 'watchman-agent' -ErrorAction SilentlyContinue\n" +
+		"    if (-not $proc) {\n" +
+		"        Start-Process -FilePath $bin -ArgumentList $agentArgs -WindowStyle Hidden\n" +
 		"        Start-Sleep -Seconds 3\n" +
 		"    } else {\n" +
 		"        Start-Sleep -Seconds 10\n" +
@@ -678,9 +678,12 @@ $WatchmanState  = "C:\ProgramData\Watchman\state.json"
 
 if ($Uninstall) {
     Write-Host ">>> Uninstalling Watchman Agent..."
-    Unregister-ScheduledTask -TaskName "WatchmanAgent" -Confirm:$false -ErrorAction SilentlyContinue
+    # Stop before unregister: the task must still exist to be stopped. The CIM
+    # kill below is the backstop for a watchdog whose task is already gone.
     Stop-ScheduledTask -TaskName "WatchmanAgent" -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName "WatchmanAgent" -Confirm:$false -ErrorAction SilentlyContinue
     Get-Process -Name "watchman-agent" -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*watchman-agent-watchdog*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Seconds 2
     Remove-Item -Path $WatchmanBin -Force -ErrorAction SilentlyContinue
     Remove-Item -Path $WatchmanDir -Recurse -Force -ErrorAction SilentlyContinue

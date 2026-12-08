@@ -240,6 +240,21 @@ func TestInstallCmdForOS_NoCaretEscape(t *testing.T) {
 func TestWindowsInstallScript_WatchdogSelfRelaunch(t *testing.T) {
 	script := windowsInstallScript("http://10.0.0.5:18789", "tok123", "pubkeyhex", "")
 
+	// A stray backtick before $ escapes the variable in PowerShell and breaks
+	// the whole watchdog script at parse time (Go strings need no $ escaping,
+	// so a "`$" in the generated script can only come from a bad template).
+	// The existing substring checks below pass even with the bug, so this
+	// assertion is the only guard that the watchdog body is valid PowerShell.
+	if strings.Contains(script, "`$") {
+		t.Fatalf("generated script must not contain backtick-escaped $ (breaks PowerShell parsing)")
+	}
+	if !strings.Contains(script, "while ($true)") {
+		t.Errorf("watchdog body missing \"while ($true)\"")
+	}
+	if !strings.Contains(script, "$proc = Get-Process") {
+		t.Errorf("watchdog body must assign the polled process to $proc")
+	}
+
 	// The scheduled task must launch the watchdog wrapper, not the agent
 	// binary directly: the agent self-upgrade exits 0, which the Task
 	// Scheduler treats as success and does not restart.
@@ -265,5 +280,16 @@ func TestWindowsInstallScript_WatchdogSelfRelaunch(t *testing.T) {
 		if !strings.Contains(script, want) {
 			t.Errorf("watchdog body missing %q", want)
 		}
+	}
+
+	// Uninstall must stop the running task before unregistering it: a stop
+	// after unregister cannot find the task and silently does nothing, so the
+	// watchdog powershell.exe would survive the uninstall. The CIM kill is
+	// the backstop for a watchdog whose task is already gone.
+	if strings.Index(script, "Stop-ScheduledTask") > strings.Index(script, "Unregister-ScheduledTask") {
+		t.Errorf("uninstall must Stop-ScheduledTask before Unregister-ScheduledTask")
+	}
+	if !strings.Contains(script, "Get-CimInstance Win32_Process") || !strings.Contains(script, "watchman-agent-watchdog") {
+		t.Errorf("uninstall must kill the watchdog powershell process by command line")
 	}
 }

@@ -299,6 +299,135 @@ func targetContainerCleanupScript(container string) string {
 		shellQuote(container), shellQuote("name=^/"+container+"-next"))
 }
 
+// isComposeSource reports whether the app runs as a Compose stack (raw YAML or
+// a git-backed compose build). Such apps have no single container: the runtime
+// containers are <project>-<service>-<index>, so probing or stopping them by
+// app.ContainerName can only ever report "No such object".
+func isComposeSource(app *Application) bool {
+	return app.SourceType == "raw_compose" || (app.SourceType == "git" && app.BuildType == "compose")
+}
+
+// migrationSourceStateScript reports the source's state as
+// "<STATE>|<KIND>|<TARGET>", where KIND/TARGET say how to address what was
+// found:
+//
+//	RUNNING/STOPPED|container|<name-or-id>
+//	RUNNING/STOPPED|compose|<project>
+//	MISSING||
+//
+// The record is not trusted for the live name: an adopted container keeps the
+// name it had before adoption (AdoptContainer), a Compose service may carry an
+// explicit `container_name`, and a stack is addressed by project, never by
+// app.ContainerName (which is only the default derived name).
+//
+// MISSING is a legitimate answer for a migration: the container or stack may
+// have been removed by hand, or the app may never have been deployed on this
+// host. There is no writer to quiesce in that case, so the run continues
+// instead of failing. A probe that cannot answer at all (Docker unreachable,
+// permission denied) still fails closed — silently treating it as "nothing is
+// running" would tar a volume that may have a live writer.
+func migrationSourceStateScript(app *Application) string {
+	var containers, projects []string
+	addContainer := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
+		}
+		for _, cur := range containers {
+			if cur == name {
+				return
+			}
+		}
+		containers = append(containers, name)
+	}
+	addProject := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
+		}
+		for _, cur := range projects {
+			if cur == name {
+				return
+			}
+		}
+		projects = append(projects, name)
+	}
+	addContainer(app.ContainerName)
+	addContainer(app.AdoptContainer)
+	if len(containers) == 0 {
+		addContainer("watchman-app-" + app.ID)
+	}
+	addProject("watchman-" + app.ID)
+	addProject(app.AdoptComposeProject)
+
+	var b strings.Builder
+	b.WriteString("set -e\n")
+	// A dead Docker daemon must not look like "nothing is running".
+	b.WriteString("docker version --format '{{.Server.Version}}' >/dev/null 2>&1 || { echo 'Docker 不可用' >&2; exit 1; }\n")
+	projectProbe := "for P in " + quoteList(projects) + "; do\n" +
+		"  if [ -n \"$(docker ps -q --filter label=com.docker.compose.project=\"$P\")\" ]; then echo \"RUNNING|compose|$P\"; exit 0; fi\n" +
+		"  if [ -n \"$(docker ps -aq --filter label=com.docker.compose.project=\"$P\")\" ]; then echo \"STOPPED|compose|$P\"; exit 0; fi\n" +
+		"done\n"
+	if isComposeSource(app) {
+		b.WriteString(projectProbe)
+	}
+	// Single-container candidates, then the platform label as the last resort
+	// (covers a container renamed or adopted under a name the record never
+	// learned). Compose sources still fall through to this: a stack adopted as
+	// a single container keeps its original name.
+	b.WriteString("for C in " + quoteList(containers) + "; do\n")
+	b.WriteString("  if OUT=$(docker inspect --format '{{.State.Running}}' \"$C\" 2>/dev/null); then\n")
+	b.WriteString("    case \"$OUT\" in\n")
+	b.WriteString("      true) echo \"RUNNING|container|$C\" ;;\n")
+	b.WriteString("      false) echo \"STOPPED|container|$C\" ;;\n")
+	b.WriteString("    esac\n")
+	b.WriteString("    exit 0\n")
+	b.WriteString("  fi\n")
+	b.WriteString("done\n")
+	b.WriteString("ID=$(docker ps -aq --filter label=watchman.app=" + shellQuote(app.ID) + " | head -n 1)\n")
+	b.WriteString("if [ -n \"$ID\" ]; then\n")
+	b.WriteString("  if [ \"$(docker inspect --format '{{.State.Running}}' \"$ID\")\" = \"true\" ]; then echo \"RUNNING|container|$ID\"; else echo \"STOPPED|container|$ID\"; fi\n")
+	b.WriteString("  exit 0\n")
+	b.WriteString("fi\n")
+	if !isComposeSource(app) {
+		// Last resort for a record classified as single-container that is in
+		// fact driven by Compose: the container then has no watchman.app label
+		// and only the project label identifies it (explicit container_name, or
+		// a stack adopted from outside the platform).
+		b.WriteString(projectProbe)
+	}
+	b.WriteString("echo 'MISSING||'\n")
+	return b.String()
+}
+
+// quoteList renders shell-quoted words for a `for X in ...` list.
+func quoteList(items []string) string {
+	q := make([]string, 0, len(items))
+	for _, it := range items {
+		q = append(q, shellQuote(it))
+	}
+	return strings.Join(q, " ")
+}
+
+// parseMigrationSourceState decodes the three-field probe output.
+func parseMigrationSourceState(stdout string) (state, kind, target string) {
+	parts := strings.SplitN(strings.TrimSpace(stdout), "|", 3)
+	if len(parts) != 3 {
+		return "", "", ""
+	}
+	return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]), parts[2]
+}
+
+// migrationSourceStopScript quiesces exactly what the probe found. A Compose
+// stack is stopped through its project label, so a drifted/missing compose file
+// cannot make the stop silently miss the running containers.
+func migrationSourceStopScript(kind, target string) string {
+	if kind == "compose" {
+		return fmt.Sprintf("docker stop $(docker ps -q --filter label=com.docker.compose.project=%s)", shellQuote(target))
+	}
+	return fmt.Sprintf("docker stop %s", shellQuote(target))
+}
+
 // gitComposeFile resolves the compose file of a git-backed compose app, with
 // the same defaulting as the deploy path (Dockerfile field holds the compose
 // file path for compose builds; empty or "Dockerfile" means compose.yaml).
@@ -367,6 +496,12 @@ func (e *Engine) runMigration(ctx context.Context, app *Application, dep *Deploy
 	// the record — a rollback that itself failed must never look like a
 	// clean failure-with-rollback.
 	sourceWasRunning := false
+	// What Stage 1 actually found (container name/ID, or compose project) and
+	// how to address it. The recorded ContainerName can differ from the live
+	// container (adopted containers, an explicit container_name/rename), so
+	// stop/restart must follow the live target, never the record.
+	sourceKind := ""
+	sourceTarget := ""
 	rollback := func(cause error) []string {
 		var issues []string
 		logBuf.WriteString(fmt.Sprintf("\n[ROLLBACK] 迁移失败: %v\n[ROLLBACK] 回滚应用至源主机 %s\n", cause, oldHostID))
@@ -398,7 +533,16 @@ func (e *Engine) runMigration(ctx context.Context, app *Application, dep *Deploy
 		}
 		if sourceWasRunning && sourceHub != nil {
 			restartCmd := fmt.Sprintf("docker start %s", shellQuote(container))
-			if app.SourceType == "raw_compose" {
+			switch {
+			case sourceKind == "compose":
+				// Restart exactly the containers the probe found stopped; no
+				// compose file (which may have drifted) is needed.
+				restartCmd = fmt.Sprintf("docker start $(docker ps -aq --filter label=com.docker.compose.project=%s)", shellQuote(sourceTarget))
+			case sourceTarget != "":
+				// The live container may be an adopted/renamed one whose name
+				// differs from the record.
+				restartCmd = fmt.Sprintf("docker start %s", shellQuote(sourceTarget))
+			case app.SourceType == "raw_compose":
 				restartCmd = fmt.Sprintf("docker compose -f %s -p %s up -d", shellQuote(composePath), shellQuote("watchman-"+app.ID))
 			}
 			restartRes, restartErr := execOnAgent(context.Background(), sourceHub, "mig-rb-start-"+randomToken(4), restartCmd, 90, deployStallSec, nil)
@@ -515,24 +659,34 @@ func (e *Engine) runMigration(ctx context.Context, app *Application, dep *Deploy
 	// ---- Stage 1: quiesce the source container so the volume snapshot is
 	// consistent (no writes racing the tar).
 	if sourceHub != nil {
-		st, stErr := execOnAgent(ctx, sourceHub, "mig-src-state-"+randomToken(4), volumeContainerStateScript(container), 15, deployStallSec, nil)
+		st, stErr := execOnAgent(ctx, sourceHub, "mig-src-state-"+randomToken(4), migrationSourceStateScript(app), 15, deployStallSec, nil)
 		// A failed probe must fail closed: proceeding to tar while the
 		// source keeps writing would pack a torn snapshot. (A clean
-		// STOPPED answer only means there is nothing to stop.)
+		// STOPPED answer only means there is nothing to stop; MISSING
+		// means the container is already gone and nothing can write.)
 		if stErr != nil || st.GetExitCode() != 0 {
 			failRollback("探测源主机容器状态失败: %v", firstErr(stErr, st))
 			return
 		}
-		if strings.TrimSpace(string(st.GetStdout())) == "RUNNING" {
+		state, kind, target := parseMigrationSourceState(string(st.GetStdout()))
+		switch state {
+		case "MISSING":
+			// Removed by hand, or never deployed on this host. The volume
+			// data is still worth migrating; there is no writer to stop.
+			logBuf.WriteString("$ 源主机上未找到容器（可能已删除或从未部署），跳过停止步骤\n")
+		case "STOPPED":
+			// Nothing to do: the snapshot is already consistent.
+		case "RUNNING":
 			sourceWasRunning = true
-			logBuf.WriteString("$ 停止源主机容器(迁移期间不写入)\n")
+			sourceKind, sourceTarget = kind, target
+			logBuf.WriteString(fmt.Sprintf("$ 停止源主机容器(迁移期间不写入): %s\n", target))
 			if cancelled() {
 				return
 			}
-			stopCmd := fmt.Sprintf("docker stop %s", shellQuote(container))
-			if app.SourceType == "raw_compose" {
-				stopCmd = fmt.Sprintf("docker compose -f %s -p %s stop", shellQuote(composePath), shellQuote("watchman-"+app.ID))
-			}
+			// Stop exactly what the probe found: a Compose project by label,
+			// a single container by its live name (which may differ from the
+			// recorded one for adopted or renamed containers).
+			stopCmd := migrationSourceStopScript(kind, target)
 			// A failed stop breaks the snapshot-consistency guarantee the
 			// whole migration rests on: fail and roll back instead of
 			// packing a torn snapshot while the source keeps writing.
@@ -541,6 +695,9 @@ func (e *Engine) runMigration(ctx context.Context, app *Application, dep *Deploy
 				failRollback("停止源主机容器失败: %v", firstErr(stopErr, stopRes))
 				return
 			}
+		default:
+			failRollback("探测源主机容器状态失败: 无法识别的返回 %q", strings.TrimSpace(string(st.GetStdout())))
+			return
 		}
 	}
 
@@ -764,9 +921,16 @@ func (e *Engine) runMigration(ctx context.Context, app *Application, dep *Deploy
 	}
 	if req.CleanSource && sourceHub != nil {
 		cleanCmd := targetContainerCleanupScript(container) + fmt.Sprintf("; docker rm -f %s 2>/dev/null || true", shellQuote(container+"-prev"))
-		if app.SourceType == "raw_compose" {
+		switch {
+		case sourceKind == "compose" && sourceTarget != "":
+			cleanCmd = fmt.Sprintf("docker rm -f $(docker ps -aq --filter label=com.docker.compose.project=%s) 2>/dev/null || true", shellQuote(sourceTarget))
+		case sourceKind == "container" && sourceTarget != "":
+			// Clean the container the probe actually found, not a recorded
+			// name that may never have matched an adopted/renamed container.
+			cleanCmd = targetContainerCleanupScript(sourceTarget) + fmt.Sprintf("; docker rm -f %s 2>/dev/null || true", shellQuote(sourceTarget+"-prev"))
+		case app.SourceType == "raw_compose":
 			cleanCmd = fmt.Sprintf("docker compose -f %s -p %s down --remove-orphans 2>/dev/null || true", shellQuote(composePath), shellQuote("watchman-"+app.ID))
-		} else if app.SourceType == "git" && app.BuildType == "compose" {
+		case app.SourceType == "git" && app.BuildType == "compose":
 			workDir, composeFile := gitComposeLocation(repoDir, app)
 			cleanCmd = fmt.Sprintf("cd %s && docker compose -f %s -p %s down 2>/dev/null || true",
 				shellQuote(workDir), shellQuote(composeFile), shellQuote("watchman-"+app.ID))

@@ -557,3 +557,91 @@ func TestPersistMigrationHostPersistenceFailureKeepsStoredHost(t *testing.T) {
 		t.Fatalf("failed host update desynchronized scheduled job: host=%q found=%v", job.HostID, ok)
 	}
 }
+
+// A single-container source is probed by name: the recorded name first, then
+// the adopted name (which is what the live container is actually called), then
+// the platform label. A missing container is reported as MISSING instead of
+// failing the whole migration.
+func TestMigrationSourceStateScriptSingleContainer(t *testing.T) {
+	app := &Application{
+		ID:             "app_x",
+		SourceType:     "image",
+		ContainerName:  "watchman-app-service-dnsmng-m5nv2b",
+		AdoptContainer: "dns-mng-backend",
+	}
+	script := migrationSourceStateScript(app)
+	for _, want := range []string{
+		"docker version",
+		"docker inspect",
+		"'watchman-app-service-dnsmng-m5nv2b' 'dns-mng-backend'",
+		"label=watchman.app='app_x'",
+		"MISSING||",
+		// Last-resort project probe: a record classified as single-container may
+		// still be driven by Compose, where only the project label identifies it.
+		`label=com.docker.compose.project="$P"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("script missing %q:\n%s", want, script)
+		}
+	}
+	// The container name must be tried before any label fallback, otherwise a
+	// live single container is never found by its own name.
+	if strings.Index(script, "'watchman-app-service-dnsmng-m5nv2b'") > strings.Index(script, "label=watchman.app='app_x'") {
+		t.Errorf("container candidates must precede the label fallback:\n%s", script)
+	}
+}
+
+// Compose sources have no single container name: probing app.ContainerName can
+// only ever yield "No such object", so the probe goes through the project label
+// (platform project plus an adopted project) and distinguishes a stopped stack
+// from a missing one.
+func TestMigrationSourceStateScriptCompose(t *testing.T) {
+	for _, app := range []*Application{
+		{ID: "app_x", SourceType: "raw_compose", AdoptComposeProject: "dns-mng"},
+		{ID: "app_x", SourceType: "git", BuildType: "compose"},
+	} {
+		script := migrationSourceStateScript(app)
+		for _, want := range []string{
+			"docker version",
+			`label=com.docker.compose.project="$P"`,
+			"'watchman-app_x'",
+			"MISSING||",
+		} {
+			if !strings.Contains(script, want) {
+				t.Errorf("%s/%s script missing %q:\n%s", app.SourceType, app.BuildType, want, script)
+			}
+		}
+	}
+	if !strings.Contains(migrationSourceStateScript(&Application{ID: "app_x", SourceType: "raw_compose", AdoptComposeProject: "dns-mng"}), "'dns-mng'") {
+		t.Error("adopted compose project is not probed")
+	}
+}
+
+func TestParseMigrationSourceState(t *testing.T) {
+	cases := []struct {
+		in                  string
+		state, kind, target string
+	}{
+		{"RUNNING|container|dns-mng-backend\n", "RUNNING", "container", "dns-mng-backend"},
+		{"STOPPED|compose|watchman-app_x", "STOPPED", "compose", "watchman-app_x"},
+		{"MISSING||", "MISSING", "", ""},
+		{"garbage", "", "", ""},
+	}
+	for _, c := range cases {
+		state, kind, target := parseMigrationSourceState(c.in)
+		if state != c.state || kind != c.kind || target != c.target {
+			t.Errorf("parse(%q) = %q/%q/%q, want %q/%q/%q", c.in, state, kind, target, c.state, c.kind, c.target)
+		}
+	}
+}
+
+func TestMigrationSourceStopScript(t *testing.T) {
+	if got := migrationSourceStopScript("container", "dns-mng-backend"); got != "docker stop 'dns-mng-backend'" {
+		t.Errorf("container stop = %q", got)
+	}
+	got := migrationSourceStopScript("compose", "watchman-app_x")
+	want := "docker stop $(docker ps -q --filter label=com.docker.compose.project='watchman-app_x')"
+	if got != want {
+		t.Errorf("compose stop = %q, want %q", got, want)
+	}
+}

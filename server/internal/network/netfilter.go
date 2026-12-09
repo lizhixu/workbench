@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+
+	"watchman/proto/agentpb"
 )
 
 const (
@@ -14,6 +16,10 @@ const (
 )
 
 const cgnatProbeCmd = `printf "===RESOLV===\n"; cat /etc/resolv.conf 2>/dev/null || true; printf "\n"; cat /run/systemd/resolve/resolv.conf 2>/dev/null || true; printf "\n===ROUTES===\n"; (ip -4 route show table main 2>/dev/null || ip route show 2>/dev/null || true)`
+
+// cgnatProbeFailedWarning is returned on the join task when the auto-mode
+// CGNAT probe could not run (exec error, timeout, nil result, non-zero exit).
+const cgnatProbeFailedWarning = "CGNAT 探测失败，未调整 netfilter 模式（本次未传 --netfilter-mode）。若主机内网 DNS/路由位于 100.64.0.0/10，请在组网配置中显式指定 netfilter_mode=off"
 
 var (
 	cgnatPrefix       = netip.MustParsePrefix("100.64.0.0/10")
@@ -34,11 +40,18 @@ func normalizeNetfilterMode(raw string) (string, bool) {
 	}
 }
 
+// isCGNATUnderlay reports whether addr is an IPv4 address inside 100.64.0.0/10
+// other than Tailscale's own MagicDNS.
+func isCGNATUnderlay(addr netip.Addr) bool {
+	return addr.Is4() && cgnatPrefix.Contains(addr) && addr != tailscaleMagicDNS
+}
+
 // detectCGNATConflict inspects Linux DNS resolver files and main routing table
 // output to determine whether the host underlay uses any IPv4 address inside
 // 100.64.0.0/10 (RFC 6598 CGNAT, e.g. Alibaba Cloud internal DNS 100.100.2.136).
-// Tailscale's own MagicDNS (100.100.100.100), tailscale* interfaces, and lo are
-// excluded to prevent false positives on re-join.
+// Both route destinations and gateways (`via`, including `default via 100.x`)
+// are checked. Tailscale's own MagicDNS (100.100.100.100), tailscale*
+// interfaces, and lo are excluded to prevent false positives on re-join.
 func detectCGNATConflict(probeOutput string) (bool, []string) {
 	var reasons []string
 	seen := make(map[string]struct{})
@@ -72,10 +85,8 @@ func detectCGNATConflict(probeOutput string) (bool, []string) {
 			}
 			fields := strings.Fields(line)
 			if len(fields) >= 2 && fields[0] == "nameserver" {
-				if addr, err := netip.ParseAddr(fields[1]); err == nil && addr.Is4() {
-					if cgnatPrefix.Contains(addr) && addr != tailscaleMagicDNS {
-						addReason("DNS " + addr.String())
-					}
+				if addr, err := netip.ParseAddr(fields[1]); err == nil && isCGNATUnderlay(addr) {
+					addReason("DNS " + addr.String())
 				}
 			}
 
@@ -95,18 +106,38 @@ func detectCGNATConflict(probeOutput string) (bool, []string) {
 				}
 				dst = fields[1]
 			}
-			if dst == "default" {
-				continue
-			}
 
-			iface := ""
+			iface, via := "", ""
 			for i := 0; i+1 < len(fields); i++ {
-				if fields[i] == "dev" {
-					iface = fields[i+1]
-					break
+				switch fields[i] {
+				case "dev":
+					if iface == "" {
+						iface = fields[i+1]
+					}
+				case "via":
+					if via == "" {
+						via = fields[i+1]
+					}
 				}
 			}
 			if strings.HasPrefix(iface, "tailscale") || iface == "lo" {
+				continue
+			}
+			suffix := ""
+			if iface != "" {
+				suffix = " (" + iface + ")"
+			}
+
+			// Gateway inside CGNAT (e.g. `default via 100.64.0.1 dev eth0`):
+			// replies from the gateway arrive on the physical NIC with a
+			// 100.64.0.0/10 source and are dropped by ts-input.
+			if via != "" {
+				if gw, err := netip.ParseAddr(via); err == nil && isCGNATUnderlay(gw) {
+					addReason("网关 " + gw.String() + suffix)
+				}
+			}
+
+			if dst == "default" {
 				continue
 			}
 
@@ -135,28 +166,44 @@ func detectCGNATConflict(probeOutput string) (bool, []string) {
 				continue
 			}
 
-			label := "路由 " + dst
-			if iface != "" {
-				label += " (" + iface + ")"
-			}
-			addReason(label)
+			addReason("路由 " + dst + suffix)
 		}
 	}
 
 	return len(reasons) > 0, reasons
 }
 
+// cgnatProbe is the outcome of the auto-mode CGNAT probe.
+type cgnatProbe struct {
+	Failed   bool // probe could not run: exec error, timeout, nil result or non-zero exit
+	Conflict bool
+	Reasons  []string
+}
+
+// evalCGNATProbe turns the raw exec result of cgnatProbeCmd into a cgnatProbe.
+// cgnatProbeCmd ends every sub-command with `|| true`, so a non-zero exit
+// means the probe itself did not run properly and is treated as a failure.
+func evalCGNATProbe(res *agentpb.ExecResult, err error) cgnatProbe {
+	if err != nil || res == nil || res.ExitCode != 0 {
+		return cgnatProbe{Failed: true}
+	}
+	conflict, reasons := detectCGNATConflict(string(res.Stdout))
+	return cgnatProbe{Conflict: conflict, Reasons: reasons}
+}
+
 type netfilterResolution struct {
-	EffectiveMode string // "", "on", "nodivert", "off" ("" on Windows)
+	EffectiveMode string // "" = do not pass --netfilter-mode (Windows, or auto probe failed)
 	AutoMitigated bool
 	Notice        string
 	Warning       string
 }
 
 // resolveNetfilterMode decides the effective --netfilter-mode flag and any
-// informational notice or warning to return on the join task.
-func resolveNetfilterMode(shell, requested string, hasRouterRole, conflict bool, reasons []string) netfilterResolution {
-	if shell == "powershell" {
+// informational notice or warning to return on the join task. isWindows is
+// derived from the host OS (Windows tailscale has no --netfilter-mode flag).
+// probe is only consulted in auto mode.
+func resolveNetfilterMode(isWindows bool, requested string, hasRouterRole bool, probe cgnatProbe) netfilterResolution {
+	if isWindows {
 		return netfilterResolution{}
 	}
 
@@ -173,11 +220,20 @@ func resolveNetfilterMode(shell, requested string, hasRouterRole, conflict bool,
 		return res
 	}
 
-	if !conflict {
+	// Probe failed: we know nothing about the underlay, so do not touch the
+	// netfilter mode at all (omit the flag) and tell the operator.
+	if probe.Failed {
+		return netfilterResolution{Warning: cgnatProbeFailedWarning}
+	}
+
+	// No conflict: keep the explicit "on" (tailscaled's Linux default). It is
+	// required to undo an earlier auto-mitigated "off": `tailscale up` refuses
+	// to run when a previously non-default flag is omitted.
+	if !probe.Conflict {
 		return netfilterResolution{EffectiveMode: NetfilterOn}
 	}
 
-	joined := strings.Join(reasons, "、")
+	joined := strings.Join(probe.Reasons, "、")
 	if !hasRouterRole {
 		return netfilterResolution{
 			EffectiveMode: NetfilterOff,

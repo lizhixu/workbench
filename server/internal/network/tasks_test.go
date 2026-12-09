@@ -87,6 +87,21 @@ func TestTaskStoreSetJoinResult(t *testing.T) {
 	}
 }
 
+func TestTaskStoreJoinNetfilterProbeFailed(t *testing.T) {
+	s := NewTaskStore()
+	task, _ := s.Start("host-2", TaskKindJoin)
+	nf := resolveNetfilterMode(false, NetfilterAuto, false, cgnatProbe{Failed: true})
+	s.SetJoinNetfilter(task, nf.EffectiveMode, nf.Warning)
+	s.Finish(task, TaskSuccess, "ok", "")
+	got, _ := s.Get(task.ID)
+	if got.NetfilterMode != "" {
+		t.Fatalf("probe failure must not record a netfilter mode, got %q", got.NetfilterMode)
+	}
+	if !strings.Contains(got.Warning, "CGNAT 探测失败，未调整 netfilter 模式") {
+		t.Fatalf("probe failure warning missing: %q", got.Warning)
+	}
+}
+
 func TestTaskStoreGetExpiresFinishedTasks(t *testing.T) {
 	s := NewTaskStore()
 	task, _ := s.Start("host-1", TaskKindInstall)

@@ -2,12 +2,15 @@ package network
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
+
+	"watchman/proto/agentpb"
 )
 
 func TestNormalizeNetfilterMode(t *testing.T) {
@@ -82,6 +85,30 @@ default via 172.16.0.1 dev eth0
 		}
 	})
 
+	t.Run("default gateway inside CGNAT", func(t *testing.T) {
+		out := `===RESOLV===
+nameserver 223.5.5.5
+===ROUTES===
+default via 100.64.0.1 dev eth0
+10.0.0.0/8 via 100.64.0.1 dev eth0
+`
+		conflict, reasons := detectCGNATConflict(out)
+		if !conflict || len(reasons) != 1 || reasons[0] != "网关 100.64.0.1 (eth0)" {
+			t.Fatalf("expected gateway conflict, got (%v, %v)", conflict, reasons)
+		}
+	})
+
+	t.Run("default via tailscale0 or MagicDNS gateway is ignored", func(t *testing.T) {
+		out := `===ROUTES===
+default via 100.64.0.1 dev tailscale0
+default via 100.100.100.100 dev eth0
+default via 172.16.0.1 dev eth0
+`
+		if conflict, reasons := detectCGNATConflict(out); conflict {
+			t.Fatalf("expected no conflict, got %v", reasons)
+		}
+	})
+
 	t.Run("tailscale MagicDNS and tailscale0/lo routes do not false positive", func(t *testing.T) {
 		out := `===RESOLV===
 # nameserver 100.100.2.136
@@ -102,39 +129,79 @@ default via 172.16.0.1 dev eth0
 	})
 }
 
+func TestEvalCGNATProbe(t *testing.T) {
+	if p := evalCGNATProbe(nil, errors.New("timeout")); !p.Failed {
+		t.Errorf("exec error must mark probe failed: %+v", p)
+	}
+	if p := evalCGNATProbe(nil, nil); !p.Failed {
+		t.Errorf("nil result must mark probe failed: %+v", p)
+	}
+	if p := evalCGNATProbe(&agentpb.ExecResult{ExitCode: 127}, nil); !p.Failed {
+		t.Errorf("non-zero exit must mark probe failed: %+v", p)
+	}
+	p := evalCGNATProbe(&agentpb.ExecResult{Stdout: []byte("===RESOLV===\nnameserver 100.100.2.136\n")}, nil)
+	if p.Failed || !p.Conflict || len(p.Reasons) != 1 {
+		t.Errorf("unexpected probe: %+v", p)
+	}
+}
+
 func TestResolveNetfilterMode(t *testing.T) {
+	conflictProbe := cgnatProbe{Conflict: true, Reasons: []string{"DNS 100.100.2.136"}}
+
 	t.Run("windows never passes netfilter-mode", func(t *testing.T) {
 		for _, mode := range []string{"auto", "on", "nodivert", "off"} {
-			res := resolveNetfilterMode("powershell", mode, false, true, []string{"DNS 100.100.2.136"})
-			if res.EffectiveMode != "" {
-				t.Errorf("powershell mode %q: got EffectiveMode=%q, want empty", mode, res.EffectiveMode)
+			for _, pr := range []cgnatProbe{conflictProbe, {Failed: true}} {
+				res := resolveNetfilterMode(true, mode, false, pr)
+				if res.EffectiveMode != "" || res.Warning != "" {
+					t.Errorf("windows mode %q: got %+v, want empty", mode, res)
+				}
 			}
 		}
 	})
 
+	t.Run("linux auto + probe failed -> omit flag with warning", func(t *testing.T) {
+		for _, router := range []bool{false, true} {
+			res := resolveNetfilterMode(false, NetfilterAuto, router, cgnatProbe{Failed: true})
+			if res.EffectiveMode != "" || res.AutoMitigated || !strings.Contains(res.Warning, "CGNAT 探测失败，未调整 netfilter 模式") {
+				t.Fatalf("router=%v: unexpected resolution: %+v", router, res)
+			}
+			args := strings.Join(buildJoinArgs("bash", "k", "", true, "", false, "", false, res.EffectiveMode), " ")
+			if strings.Contains(args, "--netfilter-mode") {
+				t.Fatalf("probe failure must not pass --netfilter-mode: %q", args)
+			}
+		}
+	})
+
+	t.Run("linux explicit mode ignores probe failure", func(t *testing.T) {
+		res := resolveNetfilterMode(false, NetfilterOn, false, cgnatProbe{Failed: true})
+		if res.EffectiveMode != NetfilterOn || res.Warning != "" {
+			t.Fatalf("unexpected resolution: %+v", res)
+		}
+	})
+
 	t.Run("linux auto + conflict + regular node -> off with notice", func(t *testing.T) {
-		res := resolveNetfilterMode("bash", NetfilterAuto, false, true, []string{"DNS 100.100.2.136"})
+		res := resolveNetfilterMode(false, NetfilterAuto, false, conflictProbe)
 		if res.EffectiveMode != NetfilterOff || !res.AutoMitigated || res.Notice == "" || res.Warning != "" {
 			t.Fatalf("unexpected resolution: %+v", res)
 		}
 	})
 
 	t.Run("linux auto + conflict + router role -> on with warning", func(t *testing.T) {
-		res := resolveNetfilterMode("bash", NetfilterAuto, true, true, []string{"DNS 100.100.2.136"})
+		res := resolveNetfilterMode(false, NetfilterAuto, true, conflictProbe)
 		if res.EffectiveMode != NetfilterOn || res.AutoMitigated || res.Warning == "" {
 			t.Fatalf("unexpected resolution: %+v", res)
 		}
 	})
 
 	t.Run("linux auto + no conflict -> on", func(t *testing.T) {
-		res := resolveNetfilterMode("bash", NetfilterAuto, false, false, nil)
+		res := resolveNetfilterMode(false, NetfilterAuto, false, cgnatProbe{})
 		if res.EffectiveMode != NetfilterOn || res.AutoMitigated || res.Notice != "" || res.Warning != "" {
 			t.Fatalf("unexpected resolution: %+v", res)
 		}
 	})
 
 	t.Run("linux explicit off + router role -> off with warning", func(t *testing.T) {
-		res := resolveNetfilterMode("bash", NetfilterOff, true, false, nil)
+		res := resolveNetfilterMode(false, NetfilterOff, true, cgnatProbe{})
 		if res.EffectiveMode != NetfilterOff || res.Warning == "" {
 			t.Fatalf("unexpected resolution: %+v", res)
 		}
@@ -142,7 +209,7 @@ func TestResolveNetfilterMode(t *testing.T) {
 
 	t.Run("linux explicit nodivert/on honored", func(t *testing.T) {
 		for _, m := range []string{NetfilterNodivert, NetfilterOn} {
-			res := resolveNetfilterMode("sh", m, true, true, []string{"DNS 100.100.2.136"})
+			res := resolveNetfilterMode(false, m, true, conflictProbe)
 			if res.EffectiveMode != m || res.Warning != "" {
 				t.Fatalf("mode %q: unexpected resolution: %+v", m, res)
 			}

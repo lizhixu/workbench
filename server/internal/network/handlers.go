@@ -700,6 +700,7 @@ func (h *Handlers) joinNode(c *gin.Context) {
 
 	go h.runJoinTask(task, hub, joinTaskParams{
 		shell:             agentShell,
+		isWindows:         isWindowsAgent(agent),
 		authKey:           authKey,
 		serverURL:         serverURL,
 		acceptRoutes:      acceptRoutes,
@@ -722,6 +723,7 @@ func (h *Handlers) joinNode(c *gin.Context) {
 
 type joinTaskParams struct {
 	shell             string
+	isWindows         bool // from host OS, not the shell
 	authKey           string
 	serverURL         string
 	acceptRoutes      bool
@@ -738,14 +740,11 @@ type joinTaskParams struct {
 // on the task, including the new mesh IP and whether it changed.
 func (h *Handlers) runJoinTask(task *NetworkTask, hub *rpc.Hub, p joinTaskParams) {
 	hasRouterRole := strings.TrimSpace(p.advertiseRoutes) != "" || p.advertiseExitNode
-	var conflict bool
-	var reasons []string
-	if p.shell != "powershell" && p.netfilterMode == NetfilterAuto {
-		if probeRes, probeErr := h.runExecWithTimeout(hub, cgnatProbeCmd, p.shell, 10); probeErr == nil && probeRes != nil {
-			conflict, reasons = detectCGNATConflict(string(probeRes.Stdout))
-		}
+	var probe cgnatProbe
+	if !p.isWindows && p.netfilterMode == NetfilterAuto {
+		probe = evalCGNATProbe(h.runExecWithTimeout(hub, cgnatProbeCmd, p.shell, 10))
 	}
-	nf := resolveNetfilterMode(p.shell, p.netfilterMode, hasRouterRole, conflict, reasons)
+	nf := resolveNetfilterMode(p.isWindows, p.netfilterMode, hasRouterRole, probe)
 	cmd := strings.Join(buildJoinArgs(p.shell, p.authKey, p.serverURL, p.acceptRoutes, p.advertiseRoutes, p.advertiseExitNode, p.hostname, p.reset, nf.EffectiveMode), " ")
 
 	res, err := h.runExecWithTimeout(hub, cmd, p.shell, 90)
@@ -1095,7 +1094,7 @@ func agentShellFor(agent *rpc.Agent) string {
 	if agent == nil {
 		return "bash"
 	}
-	if strings.Contains(strings.ToLower(agent.OS), "windows") {
+	if isWindowsAgent(agent) {
 		return "powershell"
 	}
 	distro := strings.ToLower(agent.Distro)
@@ -1103,6 +1102,12 @@ func agentShellFor(agent *rpc.Agent) string {
 		return "sh"
 	}
 	return "bash"
+}
+
+// isWindowsAgent reports whether the agent host OS is Windows. OS-level
+// decisions (e.g. --netfilter-mode support) use this rather than the shell.
+func isWindowsAgent(agent *rpc.Agent) bool {
+	return agent != nil && strings.Contains(strings.ToLower(agent.OS), "windows")
 }
 
 // runExec runs cmd on hostID using a shell that matches the host OS.

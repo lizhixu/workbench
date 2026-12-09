@@ -6,9 +6,11 @@
 # artifacts; the `stable` channel resolves via /releases/latest, `beta`
 # via the releases API, and --version pins an exact tag.
 #
-# Manual runs (workflow_dispatch) build + package only and upload the
-# tarballs as workflow artifacts — no release is created. Useful for
-# validating the pipeline before cutting a real tag.
+# Manual runs (workflow_dispatch) must name an EXISTING release tag
+# (v1.2.3 / v1.2.3-beta.N, validated by scripts/verify-tag.sh); the job
+# checks out that tag and builds + packages it, uploading workflow
+# artifacts only — no release is created. Free-form / non-tag versions are
+# rejected so they can never reach manifest.json (AGENTS.md rule 3).
 name: Release
 
 on:
@@ -18,9 +20,8 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version label for the dist tarball (e.g. v1.2.3-ci-test)'
+        description: 'Existing release tag to rebuild (e.g. v1.2.3 or v1.2.3-beta.1); must exist as refs/tags/<tag>'
         required: true
-        default: 'v0.0.0-ci'
 
 permissions:
   contents: write # create GitHub Releases
@@ -58,16 +59,40 @@ jobs:
         if: github.event_name == 'push'
         run: bash scripts/verify-tag.sh "${GITHUB_REF_NAME}"
 
+      # 手动触发只允许重建已存在的正式 tag：先校验 refs/tags/$TAG 存在且命名合法，
+      # 再检出该 tag，保证 manifest 版本号与构建源码均 100% 来自 tag。
+      - name: Verify and check out manual tag
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          INPUT_TAG: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="$INPUT_TAG"
+          if ! printf '%s' "$TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.[1-9][0-9]*)?$'; then
+            echo "::error::版本 $TAG 非法：手动触发仅接受 v1.2.3 或 v1.2.3-beta.N"
+            exit 1
+          fi
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "::error::refs/tags/${TAG} 不存在：手动触发只能重建已推送的 tag，禁止填写任意版本"
+            exit 1
+          fi
+          bash scripts/verify-tag.sh "$TAG"
+          git checkout --detach "refs/tags/${TAG}^{commit}"
+
       - name: Resolve version metadata
         id: meta
+        env:
+          INPUT_TAG: ${{ inputs.version }}
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.version }}"
+            TAG="${INPUT_TAG}"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
-          case "$TAG" in v*) ;; *) TAG="v$TAG";; esac
+          # 不做任何版本补全/拼接：TAG 必须就是已校验的 tag 本身
+          git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null \
+            || { echo "::error::refs/tags/${TAG} 不存在，拒绝写入 manifest"; exit 1; }
           COMMIT="$(git rev-parse --short HEAD)"
           BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           if [[ "$TAG" == *-* ]]; then PRERELEASE="true"; else PRERELEASE="false"; fi

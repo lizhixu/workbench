@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"watchman/proto/agentpb"
@@ -92,13 +93,20 @@ type Engine struct {
 	log   *slog.Logger
 	// appVols executes kind=app_volume jobs; nil until wired in main.
 	appVols     AppVolumeHost
-	onJobResult func(job *Job, err error)
+	onJobResult atomic.Pointer[func(job *Job, err error)]
 }
 
-// SetOnJobResult registers a callback invoked asynchronously when a scheduled
-// snapshot job finishes.
+// SetOnJobResult registers a callback invoked when a scheduled snapshot job
+// finishes. The scheduler calls it synchronously, right after Run returns, on
+// the per-job goroutine it spawned for that run; a slow callback therefore
+// delays only that job's goroutine, not the cron sweep. Safe to call
+// concurrently with running jobs.
 func (e *Engine) SetOnJobResult(fn func(job *Job, err error)) {
-	e.onJobResult = fn
+	if fn == nil {
+		e.onJobResult.Store(nil)
+		return
+	}
+	e.onJobResult.Store(&fn)
 }
 
 // NewEngine creates the backup execution engine.

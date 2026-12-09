@@ -636,6 +636,32 @@ func main() {
 		}
 		return ""
 	})
+	// Explicit cert_id carried with a panel domain change is validated (exists,
+	// covers the new domain, key material present) before the write enables
+	// HTTPS; a non-covering certificate rejects the write without persisting.
+	settingsStore.SetPanelCertVerifier(func(certID, domain string) error {
+		c, ok := certHub.Get(certID)
+		if !ok || c == nil {
+			return fmt.Errorf("证书 %s 不存在", certID)
+		}
+		if c.Status == "pending" || c.Status == "failed" {
+			return fmt.Errorf("证书 %s 尚未签发成功", certID)
+		}
+		covered := false
+		for _, san := range c.Domains {
+			if cert.DomainCovers(san, domain) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return fmt.Errorf("证书 %s 不覆盖域名 %s", certID, domain)
+		}
+		if c.CertPEM == "" || c.KeyPEM == "" {
+			return fmt.Errorf("证书 %s 缺少证书或私钥材料", certID)
+		}
+		return nil
+	})
 	settingsStore.SetOnPanelDomainChange(func(oldDomain, newDomain string) { certHub.PauseOrphanedIPCerts() })
 	alertMonitor.SetCertExpiryReminderDays(func() int { return settingsStore.CertExpiryReminderDays() })
 	go alertMonitor.Start(ctx, 30*time.Second)
@@ -862,6 +888,10 @@ func main() {
 			ops.Stop()
 		}
 	}
+
+	// Flush pending alert events: HTTP and agent streams are closed, so no new
+	// events can arrive; Stop writes the last delayed-persist batch to disk.
+	alertMonitor.Stop()
 
 	log.Info("bye")
 }

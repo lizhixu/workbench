@@ -17,12 +17,12 @@ import (
 
 // HostInfo is a snapshot of an agent's state used for rule evaluation.
 type HostInfo struct {
-	ID              string
-	Hostname        string
-	Groups          []string
-	Status          string // online / offline
-	Metrics         *agentpb.MetricsSample
-	ReconnectReason string // "upgrade", "maintenance"
+	ID                   string
+	Hostname             string
+	Groups               []string
+	Status               string // online / offline
+	Metrics              *agentpb.MetricsSample
+	ReconnectReason      string // "upgrade", "maintenance"
 	TrafficLimitGB       float64
 	TrafficCalcType      string
 	TrafficResetDay      int
@@ -267,8 +267,10 @@ func (m *Monitor) Start(ctx context.Context, interval time.Duration) {
 	for {
 		select {
 		case <-ctx.Done():
+			m.flushStore()
 			return
 		case <-m.stop:
+			m.flushStore()
 			return
 		case <-ticker.C:
 			m.evaluate()
@@ -276,11 +278,24 @@ func (m *Monitor) Start(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// Stop halts the monitor.
+// Stop halts the monitor and synchronously flushes pending persistence so the
+// last coalesced batch is never lost.
 func (m *Monitor) Stop() {
 	m.stopOnce.Do(func() {
 		close(m.stop)
 	})
+	m.flushStore()
+}
+
+// flushStore closes the store's deferred writer (idempotent): pending data is
+// written now and later writes persist synchronously.
+func (m *Monitor) flushStore() {
+	if m.store == nil {
+		return
+	}
+	if err := m.store.Close(); err != nil {
+		m.log.Warn("alert store final flush failed", "err", err)
+	}
 }
 
 func (m *Monitor) evaluate() {
@@ -379,48 +394,13 @@ func (m *Monitor) evaluate() {
 // suppressStorm detects alert storms (>20 events in 5 min) and merges them
 // into a single critical summary event, downgrading the originals to info.
 func (m *Monitor) suppressStorm() {
-	now := time.Now()
-	windowStart := now.Add(-5 * time.Minute)
-
-	m.store.mu.Lock()
-	var recent []*Event
-	for _, e := range m.store.events {
-		if e.FiredAt.After(windowStart) && !e.Resolved {
-			recent = append(recent, e)
-		}
-	}
-	// Only suppress if we crossed the threshold and haven't already summarized
-	// this storm (avoid re-summarizing every tick). We detect "already
-	// summarized" by checking if a storm summary event exists in this window.
-	alreadySummarized := false
-	for _, e := range recent {
-		if e.RuleID == "__storm__" {
-			alreadySummarized = true
-			break
-		}
-	}
-	if len(recent) < 20 || alreadySummarized {
-		m.store.mu.Unlock()
+	// Only suppress once per storm: collapseStorm skips windows that already
+	// contain a storm summary event.
+	summary, n := m.store.collapseStorm(time.Now(), 5*time.Minute, 20)
+	if summary == nil {
 		return
 	}
-
-	// Downgrade all recent events to info severity.
-	for _, e := range recent {
-		e.Severity = SeverityInfo
-	}
-	// Build a storm summary.
-	summary := &Event{
-		ID:       randomID(),
-		RuleID:   "__storm__",
-		RuleName: "告警风暴",
-		Severity: SeverityCritical,
-		Message:  fmt.Sprintf("告警风暴：过去 5 分钟内触发 %d 条告警，已合并降噪", len(recent)),
-		FiredAt:  now,
-	}
-	m.store.events = append(m.store.events, summary)
-	m.store.mu.Unlock()
-	_ = m.store.persist()
-	m.log.Warn("alert storm suppressed", "count", len(recent))
+	m.log.Warn("alert storm suppressed", "count", n)
 	// AI-generate a storm summary interpretation.
 	m.interpretAsync(summary)
 }
@@ -516,7 +496,7 @@ func (m *Monitor) checkHostTraffic(host HostInfo) {
 				}
 				if inApp {
 					m.store.addEvent(event)
-					_ = m.store.persist()
+					m.store.markDirty()
 				}
 				m.log.Warn("traffic quota alert fired", "host", host.Hostname, "severity", sev, "msg", msg)
 				if allowWH {
@@ -765,7 +745,7 @@ func (m *Monitor) checkCertExpiry(certs []CertInfo) {
 				}
 				if inApp {
 					m.store.addEvent(event)
-					_ = m.store.persist()
+					m.store.markDirty()
 				}
 				m.log.Info("certificate expiry reminder fired", "cert", c.ID, "domains", domains, "days_left", daysLeft)
 				if allowWH {
@@ -926,7 +906,7 @@ func (m *Monitor) checkRule(rule *Rule, host HostInfo) {
 			}
 			if inApp {
 				m.store.addEvent(event)
-				_ = m.store.persist()
+				m.store.markDirty()
 			}
 			m.log.Warn("alert fired", "rule", rule.Name, "host", host.Hostname, "severity", rule.Severity, "msg", message)
 			if allowWH {
@@ -1083,28 +1063,14 @@ func (m *Monitor) interpretAsync(event *Event) {
 		if err != nil || interpretation == "" {
 			return
 		}
-		m.store.mu.Lock()
-		for _, e := range m.store.events {
-			if e.ID == event.ID {
-				e.AIInterpretation = interpretation
-				break
-			}
-		}
-		m.store.mu.Unlock()
-		_ = m.store.persist()
+		m.store.SetAIInterpretation(event.ID, interpretation)
 	}()
 }
 
 func (m *Monitor) resolveEvent(ruleID, hostID string) {
-	m.store.mu.Lock()
-	for _, e := range m.store.events {
-		if e.RuleID == ruleID && e.HostID == hostID && !e.Resolved {
-			e.Resolved = true
-			e.ResolvedAt = time.Now()
-		}
-	}
-	m.store.mu.Unlock()
-	_ = m.store.persist()
+	m.store.resolveWhere(func(e *Event) bool {
+		return e.RuleID == ruleID && e.HostID == hostID
+	})
 }
 
 // resolveLegacyEvent marks only the untiered reminders written before dedup
@@ -1112,34 +1078,17 @@ func (m *Monitor) resolveEvent(ruleID, hostID string) {
 // every unresolved event of the rule, which would wipe a tiered reminder that
 // fired earlier in the same evaluation pass.
 func (m *Monitor) resolveLegacyEvent(ruleID, hostID string) {
-	m.store.mu.Lock()
-	changed := false
-	now := time.Now()
-	for _, e := range m.store.events {
-		if e.RuleID == ruleID && e.HostID == hostID && e.DedupKey == "" && !e.Resolved {
-			e.Resolved = true
-			e.ResolvedAt = now
-			changed = true
-		}
-	}
-	m.store.mu.Unlock()
-	if changed {
-		_ = m.store.persist()
-	}
+	m.store.resolveWhere(func(e *Event) bool {
+		return e.RuleID == ruleID && e.HostID == hostID && e.DedupKey == ""
+	})
 }
 
 // resolveCertEvent marks unresolved certificate alerts (matched by CertID)
 // as resolved.
 func (m *Monitor) resolveCertEvent(ruleID, certID string) {
-	m.store.mu.Lock()
-	for _, e := range m.store.events {
-		if e.RuleID == ruleID && e.CertID == certID && !e.Resolved {
-			e.Resolved = true
-			e.ResolvedAt = time.Now()
-		}
-	}
-	m.store.mu.Unlock()
-	_ = m.store.persist()
+	m.store.resolveWhere(func(e *Event) bool {
+		return e.RuleID == ruleID && e.CertID == certID
+	})
 }
 
 func (m *Monitor) notify(e *Event) {
@@ -1294,7 +1243,7 @@ func (m *Monitor) Emit(req EmitRequest) *Event {
 
 	if inApp {
 		m.store.addEvent(ev)
-		_ = m.store.persist()
+		m.store.markDirty()
 	}
 	if allowWH {
 		m.notify(ev)
@@ -1315,20 +1264,7 @@ func (m *Monitor) ResolveByKey(dedupKey string) {
 	m.mu.Lock()
 	delete(m.cooldownUntil, dedupKey)
 	m.mu.Unlock()
-	m.store.mu.Lock()
-	changed := false
-	now := time.Now()
-	for _, e := range m.store.events {
-		if e.DedupKey == dedupKey && !e.Resolved {
-			e.Resolved = true
-			e.ResolvedAt = now
-			changed = true
-		}
-	}
-	m.store.mu.Unlock()
-	if changed {
-		_ = m.store.persist()
-	}
+	m.store.resolveWhere(func(e *Event) bool { return e.DedupKey == dedupKey })
 }
 
 func ruleCategoryAndEventType(rt RuleType) (EventCategory, string) {

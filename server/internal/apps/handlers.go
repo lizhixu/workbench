@@ -176,15 +176,29 @@ apt_lock_hint() {
     _pids=""
     if command -v fuser >/dev/null 2>&1; then
         _pids="$(fuser /var/lib/dpkg/lock-frontend 2>/dev/null | tr -s ' ' ' ')"
+        if [ -n "$_pids" ]; then
+            log "the dpkg frontend lock is held by pid(s):$_pids"
+        fi
+        log "wait for it to finish, then retry:"
+        log "  while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do sleep 2; done"
+    elif command -v lsof >/dev/null 2>&1; then
+        lsof /var/lib/dpkg/lock-frontend 2>/dev/null | while IFS= read -r _l; do log "  $_l"; done
+        log "wait for it to finish, then retry:"
+        log "  while lsof /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do sleep 2; done"
+    else
+        if command -v pgrep >/dev/null 2>&1; then
+            pgrep -a 'apt|dpkg' 2>/dev/null | while IFS= read -r _l; do log "  $_l"; done
+        fi
+        log "wait for it to finish, then retry:"
+        log "  while pgrep 'apt|dpkg' >/dev/null 2>&1; do sleep 2; done"
     fi
-    if [ -n "$_pids" ]; then
-        log "the dpkg frontend lock is held by pid(s):$_pids"
-    fi
-    log "wait for it to finish, then retry:"
-    log "  while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do sleep 2; done"
 }
 
-APT_LOCK_FILE=/tmp/watchman-apt.log
+# Private per-run log files (a fixed /tmp name is shared across runs and
+# writable by other local users); removed on every exit path.
+APT_LOCK_FILE="$(mktemp /tmp/watchman-apt.XXXXXX 2>/dev/null)" || APT_LOCK_FILE="/tmp/watchman-apt.$$.log"
+OFFICIAL_LOG="$(mktemp /tmp/watchman-official.XXXXXX 2>/dev/null)" || OFFICIAL_LOG="/tmp/watchman-official.$$.log"
+trap 'rm -f "$APT_LOCK_FILE" "$OFFICIAL_LOG"' EXIT
 
 # apt_try LOGFILE ARGS... — apt-get that waits for the dpkg lock instead of
 # dying on it. A fresh host routinely has an unattended-upgrades run in flight;
@@ -400,9 +414,19 @@ install_from_official() {
         log "cannot download https://get.docker.com (DNS blocked or unreachable)"
         return 1
     fi
-    sh /tmp/watchman-get-docker.sh || { rm -f /tmp/watchman-get-docker.sh; return 1; }
+    sh /tmp/watchman-get-docker.sh >"$OFFICIAL_LOG" 2>&1
+    _rc=$?
+    cat "$OFFICIAL_LOG" 2>/dev/null || true
     rm -f /tmp/watchman-get-docker.sh
-    return 0
+    if [ "$_rc" -eq 0 ]; then return 0; fi
+    # The official script runs apt as well; a held dpkg lock is not a
+    # reachability problem, so report it as lock contention (rc=2).
+    if grep -qi 'Could not get lock' "$OFFICIAL_LOG" 2>/dev/null; then
+        log "the official script could not acquire the dpkg lock"
+        apt_lock_hint
+        return 2
+    fi
+    return 1
 }
 
 log "starting one-click Docker installation (source: ${DOCKER_INSTALL_SOURCE})"
@@ -413,6 +437,7 @@ case "$DOCKER_INSTALL_SOURCE" in
         log "using the official convenience script only"
         install_from_official; _rc=$?
         [ "$_rc" -eq 0 ] && installed=1
+        [ "$_rc" -eq 2 ] && lock_busy=1
         ;;
     mirror)
         log "using the domestic docker-ce mirrors only"
@@ -436,13 +461,16 @@ case "$DOCKER_INSTALL_SOURCE" in
                     log "the domestic mirrors failed, falling back to the official script"
                     install_from_official; _rc=$?
                     [ "$_rc" -eq 0 ] && installed=1
+                    [ "$_rc" -eq 2 ] && lock_busy=1
                 fi
                 ;;
             intl)
                 log "auto: overseas host, using the official convenience script"
                 install_from_official; _rc=$?
                 [ "$_rc" -eq 0 ] && installed=1
-                if [ "$installed" != "1" ]; then
+                if [ "$_rc" -eq 2 ]; then
+                    lock_busy=1
+                elif [ "$installed" != "1" ]; then
                     log "the official script failed, falling back to the domestic mirrors"
                     install_from_mirrors; _rc=$?
                     [ "$_rc" -eq 0 ] && installed=1
@@ -459,6 +487,7 @@ case "$DOCKER_INSTALL_SOURCE" in
                     log "all domestic mirrors were unusable, falling back to the official script"
                     install_from_official; _rc=$?
                     [ "$_rc" -eq 0 ] && installed=1
+                    [ "$_rc" -eq 2 ] && lock_busy=1
                 fi
                 ;;
         esac
@@ -469,8 +498,8 @@ if [ "$installed" != "1" ]; then
     log "ERROR: Docker could not be installed."
     if [ "$lock_busy" = "1" ]; then
         log "Another apt/dpkg process holds the dpkg frontend lock, so no mirror or official script could install packages."
-        log "Wait for it to finish, then retry the one-click install:"
-        log "  while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do sleep 2; done"
+        log "Wait for it to finish, then retry the one-click install."
+        apt_lock_hint
         exit 1
     fi
     case "$DOCKER_INSTALL_SOURCE" in

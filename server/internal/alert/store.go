@@ -14,8 +14,21 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+// defaultFlushDelay is the coalescing window for deferred persistence: bursts
+// of Emit / tick writes inside this window are merged into one disk write.
+const defaultFlushDelay = 1500 * time.Millisecond
+
+// EventFilter narrows QueryEvents. Empty fields match everything. Status is
+// "", "unread" or "resolved".
+type EventFilter struct {
+	Category string
+	Severity string
+	Status   string
+}
 
 // RuleType enumerates the supported alert rule conditions.
 type RuleType string
@@ -118,6 +131,18 @@ type Store struct {
 	// a restart deliberately restarts every sustain window rather than firing on
 	// a window it never actually observed.
 	pending map[string]time.Time // key = ruleID:hostID
+
+	// persistMu serialises snapshot+write so concurrent persists cannot land
+	// out of order (an older snapshot overwriting a newer one).
+	persistMu sync.Mutex
+	// Deferred persistence: markDirty arms a single timer; Flush writes once.
+	flushMu    sync.Mutex
+	flushTimer *time.Timer
+	flushDelay time.Duration
+	dirty      bool
+	closed     bool
+	// persistWrites counts successful disk writes (observability / tests).
+	persistWrites atomic.Int64
 }
 
 // NewStore loads (or creates) the alert store.
@@ -126,11 +151,12 @@ func NewStore(dataDir string) (*Store, error) {
 		dataDir = filepath.Join(os.TempDir(), "watchman")
 	}
 	s := &Store{
-		rules:     map[string]*Rule{},
-		scenarios: map[string]ScenarioPref{},
-		filePath:  filepath.Join(dataDir, "alerts.json"),
-		firing:    map[string]bool{},
-		pending:   map[string]time.Time{},
+		rules:      map[string]*Rule{},
+		scenarios:  map[string]ScenarioPref{},
+		filePath:   filepath.Join(dataDir, "alerts.json"),
+		firing:     map[string]bool{},
+		pending:    map[string]time.Time{},
+		flushDelay: defaultFlushDelay,
 	}
 	if err := s.load(); err != nil {
 		return nil, err
@@ -319,6 +345,8 @@ func (s *Store) persistLocked() error {
 }
 
 func (s *Store) persist() error {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	s.mu.RLock()
 	p := s.snapshotForPersistLocked()
 	s.mu.RUnlock()
@@ -327,7 +355,68 @@ func (s *Store) persist() error {
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(s.filePath, data)
+	if err := atomicWriteFile(s.filePath, data); err != nil {
+		return err
+	}
+	s.persistWrites.Add(1)
+	return nil
+}
+
+// markDirty schedules a deferred persist. All calls inside flushDelay share a
+// single timer, so a burst of Emit / evaluate writes costs one disk write.
+// After Close the store persists synchronously so nothing is lost.
+// Caller must NOT hold s.mu.
+func (s *Store) markDirty() {
+	s.flushMu.Lock()
+	s.dirty = true
+	if s.closed {
+		s.flushMu.Unlock()
+		_ = s.Flush()
+		return
+	}
+	if s.flushTimer == nil {
+		s.flushTimer = time.AfterFunc(s.flushDelay, s.flushFromTimer)
+	}
+	s.flushMu.Unlock()
+}
+
+func (s *Store) flushFromTimer() {
+	s.flushMu.Lock()
+	s.flushTimer = nil
+	s.flushMu.Unlock()
+	_ = s.Flush()
+}
+
+// Flush writes pending changes immediately (no-op when clean). On failure
+// the store stays dirty so the next markDirty/Flush retries.
+func (s *Store) Flush() error {
+	s.flushMu.Lock()
+	if s.flushTimer != nil {
+		s.flushTimer.Stop()
+		s.flushTimer = nil
+	}
+	if !s.dirty {
+		s.flushMu.Unlock()
+		return nil
+	}
+	s.dirty = false
+	s.flushMu.Unlock()
+	if err := s.persist(); err != nil {
+		s.flushMu.Lock()
+		s.dirty = true
+		s.flushMu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// Close flushes pending changes and switches to synchronous persistence for
+// any late writers. Idempotent.
+func (s *Store) Close() error {
+	s.flushMu.Lock()
+	s.closed = true
+	s.flushMu.Unlock()
+	return s.Flush()
 }
 
 // ---- Rules ----
@@ -387,6 +476,112 @@ func (s *Store) ListEvents(limit int) []*Event {
 	out := make([]*Event, len(s.events))
 	copy(out, s.events)
 	return out
+}
+
+// QueryEvents filters the FULL event list (newest first scan) and returns at
+// most limit matches in chronological order. limit <= 0 means no cap.
+// Filtering before truncation keeps rare categories reachable even when they
+// are older than the most recent `limit` events.
+func (s *Store) QueryEvents(limit int, f EventFilter) []*Event {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*Event, 0)
+	for i := len(s.events) - 1; i >= 0 && (limit <= 0 || len(out) < limit); i-- {
+		e := s.events[i]
+		if f.Category != "" && string(InferCategory(e)) != f.Category {
+			continue
+		}
+		if f.Severity != "" && string(e.Severity) != f.Severity {
+			continue
+		}
+		if f.Status == "unread" && e.Resolved {
+			continue
+		}
+		if f.Status == "resolved" && !e.Resolved {
+			continue
+		}
+		out = append(out, e)
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
+}
+
+// resolveWhere marks every unresolved event matching pred as resolved and
+// schedules a deferred persist when anything changed.
+func (s *Store) resolveWhere(pred func(*Event) bool) bool {
+	s.mu.Lock()
+	changed := false
+	now := time.Now()
+	for _, e := range s.events {
+		if !e.Resolved && pred(e) {
+			e.Resolved = true
+			e.ResolvedAt = now
+			changed = true
+		}
+	}
+	s.mu.Unlock()
+	if changed {
+		s.markDirty()
+	}
+	return changed
+}
+
+// SetAIInterpretation attaches an AI interpretation to an event by ID.
+func (s *Store) SetAIInterpretation(id, text string) {
+	s.mu.Lock()
+	found := false
+	for _, e := range s.events {
+		if e.ID == id {
+			e.AIInterpretation = text
+			found = true
+			break
+		}
+	}
+	s.mu.Unlock()
+	if found {
+		s.markDirty()
+	}
+}
+
+// collapseStorm detects an alert storm (>= threshold unresolved events in the
+// window, not yet summarised), downgrades them to info and appends a critical
+// summary. Returns the summary (nil when no storm) and the event count.
+func (s *Store) collapseStorm(now time.Time, window time.Duration, threshold int) (*Event, int) {
+	windowStart := now.Add(-window)
+	s.mu.Lock()
+	var recent []*Event
+	for _, e := range s.events {
+		if e.FiredAt.After(windowStart) && !e.Resolved {
+			recent = append(recent, e)
+		}
+	}
+	for _, e := range recent {
+		if e.RuleID == "__storm__" {
+			s.mu.Unlock()
+			return nil, 0
+		}
+	}
+	if len(recent) < threshold {
+		s.mu.Unlock()
+		return nil, 0
+	}
+	for _, e := range recent {
+		e.Severity = SeverityInfo
+	}
+	summary := &Event{
+		ID:       randomID(),
+		RuleID:   "__storm__",
+		RuleName: "告警风暴",
+		Severity: SeverityCritical,
+		Message:  fmt.Sprintf("告警风暴：过去 5 分钟内触发 %d 条告警，已合并降噪", len(recent)),
+		FiredAt:  now,
+	}
+	s.events = append(s.events, summary)
+	s.mu.Unlock()
+	s.markDirty()
+	return summary, len(recent)
 }
 
 func (s *Store) addEvent(e *Event) {
@@ -660,6 +855,10 @@ func (s *Store) RemoveHostState(hostID string) {
 	}
 }
 
+// idSeq disambiguates IDs minted within the same clock tick (Windows timer
+// resolution is coarse, so back-to-back Emits could otherwise collide).
+var idSeq atomic.Uint64
+
 func randomID() string {
-	return fmt.Sprintf("%d", time.Now().UnixNano())
+	return fmt.Sprintf("%d%04d", time.Now().UnixNano(), idSeq.Add(1)%10000)
 }

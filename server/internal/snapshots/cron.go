@@ -57,8 +57,8 @@ func (e *Engine) runDue(now time.Time, log *slog.Logger) {
 			if err != nil {
 				log.Warn("scheduled backup failed", "job", j.ID, "err", err)
 			}
-			if e.onJobResult != nil {
-				e.onJobResult(j, err)
+			if cb := e.onJobResult.Load(); cb != nil {
+				(*cb)(j, err)
 			}
 		}(job)
 	}

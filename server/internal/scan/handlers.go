@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"watchman/proto/agentpb"
@@ -18,7 +20,7 @@ type Handlers struct {
 	reg        *rpc.Registry
 	store      *Store
 	log        *slog.Logger
-	onComplete func(*ScanJob)
+	onComplete atomic.Pointer[func(*ScanJob)]
 }
 
 // NewHandlers creates scan handlers.
@@ -29,9 +31,31 @@ func NewHandlers(reg *rpc.Registry, store *Store, log *slog.Logger) *Handlers {
 	return &Handlers{reg: reg, store: store, log: log}
 }
 
-// SetOnScanComplete registers a callback invoked asynchronously when a scan finishes.
+// SetOnScanComplete registers a callback invoked asynchronously (in its own
+// goroutine) when a scan finishes. It is safe to call concurrently with
+// running scans; each scan invokes the callback at most once.
 func (h *Handlers) SetOnScanComplete(fn func(*ScanJob)) {
-	h.onComplete = fn
+	if fn == nil {
+		h.onComplete.Store(nil)
+		return
+	}
+	h.onComplete.Store(&fn)
+}
+
+// completionNotifier returns a per-scan notifier that fires the completion
+// callback at most once, no matter how many code paths observe Done.
+func (h *Handlers) completionNotifier() func(*ScanJob) {
+	var once sync.Once
+	return func(job *ScanJob) {
+		if job == nil {
+			return
+		}
+		once.Do(func() {
+			if p := h.onComplete.Load(); p != nil {
+				go (*p)(job)
+			}
+		})
+	}
 }
 
 // Register mounts scan routes. Reads go on rg; triggering a scan runs commands
@@ -75,6 +99,7 @@ func (h *Handlers) triggerScan(c *gin.Context) {
 
 	scanID := "scan-" + randomID()
 	job := h.store.CreateJob(scanID, hostID, hostname, body.Type)
+	notifyComplete := h.completionNotifier()
 
 	// Set up response handler to accumulate scan progress.
 	progressCh := make(chan *agentpb.ScanProgress, 8)
@@ -127,8 +152,12 @@ func (h *Handlers) triggerScan(c *gin.Context) {
 			if prog.GetDone() {
 				job = h.store.GetJob(scanID)
 				cleanupHandler()
-				if job != nil && h.onComplete != nil {
-					go h.onComplete(job)
+				notifyComplete(job)
+				if job == nil {
+					if !clientGone {
+						c.JSON(http.StatusNotFound, gin.H{"error": "scan not found"})
+					}
+					return
 				}
 				if clientGone {
 					// Client already disconnected; persist result and bail silently.
@@ -168,9 +197,7 @@ func (h *Handlers) triggerScan(c *gin.Context) {
 					}
 					h.store.UpdateProgress(scanID, prog.GetProgress(), prog.GetDone(), prog.GetFindingsJson())
 					if prog.GetDone() {
-						if doneJob := h.store.GetJob(scanID); doneJob != nil && h.onComplete != nil {
-							go h.onComplete(doneJob)
-						}
+						notifyComplete(h.store.GetJob(scanID))
 						cleanupHandler()
 						return
 					}

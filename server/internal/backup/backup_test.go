@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -439,5 +440,29 @@ func TestQueuedEventReplayedOnSetOnEvent(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expected queued backup event to replay on SetOnEvent")
+	}
+}
+
+func TestQueuedEventReplayPreservesOrder(t *testing.T) {
+	s, _ := newTestStore(t)
+	const n = 10
+	for i := 0; i < n; i++ {
+		s.emitEvent(BackupNotifyEvent{Kind: "restore_ok", Detail: fmt.Sprintf("ev-%d", i)})
+	}
+
+	got := make(chan string, n)
+	s.SetOnEvent(func(ev BackupNotifyEvent) {
+		got <- ev.Detail
+	})
+
+	for i := 0; i < n; i++ {
+		select {
+		case d := <-got:
+			if want := fmt.Sprintf("ev-%d", i); d != want {
+				t.Fatalf("replay #%d = %q, want %q", i, d, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for replay #%d", i)
+		}
 	}
 }

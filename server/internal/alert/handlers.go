@@ -107,31 +107,19 @@ func (h *Handlers) deleteRule(c *gin.Context) {
 }
 
 func (h *Handlers) listEvents(c *gin.Context) {
-	events := h.store.ListEvents(200)
-	cat := strings.TrimSpace(c.Query("category"))
-	sev := strings.TrimSpace(c.Query("severity"))
 	st := strings.TrimSpace(c.Query("status"))
-	if cat == "" && sev == "" && st == "" {
-		c.JSON(http.StatusOK, gin.H{"data": events})
+	if st != "" && st != "unread" && st != "resolved" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid status: must be unread or resolved"})
 		return
 	}
-	filtered := make([]*Event, 0, len(events))
-	for _, e := range events {
-		if cat != "" && string(InferCategory(e)) != cat {
-			continue
-		}
-		if sev != "" && string(e.Severity) != sev {
-			continue
-		}
-		if st == "unread" && e.Resolved {
-			continue
-		}
-		if st == "resolved" && !e.Resolved {
-			continue
-		}
-		filtered = append(filtered, e)
-	}
-	c.JSON(http.StatusOK, gin.H{"data": filtered})
+	// Filter over the full list first, then cap at 200, so older events of a
+	// rare category are still reachable.
+	events := h.store.QueryEvents(200, EventFilter{
+		Category: strings.TrimSpace(c.Query("category")),
+		Severity: strings.TrimSpace(c.Query("severity")),
+		Status:   st,
+	})
+	c.JSON(http.StatusOK, gin.H{"data": events})
 }
 
 func (h *Handlers) ackEvent(c *gin.Context) {

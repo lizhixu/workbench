@@ -185,3 +185,55 @@ func TestDockerInstallScriptWaitsForDpkgLock(t *testing.T) {
 		t.Error("fetch must retry transient connection resets")
 	}
 }
+
+// apt output goes to a private mktemp file cleaned up by trap, never a fixed
+// shared /tmp name.
+func TestDockerInstallScriptPrivateAptLog(t *testing.T) {
+	if strings.Contains(dockerInstallScript, "APT_LOCK_FILE=/tmp/watchman-apt.log") {
+		t.Error("APT_LOCK_FILE must not be a fixed /tmp path")
+	}
+	for _, want := range []string{
+		`APT_LOCK_FILE="$(mktemp`,
+		`OFFICIAL_LOG="$(mktemp`,
+		`trap 'rm -f "$APT_LOCK_FILE" "$OFFICIAL_LOG"' EXIT`,
+	} {
+		if !strings.Contains(dockerInstallScript, want) {
+			t.Errorf("install script missing %q", want)
+		}
+	}
+}
+
+// The official script runs apt too: its lock failure must be classified as
+// lock contention in every source mode, not as "get.docker.com unreachable".
+func TestDockerInstallScriptOfficialDetectsDpkgLock(t *testing.T) {
+	fn := dockerInstallScript[strings.Index(dockerInstallScript, "install_from_official() {"):]
+	fn = fn[:strings.Index(fn, "\n}\n")]
+	for _, want := range []string{`>"$OFFICIAL_LOG" 2>&1`, `grep -qi 'Could not get lock' "$OFFICIAL_LOG"`, "apt_lock_hint", "return 2"} {
+		if !strings.Contains(fn, want) {
+			t.Errorf("install_from_official missing %q", want)
+		}
+	}
+	off := dockerInstallScript[strings.Index(dockerInstallScript, "    official)\n"):]
+	off = off[:strings.Index(off, ";;")]
+	if !strings.Contains(off, `[ "$_rc" -eq 2 ] && lock_busy=1`) {
+		t.Error("official mode must set lock_busy on a dpkg lock hit")
+	}
+	intl := dockerInstallScript[strings.Index(dockerInstallScript, "intl)\n"):]
+	intl = intl[:strings.Index(intl, ";;")]
+	if strings.Index(intl, "lock_busy=1") < 0 || strings.Index(intl, "lock_busy=1") > strings.Index(intl, "install_from_mirrors") {
+		t.Error("overseas auto must stop before the mirrors when the official script hits the dpkg lock")
+	}
+}
+
+// Without fuser the lock hint still names the holder via lsof or pgrep.
+func TestDockerInstallScriptLockHintFallbacks(t *testing.T) {
+	for _, want := range []string{
+		"command -v fuser",
+		"lsof /var/lib/dpkg/lock-frontend",
+		"pgrep -a 'apt|dpkg'",
+	} {
+		if !strings.Contains(dockerInstallScript, want) {
+			t.Errorf("apt_lock_hint missing fallback %q", want)
+		}
+	}
+}

@@ -106,7 +106,9 @@ type BackupNotifyEvent struct {
 
 // SetOnEvent registers a callback invoked asynchronously on scheduled backup
 // or restore completion/failure. Events raised before the callback was
-// registered (notably the boot-time restore transaction) are replayed here.
+// registered (notably the boot-time restore transaction) are replayed here,
+// in their original order, by a single background goroutine. The callback
+// field is guarded by s.mu, so registration is safe against concurrent emits.
 func (s *Store) SetOnEvent(fn func(BackupNotifyEvent)) {
 	s.mu.Lock()
 	s.onEvent = fn
@@ -118,9 +120,14 @@ func (s *Store) SetOnEvent(fn func(BackupNotifyEvent)) {
 	if fn == nil {
 		return
 	}
-	for _, ev := range pending {
-		go fn(ev)
+	if len(pending) == 0 {
+		return
 	}
+	go func() {
+		for _, ev := range pending {
+			fn(ev)
+		}
+	}()
 }
 
 func (s *Store) emitEvent(ev BackupNotifyEvent) {

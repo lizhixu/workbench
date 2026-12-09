@@ -648,12 +648,21 @@ func windowsInstallScript(serverURL, token, upgradePubKey, grpcHostOverride stri
 	// zero-exit action as success, so RestartOnFailure never fires for it.
 	// The watchdog polls for the agent process and relaunches it whenever it
 	// is missing, covering upgrade restarts, crashes and reboots.
+	//
+	// Values spliced into PowerShell single-quoted strings escape ' as ''.
+	// Once the agent has registered (state.json exists) the watchdog stops
+	// passing -enroll: the one-time token must not be replayed on every
+	// relaunch.
+	psq := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
 	watchdogBody := "$ErrorActionPreference = 'SilentlyContinue'\n" +
 		"$bin = 'C:\\Program Files\\Watchman\\watchman-agent.exe'\n" +
-		"$agentArgs = '-server " + grpcHost + " -enroll " + token + " -state C:\\ProgramData\\Watchman\\state.json" + pubkeyArg + "'\n" +
+		"$state = 'C:\\ProgramData\\Watchman\\state.json'\n" +
+		"$enrollArgs = '-server " + psq(grpcHost) + " -enroll " + psq(token) + " -state C:\\ProgramData\\Watchman\\state.json" + psq(pubkeyArg) + "'\n" +
+		"$runArgs = '-server " + psq(grpcHost) + " -state C:\\ProgramData\\Watchman\\state.json" + psq(pubkeyArg) + "'\n" +
 		"while ($true) {\n" +
 		"    $proc = Get-Process -Name 'watchman-agent' -ErrorAction SilentlyContinue\n" +
 		"    if (-not $proc) {\n" +
+		"        $agentArgs = if (Test-Path -LiteralPath $state) { $runArgs } else { $enrollArgs }\n" +
 		"        Start-Process -FilePath $bin -ArgumentList $agentArgs -WindowStyle Hidden\n" +
 		"        Start-Sleep -Seconds 3\n" +
 		"    } else {\n" +
@@ -704,7 +713,9 @@ Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction Silen
 Get-Process -Name "watchman-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 2
 
-$WatchmanArch = if ($env:PROCESSOR_ARCHITECTURE -match 'ARM64') { "arm64" } else { "amd64" }
+# A 32-bit PowerShell on ARM64 reports x86 in PROCESSOR_ARCHITECTURE; the real
+# architecture is then in PROCESSOR_ARCHITEW6432.
+$WatchmanArch = if ($env:PROCESSOR_ARCHITECTURE -match 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -match 'ARM64') { "arm64" } else { "amd64" }
 Write-Host ">>> Downloading agent binary ($WatchmanArch)..."
 Invoke-WebRequest -Uri "$WatchmanServer/api/v1/agent/binary?os=windows&arch=$WatchmanArch" -OutFile $WatchmanBin -UseBasicParsing
 
@@ -713,6 +724,9 @@ $watchdog = Join-Path $WatchmanDir "watchman-agent-watchdog.ps1"
 Set-Content -Path $watchdog -Value @'
 WATCHDOG_BODY_PLACEHOLDER
 '@ -Encoding UTF8
+# The watchdog carries the enroll token: restrict it to SYSTEM (S-1-5-18) and
+# Administrators (S-1-5-32-544). SIDs keep this working on localized Windows.
+icacls $watchdog /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' | Out-Null
 
 Write-Host ">>> Registering watchdog as scheduled task..."
 $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ('-NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $watchdog + '"')

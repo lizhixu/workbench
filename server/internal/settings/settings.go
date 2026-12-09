@@ -26,6 +26,8 @@ package settings
 
 import (
 	"bytes"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -495,10 +497,18 @@ type Store struct {
 	// the Certificate Center covering a newly bound panel domain so binding
 	// enables HTTPS atomically instead of locking out HTTPS-only ports.
 	panelCertResolver PanelCertResolver
+	// panelCertVerifier, when set, validates an explicit cert_id carried by a
+	// domain-changing write before it is committed with SSL enabled.
+	panelCertVerifier PanelCertVerifier
 }
 
 // PanelCertResolver resolves an existing usable certificate ID for a domain.
 type PanelCertResolver func(domain string) (certID string)
+
+// PanelCertVerifier validates that a Certificate Center record exists, covers
+// domain (SAN match) and has complete private-key material. It returns a
+// user-facing error when the certificate cannot serve the domain.
+type PanelCertVerifier func(certID, domain string) error
 
 // NewStore loads settings from disk, migrating the legacy term_prefs.json on
 // first run.
@@ -901,6 +911,65 @@ func (s *Store) getPanelCertResolver() PanelCertResolver {
 	return s.panelCertResolver
 }
 
+// SetPanelCertVerifier registers the hook that validates an explicit
+// security.panel_ssl_cert_id carried together with a panel domain change.
+func (s *Store) SetPanelCertVerifier(fn PanelCertVerifier) {
+	s.mu.Lock()
+	s.panelCertVerifier = fn
+	s.mu.Unlock()
+}
+
+func (s *Store) getPanelCertVerifier() PanelCertVerifier {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.panelCertVerifier
+}
+
+func (s *Store) currentPanelDomain() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var d string
+	if raw, ok := s.system["security.panel_domain"]; ok {
+		_ = json.Unmarshal(raw, &d)
+	}
+	return strings.TrimSpace(d)
+}
+
+// verifyCustomPanelPEM checks that a custom PEM pair parses, the key matches
+// the leaf, and the leaf covers domain.
+func verifyCustomPanelPEM(certPEM, keyPEM, domain string) error {
+	pair, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
+	if err != nil {
+		return fmt.Errorf("自定义证书或私钥无效: %v", err)
+	}
+	if len(pair.Certificate) == 0 {
+		return fmt.Errorf("自定义证书为空")
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return fmt.Errorf("自定义证书解析失败: %v", err)
+	}
+	if err := leaf.VerifyHostname(domain); err != nil {
+		return fmt.Errorf("自定义证书不覆盖域名 %s", domain)
+	}
+	return nil
+}
+
+// verifyExplicitPanelCert validates the explicit certificate carried by a
+// domain-changing write. Called outside s.mu.
+func (s *Store) verifyExplicitPanelCert(items map[string]json.RawMessage, domain string) error {
+	if id := decodeNonEmptyJSONString(items["security.panel_ssl_cert_id"]); id != "" {
+		if v := s.getPanelCertVerifier(); v != nil {
+			return v(id, domain)
+		}
+		return nil
+	}
+	return verifyCustomPanelPEM(
+		decodeNonEmptyJSONString(items["security.panel_ssl_cert_pem"]),
+		decodeNonEmptyJSONString(items["security.panel_ssl_key_pem"]),
+		domain)
+}
+
 func (s *Store) servingStateProvider() func() ServingState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -916,8 +985,30 @@ func (s *Store) servingStateProvider() func() ServingState {
 func (s *Store) SetMany(scope Scope, username string, items map[string]json.RawMessage) error {
 	// Resolve any matching Certificate Center record BEFORE acquiring s.mu so
 	// Store.mu is never held while calling into cert.Hub.
+	//
+	// The explicit-certificate check below runs on the same side of the lock
+	// for the same reason. TOCTOU consequence: the certificate is validated
+	// against the store/hub state at check time; if it is deleted or the
+	// domain is changed concurrently between this check and the locked
+	// commit, the write may still land with SSL enabled on a certificate
+	// that no longer serves the domain. That window is bounded and
+	// self-reporting (HasActiveCert re-verifies coverage and keeps strict
+	// domain mode, so the panel stays reachable via loopback / the
+	// -reset-panel-domain rescue path) and is preferable to holding s.mu
+	// across a call into cert.Hub.
 	var autoCertID string
 	if scope == ScopeSystem {
+		if rawDom, hasDom := items["security.panel_domain"]; hasDom && itemsHaveExplicitCert(items) {
+			var candDomain string
+			if json.Unmarshal(rawDom, &candDomain) == nil {
+				candDomain = strings.TrimSpace(candDomain)
+				if candDomain != "" && !strings.EqualFold(candDomain, s.currentPanelDomain()) {
+					if err := s.verifyExplicitPanelCert(items, candDomain); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		if rawDom, hasDom := items["security.panel_domain"]; hasDom && !itemsHaveExplicitCert(items) {
 			var candDomain string
 			if json.Unmarshal(rawDom, &candDomain) == nil {
@@ -1127,6 +1218,10 @@ func (s *Store) resetPanelCertOnDomainChange(normed map[string]json.RawMessage, 
 		if _, hasForce := normed["security.panel_force_https"]; !hasForce {
 			normed["security.panel_force_https"] = json.RawMessage("false")
 		}
+		// The explicit certificate was verified (outside the lock, in SetMany)
+		// to cover the new domain: enable HTTPS in the same atomic write so the
+		// binding never lands in the grace state with a valid cert attached.
+		normed["security.panel_ssl_enabled"] = json.RawMessage("true")
 		return true, prev, next
 	}
 

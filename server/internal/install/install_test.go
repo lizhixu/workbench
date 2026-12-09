@@ -324,4 +324,28 @@ func TestWindowsInstallScript_WatchdogSelfRelaunch(t *testing.T) {
 	if stopIdx == -1 || dlIdx == -1 || stopIdx > dlIdx {
 		t.Errorf("windowsInstallScript must stop running watchman-agent before downloading new binary")
 	}
+
+	// Inside the -Uninstall block, the watchdog must be killed before the agent
+	// process so the watchdog cannot relaunch the agent in the gap.
+	uninstStart := strings.Index(script, "if ($Uninstall)")
+	uninstEnd := strings.Index(script, "exit 0")
+	if uninstStart == -1 || uninstEnd <= uninstStart {
+		t.Fatalf("could not locate $Uninstall block")
+	}
+	uninstBlock := script[uninstStart:uninstEnd]
+	wdKill := strings.Index(uninstBlock, "watchman-agent-watchdog")
+	agKill := strings.Index(uninstBlock, `Get-Process -Name "watchman-agent"`)
+	if wdKill == -1 || agKill == -1 || wdKill > agKill {
+		t.Errorf("$Uninstall block must kill watchdog before stopping watchman-agent")
+	}
+}
+
+func TestLinuxInstallScript_UninstallUsesExactProcessMatch(t *testing.T) {
+	script := linuxInstallScript("https://panel.example.com", "tok123", "", "")
+	if !strings.Contains(script, `pkill -x "watchman-agent"`) {
+		t.Errorf("linuxInstallScript uninstall must use exact pkill -x \"watchman-agent\"")
+	}
+	if strings.Contains(script, `pkill -f "watchman-agent"`) {
+		t.Errorf("linuxInstallScript uninstall must not use broad pkill -f \"watchman-agent\"")
+	}
 }

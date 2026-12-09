@@ -116,7 +116,10 @@ func main() {
 	d.SetUpgradeManager(upMgr)
 	d.SetScanManager(scan.NewManager(log))
 	d.SetTunnelManager(tunnel.NewManager(log))
-	d.SetUninstallExecutor(uninstall.New(log, filepath.Dir(*state)))
+	ue := uninstall.New(log, filepath.Dir(*state))
+	ue.SetStateFile(*state)
+	ue.SetOnStart(d.StopReconnect)
+	d.SetUninstallExecutor(ue)
 
 	go d.Run(ctx)
 

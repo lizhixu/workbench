@@ -497,6 +497,40 @@ func (s *Store) clearPending(key string) {
 	s.mu.Unlock()
 }
 
+// RemoveHostState resolves any unresolved events for hostID and removes its
+// firing and pending tracking keys so an unbound host leaves no stale state.
+func (s *Store) RemoveHostState(hostID string) {
+	if hostID == "" {
+		return
+	}
+	s.mu.Lock()
+	now := time.Now()
+	changed := false
+	for _, e := range s.events {
+		if e.HostID == hostID && !e.Resolved {
+			e.Resolved = true
+			e.ResolvedAt = now
+			changed = true
+		}
+	}
+	suffix := ":" + hostID
+	mid := ":" + hostID + ":"
+	for k := range s.firing {
+		if strings.HasSuffix(k, suffix) || strings.Contains(k, mid) {
+			delete(s.firing, k)
+		}
+	}
+	for k := range s.pending {
+		if strings.HasSuffix(k, suffix) || strings.Contains(k, mid) {
+			delete(s.pending, k)
+		}
+	}
+	s.mu.Unlock()
+	if changed {
+		_ = s.persist()
+	}
+}
+
 func randomID() string {
 	return fmt.Sprintf("%d", time.Now().UnixNano())
 }

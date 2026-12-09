@@ -335,9 +335,20 @@ api_login_token() {
 }
 
 write_systemd_agent() {
-  # 本机自纳管：复用已有 enroll 状态，避免重复注册
+  # 本机自纳管：使用独立子目录存放 agent 状态，防止远程卸载时误删控制端 $DATA_DIR
+  local agent_data_dir="$DATA_DIR/agent"
+  local agent_state="$agent_data_dir/state.json"
+  mkdir -p "$agent_data_dir"
+  if [[ -f "$DATA_DIR/agent-state.json" && ! -e "$agent_state" ]]; then
+    mv "$DATA_DIR/agent-state.json" "$agent_state"
+    log_info "已迁移本机 agent 状态文件至 $agent_state"
+  fi
+  if [[ -f "$DATA_DIR/traffic-state.json" && ! -e "$agent_data_dir/traffic-state.json" ]]; then
+    mv "$DATA_DIR/traffic-state.json" "$agent_data_dir/traffic-state.json"
+  fi
+
   local enroll_param=""
-  if [[ ! -s "$DATA_DIR/agent-state.json" ]]; then
+  if [[ ! -s "$agent_state" ]]; then
     log_info "申请本机 agent 的 enroll token..."
     local token enroll_json enroll_token
     token=$(api_login_token) || die "server 未就绪或 admin 登录失败，无法为本机 agent 申请 enroll token"
@@ -359,7 +370,7 @@ After=network.target watchman-server.service
 [Service]
 Type=simple
 WorkingDirectory=$INSTALL_DIR
-ExecStart=$INSTALL_DIR/bin/watchman-agent -server 127.0.0.1:9090 ${enroll_param}-state $DATA_DIR/agent-state.json
+ExecStart=$INSTALL_DIR/bin/watchman-agent -server 127.0.0.1:9090 ${enroll_param}-state $agent_state
 LimitNOFILE=65536
 Restart=always
 RestartSec=3

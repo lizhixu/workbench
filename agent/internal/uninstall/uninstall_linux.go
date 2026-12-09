@@ -14,7 +14,6 @@ import (
 const (
 	systemdUnit = "/etc/systemd/system/watchman-agent.service"
 	sysvinitSvc = "/etc/init.d/watchman-agent"
-	stdBinPath  = "/usr/local/bin/watchman-agent"
 )
 
 // removeService disables and removes the agent's service registration.

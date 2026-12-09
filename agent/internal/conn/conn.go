@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"watchman/agent/internal/cleanup"
@@ -67,6 +68,9 @@ type Dialer struct {
 	// failing continuously; cleared on a successful registration. It
 	// backs the fallback window in maybeFallback.
 	redirectFailedSince time.Time
+	// stopReconnect is set when self-uninstall starts so a stream drop
+	// during teardown does not trigger a reconnect attempt.
+	stopReconnect atomic.Bool
 }
 
 // errRedirectReconnect is returned by connectOnce when the agent
@@ -122,15 +126,19 @@ func (d *Dialer) SetTunnelManager(m *tunnel.Manager) { d.tunnel = m }
 // SetUninstallExecutor wires agent self-uninstall.
 func (d *Dialer) SetUninstallExecutor(e *uninstall.Executor) { d.uninstall = e }
 
+// StopReconnect prevents the dialer from opening any new connections once the
+// current stream ends (used during self-uninstall).
+func (d *Dialer) StopReconnect() { d.stopReconnect.Store(true) }
+
 // Run dials and maintains the connection forever (until ctx is cancelled).
 func (d *Dialer) Run(ctx context.Context) {
 	var attempt int
 	for {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || d.stopReconnect.Load() {
 			return
 		}
 		err := d.connectOnce(ctx)
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || d.stopReconnect.Load() {
 			return
 		}
 		if errors.Is(err, errRedirectReconnect) {

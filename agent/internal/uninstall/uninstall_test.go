@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -131,5 +132,69 @@ func TestBuildWindowsCleanupBatch(t *testing.T) {
 	unsafe := buildWindowsCleanupBatch(`C:\Temp\agent.exe`, `C:\ProgramData\Watchman`, false)
 	if strings.Contains(unsafe, `rmdir /s /q "C:\Temp"`) || strings.Contains(unsafe, `rmdir /q "C:\Temp"`) {
 		t.Errorf("unsafe install dir must not be rmdir'd: %s", unsafe)
+	}
+}
+
+func TestHandleRefusesSharedServerDataDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "watchman", "data")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"agents.json", "settings.json", "agent-state.json", "traffic-state.json"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("{}"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	exited := make(chan int, 1)
+	e := New(slog.Default(), dir)
+	e.SetStateFile(filepath.Join(dir, "agent-state.json"))
+	e.exitFunc = func(code int) { exited <- code }
+
+	e.Handle(&agentpb.UninstallRequest{RemoveData: true})
+
+	select {
+	case <-exited:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for uninstall to complete")
+	}
+
+	for _, keep := range []string{"agents.json", "settings.json"} {
+		if _, err := os.Stat(filepath.Join(dir, keep)); err != nil {
+			t.Errorf("server file %s should be kept, stat err: %v", keep, err)
+		}
+	}
+	for _, gone := range []string{"agent-state.json", "traffic-state.json"} {
+		if _, err := os.Stat(filepath.Join(dir, gone)); !os.IsNotExist(err) {
+			t.Errorf("agent state file %s should be removed, stat err: %v", gone, err)
+		}
+	}
+}
+
+func TestHandleIdempotent(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "watchman-data")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	done := make(chan struct{})
+	e := New(slog.Default(), dir)
+	e.exitFunc = func(int) {
+		if calls.Add(1) == 1 {
+			close(done)
+		}
+	}
+
+	e.Handle(&agentpb.UninstallRequest{RemoveData: false})
+	e.Handle(&agentpb.UninstallRequest{RemoveData: true})
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for uninstall")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("exitFunc called %d times, want 1", got)
 	}
 }

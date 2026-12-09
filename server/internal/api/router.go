@@ -1020,27 +1020,31 @@ func (h *handlers) deleteHost(c *gin.Context) {
 	uninstallNote := ""
 	if uninstallAgent {
 		hub := h.reg.Hub(id)
-		if hub == nil {
+		if hub == nil || hub.IsClosed() {
 			c.JSON(http.StatusConflict, gin.H{"error": "agent offline: cannot remote-uninstall; unbind without uninstall, or bring the host online first"})
 			return
 		}
-		// Ask the agent to uninstall itself, then wait for it to go
-		// offline (it exits after cleanup). Best-effort: old agents
-		// ignore the message and stay online.
-		hub.Send(&agentpb.ServerMessage{
+		if h.alertMon != nil {
+			h.alertMon.SetHostMaintenance(id, 30*time.Second, "agent_uninstall")
+		}
+		// Ask the agent to uninstall itself, then wait for its stream hub to
+		// close (it exits after cleanup). Best-effort: old agents ignore the
+		// message and stay online.
+		if !hub.Send(&agentpb.ServerMessage{
 			Payload: &agentpb.ServerMessage_Uninstall{
 				Uninstall: &agentpb.UninstallRequest{RemoveData: true},
 			},
-		})
-		deadline := time.Now().Add(15 * time.Second)
-		for time.Now().Before(deadline) {
-			if h.reg.Hub(id) == nil {
-				uninstalled = true
-				break
+		}) {
+			if h.alertMon != nil {
+				h.alertMon.ClearHostMaintenance(id)
 			}
-			time.Sleep(500 * time.Millisecond)
+			c.JSON(http.StatusConflict, gin.H{"error": "agent offline: cannot remote-uninstall; unbind without uninstall, or bring the host online first"})
+			return
 		}
-		if !uninstalled {
+		select {
+		case <-hub.Done():
+			uninstalled = true
+		case <-time.After(15 * time.Second):
 			uninstallNote = "agent 未确认卸载（可能版本过旧不支持远程卸载），请手动处理被管机"
 			h.log.Warn("host unbind: agent did not go offline after uninstall request", "host_id", id)
 		}
@@ -1049,6 +1053,9 @@ func (h *handlers) deleteHost(c *gin.Context) {
 	if err := h.reg.DeleteAgent(id); err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 		return
+	}
+	if h.alertMon != nil {
+		h.alertMon.RemoveHost(id)
 	}
 	detail := "解绑并移除主机"
 	if uninstallAgent {

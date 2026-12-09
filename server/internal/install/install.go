@@ -539,7 +539,7 @@ if [ "${1:-}" = "uninstall" ]; then
     sudo rm -f /etc/init.d/watchman-agent
     echo ">>> Removed sysvinit service."
   fi
-  sudo pkill -f "watchman-agent" 2>/dev/null || true
+  sudo pkill -x "watchman-agent" 2>/dev/null || true
   sudo rm -f "$WATCHMAN_BIN"
   sudo rm -rf "$WATCHMAN_DIR"
   echo ">>> Watchman Agent uninstalled."
@@ -683,8 +683,8 @@ if ($Uninstall) {
     # kill below is the backstop for a watchdog whose task is already gone.
     Stop-ScheduledTask -TaskName "WatchmanAgent" -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName "WatchmanAgent" -Confirm:$false -ErrorAction SilentlyContinue
-    Get-Process -Name "watchman-agent" -ErrorAction SilentlyContinue | Stop-Process -Force
     Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*watchman-agent-watchdog*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Get-Process -Name "watchman-agent" -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Seconds 2
     Remove-Item -Path $WatchmanBin -Force -ErrorAction SilentlyContinue
     Remove-Item -Path $WatchmanDir -Recurse -Force -ErrorAction SilentlyContinue

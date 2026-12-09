@@ -76,18 +76,44 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	defer hub.unbind()
 	s.registry.notifyConnected(hub.AgentID)
 
-	// Pump agent -> server messages.
-	for {
-		msg, err := stream.Recv()
-		if err != nil {
-			if err == io.EOF || ctx.Err() != nil {
-				return nil
+	// Pump agent -> server messages in a helper goroutine so a server-side
+	// unbind (e.g. DeleteAgent) can close the stream promptly via hub.Done().
+	type recvItem struct {
+		msg *agentpb.AgentMessage
+		err error
+	}
+	recvCh := make(chan recvItem, 1)
+	go func() {
+		for {
+			msg, err := stream.Recv()
+			select {
+			case recvCh <- recvItem{msg: msg, err: err}:
+			case <-hub.Done():
+				return
+			case <-ctx.Done():
+				return
 			}
-			s.log.Debug("agent stream recv error", "agent_id", hub.AgentID, "err", err)
-			return err
+			if err != nil {
+				return
+			}
 		}
-		if err := hub.handleAgentMessage(msg); err != nil {
-			s.log.Warn("handle agent message", "agent_id", hub.AgentID, "err", err)
+	}()
+
+	for {
+		select {
+		case <-hub.Done():
+			return status.Error(codes.Aborted, "agent disconnected by server")
+		case item := <-recvCh:
+			if item.err != nil {
+				if item.err == io.EOF || ctx.Err() != nil {
+					return nil
+				}
+				s.log.Debug("agent stream recv error", "agent_id", hub.AgentID, "err", item.err)
+				return item.err
+			}
+			if err := hub.handleAgentMessage(item.msg); err != nil {
+				s.log.Warn("handle agent message", "agent_id", hub.AgentID, "err", err)
+			}
 		}
 	}
 }

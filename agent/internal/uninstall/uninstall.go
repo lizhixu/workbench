@@ -15,7 +15,9 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"watchman/proto/agentpb"
@@ -23,9 +25,12 @@ import (
 
 // Executor performs the self-uninstall.
 type Executor struct {
-	log      *slog.Logger
-	stateDir string // agent data dir (dir of the -state file)
+	log       *slog.Logger
+	stateDir  string // agent data dir (dir of the -state file)
+	stateFile string // exact -state file path, used when stateDir is shared with server
+	onStart   func() // called immediately once uninstall is accepted
 
+	once     sync.Once
 	exitFunc func(int)
 }
 
@@ -38,19 +43,38 @@ func New(log *slog.Logger, stateDir string) *Executor {
 	return &Executor{log: log, stateDir: stateDir, exitFunc: os.Exit}
 }
 
+// SetStateFile records the agent's exact -state file path so a shared
+// directory (e.g. a control server's data dir) can remove only the agent's
+// own state files instead of wiping the whole directory.
+func (e *Executor) SetStateFile(path string) {
+	e.stateFile = path
+}
+
+// SetOnStart registers a callback invoked once when uninstall begins (before
+// the 2s grace delay), e.g. to prevent the dialer from reconnecting if the
+// stream closes during cleanup.
+func (e *Executor) SetOnStart(fn func()) {
+	e.onStart = fn
+}
+
 // Handle runs the uninstall asynchronously: it waits briefly so the
 // server observes the disconnect, then removes the installation and
 // exits the process. It never returns an error to the caller — failures
-// are logged and the process still exits.
+// are logged and the process still exits. Repeated calls are no-ops.
 func (e *Executor) Handle(req *agentpb.UninstallRequest) {
-	removeData := req != nil && req.GetRemoveData()
-	e.log.Info("uninstall requested by server", "remove_data", removeData)
-	go func() {
-		// Let the stream close / disconnect propagate first.
-		time.Sleep(2 * time.Second)
-		e.run(removeData)
-		e.exitFunc(0)
-	}()
+	e.once.Do(func() {
+		removeData := req != nil && req.GetRemoveData()
+		e.log.Info("uninstall requested by server", "remove_data", removeData)
+		if e.onStart != nil {
+			e.onStart()
+		}
+		go func() {
+			// Let the stream close / disconnect propagate first.
+			time.Sleep(2 * time.Second)
+			e.run(removeData)
+			e.exitFunc(0)
+		}()
+	})
 }
 
 func (e *Executor) run(removeData bool) {
@@ -63,12 +87,15 @@ func (e *Executor) run(removeData bool) {
 
 	e.removeService(self, removeData)
 
-	if self != "" {
+	// On Windows, a running executable is locked in place and is deleted by the
+	// detached post-exit cleanup batch scheduled in removeService.
+	if self != "" && runtime.GOOS != "windows" {
 		if err := os.Remove(self); err != nil && !os.IsNotExist(err) {
 			e.log.Warn("uninstall: remove own binary failed", "path", self, "err", err)
 		} else {
 			e.log.Info("uninstall: removed own binary", "path", self)
 		}
+		_ = os.Remove(self + ".old")
 	}
 
 	if removeData {
@@ -78,11 +105,43 @@ func (e *Executor) run(removeData bool) {
 	}
 }
 
+// containsServerData reports whether dir appears to be a watchman-server data
+// directory (e.g. a control server running a self-managed local agent in the
+// same data dir). We must never os.RemoveAll such a directory.
+func containsServerData(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	for _, marker := range []string{"agents.json", "settings.json", "users.json", "vault.json", "alerts.json", "audit.json"} {
+		if _, err := os.Stat(filepath.Join(dir, marker)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // removeDataDir deletes the agent data dir when it is safe to do so.
 func (e *Executor) removeDataDir() {
 	dir := e.stateDir
 	if !safeDataDir(dir) {
 		e.log.Warn("uninstall: refusing to remove data dir (unsafe path)", "dir", dir)
+		return
+	}
+	if containsServerData(dir) {
+		e.log.Warn("uninstall: refusing to remove shared control-server data dir; removing only agent state files", "dir", dir)
+		cleanDir := filepath.Clean(dir)
+		candidates := []string{
+			filepath.Join(dir, "agent-state.json"),
+			filepath.Join(dir, "traffic-state.json"),
+		}
+		if e.stateFile != "" && filepath.Clean(filepath.Dir(e.stateFile)) == cleanDir {
+			candidates = append(candidates, e.stateFile)
+		}
+		for _, p := range candidates {
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				e.log.Warn("uninstall: remove agent state file failed", "path", p, "err", err)
+			}
+		}
 		return
 	}
 	if err := os.RemoveAll(dir); err != nil {

@@ -282,6 +282,43 @@ func TestMonitorMaintenanceExpiry(t *testing.T) {
 	}
 }
 
+func TestMonitorRemoveHost(t *testing.T) {
+	store := newTestStore(t)
+	prov := &mockProvider{
+		hosts: []HostInfo{
+			{ID: "h1", Hostname: "host-a", Status: "online"},
+			{ID: "h2", Hostname: "host-b", Status: "online"},
+		},
+	}
+
+	mon := NewMonitor(store, prov, nil, nil, slog.Default())
+	mon.SetBootGraceForTest(0)
+	mon.evaluate() // baseline
+
+	// Both hosts go offline -> 2 unresolved offline events.
+	prov.hosts[0].Status = "offline"
+	prov.hosts[1].Status = "offline"
+	mon.evaluate()
+	if got := len(store.ListEvents(100)); got != 2 {
+		t.Fatalf("expected 2 offline events, got %d", got)
+	}
+
+	mon.SetHostMaintenance("h1", time.Minute, "agent_uninstall")
+	mon.RemoveHost("h1")
+
+	if mon.InMaintenance("h1") {
+		t.Error("expected maintenance window for h1 to be cleared")
+	}
+	for _, ev := range store.ListEvents(100) {
+		if ev.HostID == "h1" && !ev.Resolved {
+			t.Errorf("expected h1 event to be resolved after RemoveHost")
+		}
+		if ev.HostID == "h2" && ev.Resolved {
+			t.Errorf("expected h2 event to remain unresolved")
+		}
+	}
+}
+
 func TestMonitorHostSpecificTrafficAlert(t *testing.T) {
 	tmp := t.TempDir()
 	store, _ := NewStore(tmp)

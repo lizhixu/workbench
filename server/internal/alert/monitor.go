@@ -137,6 +137,19 @@ func (m *Monitor) ClearHostMaintenance(hostID string) {
 	m.mu.Unlock()
 }
 
+// RemoveHost cleans up per-host alert tracking and resolves any open events
+// when a host is unbound/deleted.
+func (m *Monitor) RemoveHost(hostID string) {
+	m.mu.Lock()
+	delete(m.prevStatus, hostID)
+	delete(m.startupOnlinePending, hostID)
+	delete(m.maintenanceUntil, hostID)
+	m.mu.Unlock()
+	if m.store != nil {
+		m.store.RemoveHostState(hostID)
+	}
+}
+
 // sweepMaintenance drops expired maintenance windows. InMaintenance only
 // cleans up the entries it happens to be asked about, so without this sweep
 // hosts that go away (unbound, never evaluated again) leak map entries.

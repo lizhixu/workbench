@@ -1332,13 +1332,16 @@ func (r *Registry) CountByGroup(name string) int {
 	return n
 }
 
-// DeleteAgent removes an agent from the registry.
+// DeleteAgent removes an agent from the registry, closes its active stream
+// (if any), and tears down any reverse tunnels bound to it.
 func (r *Registry) DeleteAgent(id string) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if _, ok := r.agents[id]; !ok {
+		r.mu.Unlock()
 		return fmt.Errorf("agent not found")
 	}
+	hub := r.hubs[id]
+	tun := r.tunnel
 	delete(r.agents, id)
 	delete(r.hubs, id)
 	delete(r.upgrades, id)
@@ -1349,6 +1352,14 @@ func (r *Registry) DeleteAgent(id string) error {
 		}
 	}
 	_ = r.persistAgentsLocked()
+	r.mu.Unlock()
+
+	if hub != nil {
+		hub.unbind()
+	}
+	if tun != nil {
+		tun.CloseByAgent(id)
+	}
 	return nil
 }
 
@@ -1412,6 +1423,18 @@ func newHub(agentID string, heartbeatSec int32, reg *Registry) *Hub {
 		respHandlers: make(map[string]func(*agentpb.AgentMessage)),
 		registry:     reg,
 	}
+}
+
+// Done returns a channel that is closed when the hub's stream is unbound.
+func (h *Hub) Done() <-chan struct{} {
+	return h.doneCh
+}
+
+// IsClosed reports whether the hub's stream has been unbound or closed.
+func (h *Hub) IsClosed() bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.stream == nil || h.closed
 }
 
 func (h *Hub) bind(stream agentpb.AgentService_ConnectServer) {

@@ -2,4 +2,4 @@
 
 package uninstall
 
-func (e *Executor) removeService(_ string, _ bool) {}
+func (e *Executor) removeService(_ string, _ bool) bool { return false }

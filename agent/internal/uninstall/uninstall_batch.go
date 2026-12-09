@@ -1,6 +1,22 @@
 package uninstall
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
+
+// batchUnsafeChars are characters cmd.exe interprets even inside double
+// quotes (%VAR% expansion, ! delayed expansion, ^ escape) or that break out
+// of the quoting (", & command separator, newlines). Paths containing them
+// are refused rather than escaped.
+const batchUnsafeChars = "%^&!\"\r\n"
+
+func checkBatchPath(kind, p string) error {
+	if i := strings.IndexAny(p, batchUnsafeChars); i >= 0 {
+		return fmt.Errorf("%s path %q contains unsupported character %q for cleanup batch", kind, p, p[i])
+	}
+	return nil
+}
 
 // windowsDir returns the parent directory of a Windows path regardless of the
 // host OS running unit tests.
@@ -37,8 +53,18 @@ func isOfficialWindowsInstallDir(dir string) bool {
 // after the Windows agent process exits: waits briefly for the process lock to
 // clear, deletes the binary (plus any .old backup from self-upgrade and the
 // watchdog launcher), removes the official install directory only if empty,
-// and removes the watchman data directory when removeData && safeDataDir.
-func buildWindowsCleanupBatch(self, stateDir string, removeData bool) string {
+// and removes the data directory when removeData && safeDataDir. It returns an
+// error when a path it would embed contains cmd.exe metacharacters.
+func buildWindowsCleanupBatch(self, stateDir string, removeData bool) (string, error) {
+	if err := checkBatchPath("executable", self); err != nil {
+		return "", err
+	}
+	removeDir := removeData && safeDataDir(stateDir)
+	if removeDir {
+		if err := checkBatchPath("data dir", stateDir); err != nil {
+			return "", err
+		}
+	}
 	var parts []string
 	parts = append(parts, "ping -n 4 127.0.0.1 >nul")
 	if self != "" {
@@ -55,8 +81,8 @@ func buildWindowsCleanupBatch(self, stateDir string, removeData bool) string {
 			}
 		}
 	}
-	if removeData && safeDataDir(stateDir) {
+	if removeDir {
 		parts = append(parts, `rmdir /s /q "`+stateDir+`"`)
 	}
-	return strings.Join(parts, " & ")
+	return strings.Join(parts, " & "), nil
 }

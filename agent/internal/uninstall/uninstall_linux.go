@@ -29,7 +29,9 @@ const (
 // daemon-reload is sufficient: with the unit file gone, systemd cannot
 // restart us (Restart=always included) after we exit on our own at the
 // end of the uninstall.
-func (e *Executor) removeService(self string, _ bool) {
+//
+// It always returns false: the data dir is removed in-process on Linux.
+func (e *Executor) removeService(self string, _ bool) bool {
 	// Survive our own service teardown: any stop path sends SIGTERM
 	// to this process, and main() exits on that signal.
 	signal.Ignore(syscall.SIGINT, syscall.SIGTERM)
@@ -61,6 +63,7 @@ func (e *Executor) removeService(self string, _ bool) {
 			}
 		}
 	}
+	return false
 }
 
 func (e *Executor) runCmd(name string, args ...string) {

@@ -12,22 +12,91 @@ import (
 	"watchman/proto/agentpb"
 )
 
+type sideEffects struct {
+	serviceCalls atomic.Int32
+	binaryCalls  atomic.Int32
+}
+
+// stubSideEffects replaces every real side effect (service removal, binary
+// deletion, executable lookup, grace delay) with stubs and restores them on
+// cleanup, so Handle tests are safe on Linux and Windows dev machines.
+func stubSideEffects(t *testing.T) *sideEffects {
+	t.Helper()
+	s := &sideEffects{}
+	fakeExe := filepath.Join(t.TempDir(), "watchman-agent-fake")
+	oldSvc, oldBin, oldExe, oldExit, oldGrace, oldAllowed :=
+		removeServiceFn, removeBinaryFn, executableFn, exitProcess, graceDelay, dataDirAllowed
+	removeServiceFn = func(*Executor, string, bool) bool { s.serviceCalls.Add(1); return false }
+	removeBinaryFn = func(string) error { s.binaryCalls.Add(1); return nil }
+	executableFn = func() (string, error) { return fakeExe, nil }
+	exitProcess = func(int) { t.Error("real exit must not be used in tests") }
+	graceDelay = 0
+	t.Cleanup(func() {
+		removeServiceFn, removeBinaryFn, executableFn, exitProcess, graceDelay, dataDirAllowed =
+			oldSvc, oldBin, oldExe, oldExit, oldGrace, oldAllowed
+	})
+	return s
+}
+
+func newTestExecutor(dir string) (*Executor, chan int) {
+	exited := make(chan int, 1)
+	e := New(slog.Default(), dir)
+	e.exitFunc = func(code int) { exited <- code }
+	return e, exited
+}
+
+func waitExit(t *testing.T, exited chan int) int {
+	t.Helper()
+	select {
+	case code := <-exited:
+		return code
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for uninstall to complete")
+		return -1
+	}
+}
+
 func TestSafeDataDir(t *testing.T) {
 	cases := []struct {
 		dir  string
 		want bool
 	}{
 		{"/var/lib/watchman", true},
-		{"/opt/watchman/data", true},
-		{`C:\ProgramData\watchman`, true},
+		{"/var/lib/watchman/", true},
+		{"/var/lib/watchman/agent", true},
+		{"/opt/watchman/data/agent", true},
+		{"/opt/watchman/data/agent/sub", true},
+		{`C:\ProgramData\Watchman`, true},
+		{`c:\programdata\watchman`, true},
+		{`C:\ProgramData\Watchman\`, true},
+		{`C:/ProgramData/Watchman/state`, true},
+
 		{"", false},
 		{"/", false},
-		{"/usr", false},
 		{"/var", false},
-		{"/opt", false},
-		{"/tmp", false},
-		{"/home/user/data", false}, // no "watchman" in path
-		{"/var/lib/Watchman", true},
+		{"/var/lib", false},
+		{"/var/lib/Watchman", false},
+		{"/var/lib/watchman-agent", false},
+		{"/var/lib/watchmanx", false},
+		{"/opt/watchman", false},
+		{"/opt/watchman/data", false},
+		{"/opt/watchman/data/agent2", false},
+		{"/home/watchman", false},
+		{"/tmp/watchman", false},
+		{"var/lib/watchman", false},
+		{"/var/lib/watchman/../../etc", false},
+		{"/var/lib/watchman/../watchman", false},
+		{"/var/lib/watchman/..", false},
+		{`C:\Users\watchman`, false},
+		{`C:\ProgramData`, false},
+		{`C:\ProgramData\WatchmanX`, false},
+		{`C:\ProgramData\watchman-agent`, false},
+		{`D:\ProgramData\Watchman`, false},
+		{`C:\ProgramData\Watchman\..\..\Windows`, false},
+		{`C:\ProgramData\Watchman\..`, false},
+		{`C:ProgramData\Watchman`, false},
+		{`\\server\share\Watchman`, false},
+		{`\ProgramData\Watchman`, false},
 	}
 	for _, c := range cases {
 		if got := safeDataDir(c.dir); got != c.want {
@@ -36,9 +105,9 @@ func TestSafeDataDir(t *testing.T) {
 	}
 }
 
-// TestHandleRemovesDataDir uses a fake exit func and a temp watchman dir
-// to verify the data-dir removal path without touching the real system.
+// TestHandleRemovesDataDir verifies the whitelisted data-dir removal path.
 func TestHandleRemovesDataDir(t *testing.T) {
+	s := stubSideEffects(t)
 	dir := filepath.Join(t.TempDir(), "watchman-data")
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
@@ -46,54 +115,93 @@ func TestHandleRemovesDataDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte("{}"), 0644); err != nil {
 		t.Fatal(err)
 	}
+	dataDirAllowed = func(d string) bool { return d == dir }
 
-	exited := make(chan int, 1)
-	e := New(slog.Default(), dir)
-	e.exitFunc = func(code int) { exited <- code }
-
+	e, exited := newTestExecutor(dir)
 	e.Handle(&agentpb.UninstallRequest{RemoveData: true})
-
-	// Handle is async (2s grace delay); wait for the fake exit.
-	select {
-	case code := <-exited:
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0", code)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for uninstall to complete")
+	if code := waitExit(t, exited); code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
 	}
-
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatalf("data dir still exists: %s", dir)
+	}
+	if s.serviceCalls.Load() != 1 {
+		t.Fatalf("removeService stub calls = %d, want 1", s.serviceCalls.Load())
+	}
+}
+
+// TestHandleNonWhitelistedDirRemovesOnlyStateFiles verifies a dir outside the
+// whitelist is kept and only the -state file and traffic-state.json go.
+func TestHandleNonWhitelistedDirRemovesOnlyStateFiles(t *testing.T) {
+	stubSideEffects(t)
+	dir := filepath.Join(t.TempDir(), "watchman")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"state.json", "traffic-state.json", "user-notes.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("{}"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	e, exited := newTestExecutor(dir)
+	e.SetStateFile(filepath.Join(dir, "state.json"))
+	e.Handle(&agentpb.UninstallRequest{RemoveData: true})
+	waitExit(t, exited)
+
+	if _, err := os.Stat(filepath.Join(dir, "user-notes.txt")); err != nil {
+		t.Fatalf("unrelated file must be kept, stat err: %v", err)
+	}
+	for _, gone := range []string{"state.json", "traffic-state.json"} {
+		if _, err := os.Stat(filepath.Join(dir, gone)); !os.IsNotExist(err) {
+			t.Errorf("%s should be removed, stat err: %v", gone, err)
+		}
 	}
 }
 
 // TestHandleKeepsDataDir verifies remove_data=false leaves the dir alone.
 func TestHandleKeepsDataDir(t *testing.T) {
+	stubSideEffects(t)
+	dataDirAllowed = func(string) bool { return true }
 	dir := filepath.Join(t.TempDir(), "watchman-data")
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
 	}
 
-	exited := make(chan int, 1)
-	e := New(slog.Default(), dir)
-	e.exitFunc = func(code int) { exited <- code }
-
+	e, exited := newTestExecutor(dir)
 	e.Handle(&agentpb.UninstallRequest{RemoveData: false})
-
-	select {
-	case <-exited:
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for uninstall to complete")
-	}
+	waitExit(t, exited)
 
 	if _, err := os.Stat(dir); err != nil {
 		t.Fatalf("data dir should be kept, stat err: %v", err)
 	}
 }
 
+// TestHandleSkipsDataDirWhenScheduled verifies the data dir is not removed
+// in-process when the post-exit batch already owns its removal (Windows).
+func TestHandleSkipsDataDirWhenScheduled(t *testing.T) {
+	stubSideEffects(t)
+	dataDirAllowed = func(string) bool { return true }
+	removeServiceFn = func(*Executor, string, bool) bool { return true }
+	dir := filepath.Join(t.TempDir(), "watchman-data")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	e, exited := newTestExecutor(dir)
+	e.Handle(&agentpb.UninstallRequest{RemoveData: true})
+	waitExit(t, exited)
+
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("scheduled data dir must not be removed in-process, stat err: %v", err)
+	}
+}
+
 func TestBuildWindowsCleanupBatch(t *testing.T) {
-	b := buildWindowsCleanupBatch(`C:\Program Files\Watchman\watchman-agent.exe`, `C:\ProgramData\Watchman`, true)
+	b, err := buildWindowsCleanupBatch(`C:\Program Files\Watchman\watchman-agent.exe`, `C:\ProgramData\Watchman`, true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{
 		`del /f /q "C:\Program Files\Watchman\watchman-agent.exe"`,
 		`del /f /q "C:\Program Files\Watchman\watchman-agent.exe.old"`,
@@ -109,9 +217,10 @@ func TestBuildWindowsCleanupBatch(t *testing.T) {
 		t.Errorf("official install dir must not use recursive rmdir /s:\n%s", b)
 	}
 
-	// Arbitrary parent directory that happens to contain "watchman" in an
-	// ancestor path must only delete known files and never rmdir the directory.
-	custom := buildWindowsCleanupBatch(`C:\Users\watchman-dev\tools\watchman-agent.exe`, `C:\ProgramData\Watchman`, false)
+	custom, err := buildWindowsCleanupBatch(`C:\Users\watchman-dev\tools\watchman-agent.exe`, `C:\ProgramData\Watchman`, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{
 		`del /f /q "C:\Users\watchman-dev\tools\watchman-agent.exe"`,
 		`del /f /q "C:\Users\watchman-dev\tools\watchman-agent.exe.old"`,
@@ -128,14 +237,46 @@ func TestBuildWindowsCleanupBatch(t *testing.T) {
 		t.Errorf("removeData=false must not remove state dir: %s", custom)
 	}
 
-	// Unsafe install/state dir (no "watchman" in path) must never be rmdir'd.
-	unsafe := buildWindowsCleanupBatch(`C:\Temp\agent.exe`, `C:\ProgramData\Watchman`, false)
-	if strings.Contains(unsafe, `rmdir /s /q "C:\Temp"`) || strings.Contains(unsafe, `rmdir /q "C:\Temp"`) {
-		t.Errorf("unsafe install dir must not be rmdir'd: %s", unsafe)
+	unsafe, err := buildWindowsCleanupBatch(`C:\Temp\agent.exe`, `C:\Users\watchman`, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(unsafe, `rmdir /s /q`) || strings.Contains(unsafe, `rmdir /q "C:\Temp"`) {
+		t.Errorf("unsafe dirs must not be rmdir'd: %s", unsafe)
+	}
+}
+
+func TestBuildWindowsCleanupBatchRejectsMetachars(t *testing.T) {
+	cases := []struct {
+		name       string
+		self       string
+		stateDir   string
+		removeData bool
+		wantErr    bool
+	}{
+		{"percent in exe", `C:\a%PATH%\watchman-agent.exe`, "", false, true},
+		{"caret in exe", `C:\a^b\watchman-agent.exe`, "", false, true},
+		{"ampersand in exe", `C:\a&b\watchman-agent.exe`, "", false, true},
+		{"bang in exe", `C:\a!b\watchman-agent.exe`, "", false, true},
+		{"quote in exe", `C:\a"b\watchman-agent.exe`, "", false, true},
+		{"percent in removed data dir", "", `C:\ProgramData\Watchman\a%b`, true, true},
+		{"bang in data dir not removed", `C:\Program Files\Watchman\watchman-agent.exe`, `C:\ProgramData\Watchman\a!b`, false, false},
+		{"clean paths", `C:\Program Files\Watchman\watchman-agent.exe`, `C:\ProgramData\Watchman`, true, false},
+	}
+	for _, c := range cases {
+		b, err := buildWindowsCleanupBatch(c.self, c.stateDir, c.removeData)
+		if (err != nil) != c.wantErr {
+			t.Errorf("%s: err = %v, wantErr %v", c.name, err, c.wantErr)
+		}
+		if err != nil && b != "" {
+			t.Errorf("%s: batch must be empty on error, got %q", c.name, b)
+		}
 	}
 }
 
 func TestHandleRefusesSharedServerDataDir(t *testing.T) {
+	stubSideEffects(t)
+	dataDirAllowed = func(string) bool { return true }
 	dir := filepath.Join(t.TempDir(), "watchman", "data")
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
@@ -146,18 +287,10 @@ func TestHandleRefusesSharedServerDataDir(t *testing.T) {
 		}
 	}
 
-	exited := make(chan int, 1)
-	e := New(slog.Default(), dir)
+	e, exited := newTestExecutor(dir)
 	e.SetStateFile(filepath.Join(dir, "agent-state.json"))
-	e.exitFunc = func(code int) { exited <- code }
-
 	e.Handle(&agentpb.UninstallRequest{RemoveData: true})
-
-	select {
-	case <-exited:
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for uninstall to complete")
-	}
+	waitExit(t, exited)
 
 	for _, keep := range []string{"agents.json", "settings.json"} {
 		if _, err := os.Stat(filepath.Join(dir, keep)); err != nil {
@@ -172,6 +305,7 @@ func TestHandleRefusesSharedServerDataDir(t *testing.T) {
 }
 
 func TestHandleIdempotent(t *testing.T) {
+	s := stubSideEffects(t)
 	dir := filepath.Join(t.TempDir(), "watchman-data")
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
@@ -196,5 +330,8 @@ func TestHandleIdempotent(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("exitFunc called %d times, want 1", got)
+	}
+	if got := s.serviceCalls.Load(); got != 1 {
+		t.Fatalf("removeService called %d times, want 1", got)
 	}
 }

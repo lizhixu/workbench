@@ -84,6 +84,13 @@ const serverHost = computed(() => {
   return 'localhost'
 })
 
+const serverOrigin = computed(() => {
+  if (typeof window !== 'undefined') {
+    return window.location.origin
+  }
+  return `http://${serverHost.value}`
+})
+
 const installCmd = computed(() => {
   const token = enrollToken.value || '<TOKEN>'
   const proto = typeof window !== 'undefined' ? window.location.protocol || 'http:' : 'http:'
@@ -154,7 +161,7 @@ onMounted(() => {
             >
               <OsLogo os="windows" :size="14" class="btn-logo win-logo" />
               <span class="btn-text">Windows</span>
-              <span class="btn-sub">x64</span>
+              <span class="btn-sub">x64 / ARM</span>
             </button>
           </div>
         </div>
@@ -238,17 +245,22 @@ onMounted(() => {
         <div class="binary-row">
           <span class="binary-name">watchman-agent-linux-amd64</span>
           <NTag size="tiny">Linux x86_64</NTag>
-          <a :href="`http://${serverHost}/api/v1/agent/binary?os=linux&arch=amd64`" target="_blank" class="dl-link">下载</a>
+          <a :href="`${serverOrigin}/api/v1/agent/binary?os=linux&arch=amd64`" target="_blank" class="dl-link">下载</a>
         </div>
         <div class="binary-row">
           <span class="binary-name">watchman-agent-linux-arm64</span>
           <NTag size="tiny">Linux ARM64</NTag>
-          <a :href="`http://${serverHost}/api/v1/agent/binary?os=linux&arch=arm64`" target="_blank" class="dl-link">下载</a>
+          <a :href="`${serverOrigin}/api/v1/agent/binary?os=linux&arch=arm64`" target="_blank" class="dl-link">下载</a>
         </div>
         <div class="binary-row">
           <span class="binary-name">watchman-agent-windows-amd64.exe</span>
           <NTag size="tiny">Windows x86_64</NTag>
-          <a :href="`http://${serverHost}/api/v1/agent/binary?os=windows&arch=amd64`" target="_blank" class="dl-link">下载</a>
+          <a :href="`${serverOrigin}/api/v1/agent/binary?os=windows&arch=amd64`" target="_blank" class="dl-link">下载</a>
+        </div>
+        <div class="binary-row">
+          <span class="binary-name">watchman-agent-windows-arm64.exe</span>
+          <NTag size="tiny">Windows ARM64</NTag>
+          <a :href="`${serverOrigin}/api/v1/agent/binary?os=windows&arch=arm64`" target="_blank" class="dl-link">下载</a>
         </div>
       </NSpace>
     </NCard>

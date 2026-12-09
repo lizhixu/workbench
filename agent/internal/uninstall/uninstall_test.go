@@ -97,21 +97,39 @@ func TestBuildWindowsCleanupBatch(t *testing.T) {
 		`del /f /q "C:\Program Files\Watchman\watchman-agent.exe"`,
 		`del /f /q "C:\Program Files\Watchman\watchman-agent.exe.old"`,
 		`del /f /q "C:\Program Files\Watchman\watchman-agent-watchdog.ps1"`,
-		`rmdir /s /q "C:\Program Files\Watchman"`,
+		`rmdir /q "C:\Program Files\Watchman"`,
 		`rmdir /s /q "C:\ProgramData\Watchman"`,
 	} {
 		if !strings.Contains(b, want) {
 			t.Errorf("batch missing %q:\n%s", want, b)
 		}
 	}
-
-	// Unsafe install/state dir (no "watchman" in path) must never be rmdir'd,
-	// and removeData=false must keep the state dir.
-	unsafe := buildWindowsCleanupBatch(`C:\Temp\agent.exe`, `C:\ProgramData\Watchman`, false)
-	if strings.Contains(unsafe, `rmdir /s /q "C:\Temp"`) {
-		t.Errorf("unsafe install dir must not be rmdir'd: %s", unsafe)
+	if strings.Contains(b, `rmdir /s /q "C:\Program Files\Watchman"`) {
+		t.Errorf("official install dir must not use recursive rmdir /s:\n%s", b)
 	}
-	if strings.Contains(unsafe, `rmdir /s /q "C:\ProgramData\Watchman"`) {
-		t.Errorf("removeData=false must not remove state dir: %s", unsafe)
+
+	// Arbitrary parent directory that happens to contain "watchman" in an
+	// ancestor path must only delete known files and never rmdir the directory.
+	custom := buildWindowsCleanupBatch(`C:\Users\watchman-dev\tools\watchman-agent.exe`, `C:\ProgramData\Watchman`, false)
+	for _, want := range []string{
+		`del /f /q "C:\Users\watchman-dev\tools\watchman-agent.exe"`,
+		`del /f /q "C:\Users\watchman-dev\tools\watchman-agent.exe.old"`,
+		`del /f /q "C:\Users\watchman-dev\tools\watchman-agent-watchdog.ps1"`,
+	} {
+		if !strings.Contains(custom, want) {
+			t.Errorf("custom dir batch missing %q:\n%s", want, custom)
+		}
+	}
+	if strings.Contains(custom, `rmdir /q "C:\Users\watchman-dev\tools"`) || strings.Contains(custom, `rmdir /s /q "C:\Users\watchman-dev\tools"`) {
+		t.Errorf("non-official install dir must not be rmdir'd: %s", custom)
+	}
+	if strings.Contains(custom, `rmdir /s /q "C:\ProgramData\Watchman"`) {
+		t.Errorf("removeData=false must not remove state dir: %s", custom)
+	}
+
+	// Unsafe install/state dir (no "watchman" in path) must never be rmdir'd.
+	unsafe := buildWindowsCleanupBatch(`C:\Temp\agent.exe`, `C:\ProgramData\Watchman`, false)
+	if strings.Contains(unsafe, `rmdir /s /q "C:\Temp"`) || strings.Contains(unsafe, `rmdir /q "C:\Temp"`) {
+		t.Errorf("unsafe install dir must not be rmdir'd: %s", unsafe)
 	}
 }

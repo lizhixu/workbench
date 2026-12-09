@@ -54,6 +54,20 @@ func TestFindAgentBinary(t *testing.T) {
 		t.Errorf("expected %s, got %s", winBin, foundWin)
 	}
 
+	// Case 4: Windows ARM64 binary in binDir
+	winArm64Bin := filepath.Join(tmpDir, "watchman-agent-windows-arm64.exe")
+	if err := os.WriteFile(winArm64Bin, []byte("fake-win-arm64-binary"), 0755); err != nil {
+		t.Fatalf("write win arm64 bin: %v", err)
+	}
+
+	foundWinArm64, err := FindAgentBinary(tmpDir, "windows", "arm64")
+	if err != nil {
+		t.Fatalf("expected to find windows/arm64 binary: %v", err)
+	}
+	if foundWinArm64 != winArm64Bin {
+		t.Errorf("expected %s, got %s", winArm64Bin, foundWinArm64)
+	}
+
 	// Test AgentBinarySha256
 	sha, err := AgentBinarySha256(tmpDir, "linux", "arm64")
 	if err != nil {

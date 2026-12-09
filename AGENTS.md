@@ -977,7 +977,7 @@ git push origin "$TAG"
 - 历史遗留的轻量 tag 与本规范上线前的单句附注 tag 保留原样，仅记录为已知异常，不做追溯修改。
 
 #### 6. 发布管线与产物
-- 构建矩阵：server（linux amd64/arm64）+ agent（linux amd64/arm64、windows amd64）+ watchmanctl（linux amd64/arm64、windows amd64、darwin amd64/arm64），全部 `CGO_ENABLED=0` 静态编译。
+- 构建矩阵：server（linux amd64/arm64）+ agent（linux amd64/arm64、windows amd64/arm64）+ watchmanctl（linux amd64/arm64、windows amd64、darwin amd64/arm64），全部 `CGO_ENABLED=0` 静态编译。
 - **发布产物规范（双轨发布体系：独立单二进制 + 完整安装包）**：
   每次发布直出以下完整资产列表，满足直接运行与自动化安装双重需求：
   1. **直接可执行的独立二进制（无须解压，下载即用）**：
@@ -986,6 +986,7 @@ git push origin "$TAG"
      - `watchman-agent-linux-amd64`：Linux x86_64 被管端 Agent 独立程序
      - `watchman-agent-linux-arm64`：Linux ARM64 被管端 Agent 独立程序
      - `watchman-agent-windows-amd64.exe`：Windows x86_64 被管端可执行程序
+     - `watchman-agent-windows-arm64.exe`：Windows ARM64 被管端可执行程序
      - `watchmanctl-linux-amd64` / `watchmanctl-linux-arm64`：Linux 运维 CLI（§3.16 按需运维隧道客户端）
      - `watchmanctl-windows-amd64.exe`：Windows x86_64 运维 CLI
      - `watchmanctl-darwin-amd64` / `watchmanctl-darwin-arm64`：macOS（Intel / Apple Silicon）运维 CLI
@@ -995,7 +996,7 @@ git push origin "$TAG"
   3. **权威元数据与安全校验**：
      - `manifest.json`：官方发布清单，记录版本号、Commit 与各平台 Agent 二进制权威 SHA-256
      - `CHECKSUMS.txt`：包含上述所有独立单二进制、归档包与清单文件的全局 SHA-256 校验和
-- `manifest.json`：`{version, commit, build_time, agents: {"linux/amd64": {file, sha256}, ...}}`。已落地：控制端启动时读 `-manifest`（默认 `/opt/watchman/manifest.json`，由 install.sh 部署），作为 agent 升级的版本/sha256 基准，替代 server 自身构建版本，解除"最新 = 控制端自己"的闭环；无 manifest 时（dev）回退到 `CurrentAgentVersion`。单台/批量升级的版本判定、sha256（优先 manifest，其次 `install.AgentBinarySha256`）、签名、下载 URL 全部走这套基准。版本接口（见 API.md「系统备份 / 恢复 / 升级」）返回 server 构建信息 + `agent_target_version` + `agent_manifest` + `upgrade_pubkey` + `public_url`。
+- `manifest.json`：`{version, commit, build_time, agents: {"linux/amd64": {file, sha256}, "linux/arm64": {file, sha256}, "windows/amd64": {file, sha256}, "windows/arm64": {file, sha256}, ...}}`。已落地：控制端启动时读 `-manifest`（默认 `/opt/watchman/manifest.json`，由 install.sh 部署），作为 agent 升级的版本/sha256 基准，替代 server 自身构建版本，解除"最新 = 控制端自己"的闭环；无 manifest 时（dev）回退到 `CurrentAgentVersion`。单台/批量升级的版本判定、sha256（优先 manifest，其次 `install.AgentBinarySha256`）、签名、下载 URL 全部走这套基准。版本接口（见 API.md「系统备份 / 恢复 / 升级」）返回 server 构建信息 + `agent_target_version` + `agent_manifest` + `upgrade_pubkey` + `public_url`。
 - 控制端单二进制按需自动拉取 Agent 机制：若控制端脱离 `/opt/watchman` 作为独立二进制运行（本地缺少 agent 二进制），在被纳管主机请求下载 Agent 时，控制端自适应依据当前 Release 版本自动从 GitHub Releases 官方下载对应 Agent 并缓存至 `data/bin/`，确保跨机器一键安装命令平滑打通。
 - 版本通道：`stable`（默认，GitHub `/releases/latest`，自动排除 pre-release）、`beta`（releases API 列表第一条，含 pre-release）、`--version` 精确锁定（优先级最高）。
 - 手动触发：workflow_dispatch 只构建打包、上传 artifacts，不创建 Release（正式打 tag 前验证管线用）。

@@ -73,7 +73,7 @@
 | GET | `/alerts/rules` | 告警规则列表 |
 | POST | `/alerts/rules` | 创建告警规则（`type` 支持 `offline`/`online`/`cpu_high`/`mem_high`/`disk_high`/`anomaly`/`probe_latency_high`/`probe_loss_high`）；admin + operator |
 | PUT/DELETE | `/alerts/rules/:id` | 告警规则修改 / 删除；admin + operator |
-| GET | `/alerts/events` | 消息事件列表（支持可选 `?category=&severity=&status=` 过滤；事件含 `category`/`event_type`/`resource_type`/`resource_id`/`resource_name`/`target_route`） |
+| GET | `/alerts/events` | 消息事件列表（支持可选 `?category=&severity=&status=` 过滤：先在完整事件列表上过滤，再截取最近 200 条，按时间正序返回；`status` 仅接受 `unread` / `resolved`，其他值返回 400；事件含 `category`/`event_type`/`resource_type`/`resource_id`/`resource_name`/`target_route`） |
 | POST | `/alerts/events/:id/ack` | 确认单条告警事件；admin + operator |
 | POST | `/alerts/events/ack-all` | 全部确认；admin + operator |
 | DELETE | `/alerts/events/:id` | 删除告警事件；admin + operator |

@@ -84,7 +84,25 @@ type Monitor struct {
 	startupOnlinePending map[string]bool      // known-at-start offline hosts: suppress first reconnect
 	maintenanceUntil     map[string]time.Time // hostID -> maintenance expiration time
 	cooldownUntil        map[string]time.Time // dedupKey -> cooldown expiration time
+
+	// Webhook delivery: bounded queue drained by a fixed worker pool, started
+	// lazily on first notify so tests that never call Start still deliver.
+	whQueue    chan webhookJob
+	whOnce     sync.Once
+	whBackoff  time.Duration // base retry backoff; tests may shrink it
+	whAttemptT time.Duration // per-attempt ctx timeout (the only timeout layer)
 }
+
+type webhookJob struct {
+	cfg WebhookConfig
+	ev  *Event
+}
+
+const (
+	webhookQueueSize  = 256
+	webhookWorkers    = 2
+	webhookMaxRetries = 3
+)
 
 // NewMonitor creates a monitor that evaluates rules every interval.
 // metricsStore and aiAssistant are optional (enable anomaly detection + AI
@@ -106,6 +124,9 @@ func NewMonitor(store *Store, provider HostProvider, metricsStore *metrics.Store
 		startupOnlinePending: make(map[string]bool),
 		maintenanceUntil:     make(map[string]time.Time),
 		cooldownUntil:        make(map[string]time.Time),
+		whQueue:              make(chan webhookJob, webhookQueueSize),
+		whBackoff:            time.Second,
+		whAttemptT:           15 * time.Second,
 	}
 	// Re-arm cooldown windows that outlived the process, so a restart inside
 	// the window does not deliver the same notification twice.
@@ -1129,16 +1150,57 @@ func (m *Monitor) notify(e *Event) {
 	if e != nil && cfg.MinSeverity != "" && !SeverityAtLeast(e.Severity, cfg.MinSeverity) {
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		status, respStr, err := SendWebhook(ctx, cfg, e)
-		if err != nil {
-			m.log.Warn("webhook notify failed", "url", cfg.URL, "status", status, "err", err, "resp", respStr)
+	m.whOnce.Do(func() {
+		for i := 0; i < webhookWorkers; i++ {
+			go m.webhookWorker()
+		}
+	})
+	select {
+	case m.whQueue <- webhookJob{cfg: cfg, ev: e}:
+	default:
+		m.log.Warn("webhook queue full, notification dropped", "host", MaskWebhookURL(cfg.URL), "event_type", e.EventType, "rule", e.RuleName)
+	}
+}
+
+func (m *Monitor) webhookWorker() {
+	for {
+		select {
+		case <-m.stop:
+			return
+		case job := <-m.whQueue:
+			m.deliverWebhook(job)
+		}
+	}
+}
+
+// webhookRetryable: network errors (status 0), 5xx and 429 are transient;
+// any other 4xx or a 2xx with a platform errcode is final.
+func webhookRetryable(status int) bool {
+	return status == 0 || status == 429 || status >= 500
+}
+
+func (m *Monitor) deliverWebhook(job webhookJob) {
+	safeURL := MaskWebhookURL(job.cfg.URL)
+	backoff := m.whBackoff
+	for attempt := 0; ; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), m.whAttemptT)
+		status, respStr, err := SendWebhook(ctx, job.cfg, job.ev)
+		cancel()
+		if err == nil {
+			m.log.Info("webhook notified successfully", "url", safeURL, "status", status, "attempt", attempt+1)
 			return
 		}
-		m.log.Info("webhook notified successfully", "url", cfg.URL, "status", status, "resp", respStr)
-	}()
+		if !webhookRetryable(status) || attempt >= webhookMaxRetries {
+			m.log.Warn("webhook notify failed", "url", safeURL, "status", status, "attempt", attempt+1, "err", err, "resp", respStr)
+			return
+		}
+		select {
+		case <-m.stop:
+			return
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+	}
 }
 
 // EmitRequest describes an event-driven message or alert published via Monitor.Emit.
@@ -1177,22 +1239,29 @@ func (m *Monitor) Emit(req EmitRequest) *Event {
 	if !inApp && !allowWH {
 		return nil
 	}
+	// Stateful check first: an already-firing key must not consume (and
+	// thereby extend) a cooldown window it never delivered under.
+	claimed := false
+	if req.Stateful && req.DedupKey != "" {
+		if !m.store.trySetFiring(req.DedupKey) {
+			return nil
+		}
+		claimed = true
+	}
 	var cooldownUntil time.Time
 	if req.Cooldown > 0 && req.DedupKey != "" {
 		now := time.Now()
 		m.mu.Lock()
 		if until, ok := m.cooldownUntil[req.DedupKey]; ok && now.Before(until) {
 			m.mu.Unlock()
+			if claimed {
+				m.store.setFiring(req.DedupKey, false)
+			}
 			return nil
 		}
 		cooldownUntil = now.Add(req.Cooldown)
 		m.cooldownUntil[req.DedupKey] = cooldownUntil
 		m.mu.Unlock()
-	}
-	if req.Stateful && req.DedupKey != "" {
-		if !m.store.trySetFiring(req.DedupKey) {
-			return nil
-		}
 	}
 
 	ruleID := req.RuleID

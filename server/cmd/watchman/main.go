@@ -1241,6 +1241,8 @@ func wireMessageCenterEvents(
 				ResourceName: hostLabel,
 				TargetRoute:  "/hosts/" + agentID,
 				Message:      fmt.Sprintf("主机 %s 升级 Agent 至 %s 失败：%s", hostLabel, targetVersion, errMsg),
+				DedupKey:     "agent-upgrade-fail:" + agentID + ":" + targetVersion,
+				Cooldown:     30 * time.Minute,
 			})
 		})
 	}

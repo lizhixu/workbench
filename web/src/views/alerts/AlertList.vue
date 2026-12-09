@@ -709,7 +709,14 @@ const groupedScenarios = computed(() => {
 async function saveScenarios() {
   savingScenarios.value = true
   try {
-    const res = await updateScenarios(scenarioPrefs.value)
+    // 提交全部场景：与默认相同的项由服务端删除覆盖值，只持久化差异项；
+    // 此前改过、现在改回默认的场景也因此能被清除。
+    const diff: Record<string, ScenarioPref> = {}
+    for (const s of scenarios.value) {
+      const p = scenarioPrefs.value[s.key]
+      if (p) diff[s.key] = { in_app: p.in_app, webhook: p.webhook }
+    }
+    const res = await updateScenarios(diff, true)
     scenarios.value = res.data || []
     message.success('消息订阅配置已保存')
   } catch (e: any) {
@@ -726,7 +733,7 @@ async function resetScenariosDefault() {
   }
   savingScenarios.value = true
   try {
-    const res = await updateScenarios(defaults)
+    const res = await updateScenarios({}, true)
     scenarios.value = res.data || []
     scenarioPrefs.value = defaults
     message.success('已恢复默认消息订阅设置')
@@ -930,15 +937,15 @@ const webhookPreview = computed(() => {
     body = {
       msgtype: 'markdown',
       markdown: {
-        title: '[🔔] Webhook 告警通知: watchman-console',
-        text: '### 🔔 Webhook 告警通知\\n\\n- **消息分类**: 系统\\n- **告警级别**: INFO 信息\\n- **关联对象**: `watchman-console`\\n- **详情说明**: 这是一条告警消息预览。',
+        title: '[INFO] Webhook 告警通知: watchman-console',
+        text: '### INFO Webhook 告警通知\\n\\n- **消息分类**: 系统\\n- **告警级别**: INFO 信息\\n- **关联对象**: `watchman-console`\\n- **详情说明**: 这是一条告警消息预览。',
       },
     }
   } else if (platform?.name.includes('企业微信')) {
     signing = '按企业微信机器人协议发送 Markdown'
     body = {
       msgtype: 'markdown',
-      markdown: { content: '### 🛡️ Watchman 消息通知\\n> 消息分类: 系统\\n> 告警级别: <font color=\\"comment\\">信息 (Info)</font>\\n> 关联对象: <font color=\\"info\\">watchman-console</font>' },
+      markdown: { content: '### Watchman 消息通知\\n> 消息分类: 系统\\n> 告警级别: <font color=\\"comment\\">信息 (Info)</font>\\n> 关联对象: <font color=\\"info\\">watchman-console</font>' },
     }
   } else if (platform?.name.includes('飞书')) {
     signing = secret
@@ -948,7 +955,7 @@ const webhookPreview = computed(() => {
       : '未配置 Secret，不会生成签名'
     body = {
       msg_type: 'text',
-      content: { text: '🛡️ Watchman 消息通知\\n【消息分类】系统\\n【规则名称】Webhook 告警通知\\n【关联对象】watchman-console' },
+      content: { text: 'Watchman 消息通知\\n【消息分类】系统\\n【规则名称】Webhook 告警通知\\n【关联对象】watchman-console' },
     }
   } else if (secret && secret !== '********') {
     headers['X-Webhook-Secret'] = '••••••••'

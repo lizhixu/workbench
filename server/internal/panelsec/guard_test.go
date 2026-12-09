@@ -180,15 +180,15 @@ func TestDomainMiddleware(t *testing.T) {
 		}
 	}
 
-	// 6. With certReady check reporting false even when SSLEnabled is true
-	// (e.g. cert missing/expired), grace mode keeps IP access open.
-	guard.SetCertReadyCheck(func() bool { return false })
+	// 6. SSL enabled but the certificate is invalid (expired/deleted): this is
+	// "configured but broken", not "never configured" — strict mode stays.
+	guard.SetCertStateCheck(func() CertState { return CertStateInvalid })
 	req = httptest.NewRequest("GET", "/test", nil)
 	req.Host = "1.2.3.4:8443"
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("direct IP when certReady=false: got status %d, want 200", w.Code)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("direct IP when cert invalid: got status %d, want 403", w.Code)
 	}
 }
 

@@ -727,6 +727,9 @@ func (r *Registry) SetAgentUpgradeProgress(agentID, stage, errStr string) {
 		}
 		r.upgrades[agentID] = st
 	}
+	// Only the first transition into "error" notifies; repeated error
+	// progress frames for the same upgrade must not re-alert.
+	becameError := stage == "error" && st.Stage != "error"
 	if stage != "" {
 		st.Stage = stage
 	}
@@ -738,7 +741,7 @@ func (r *Registry) SetAgentUpgradeProgress(agentID, stage, errStr string) {
 		hostname      string
 		targetVersion string
 	)
-	if stage == "error" && r.onUpgradeFailed != nil {
+	if becameError && r.onUpgradeFailed != nil {
 		fn = r.onUpgradeFailed
 		targetVersion = st.TargetVersion
 		if ag, ok := r.agents[agentID]; ok && ag != nil {

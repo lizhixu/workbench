@@ -78,11 +78,11 @@
 | POST | `/alerts/events/ack-all` | 全部确认；admin + operator |
 | DELETE | `/alerts/events/:id` | 删除告警事件；admin + operator |
 | DELETE | `/alerts/events` | 清空告警事件（`?resolved_only=true`）；admin + operator |
-| GET | `/alerts/webhook` | 告警 Webhook 配置 |
+| GET | `/alerts/webhook` | 告警 Webhook 配置（`secret` 恒以 `********` 掩码返回；非 admin/operator 角色返回的 `url` 仅保留 `scheme://host`，路径与 query 以 `********` 遮盖——钉钉 access_token、企业微信 key、飞书 hook 路径均等同凭据） |
 | PUT | `/alerts/webhook` | 更新告警 Webhook 配置（`min_severity` 只接受 `""`/`info`/`warning`/`critical`，非法值 400）；admin + operator |
 | POST | `/alerts/webhook/test` | 测试告警 Webhook；admin + operator |
 | GET | `/alerts/scenarios` | 获取 7 大业务域通知场景订阅 |
-| PUT | `/alerts/scenarios` | 更新通知场景订阅（`{scenarios: {[key]: {in_app, webhook}}}`，记入审计）；admin + operator |
+| PUT | `/alerts/scenarios` | 更新通知场景订阅（`{scenarios: {[key]: {in_app, webhook}}, reset?: bool}`，记入审计）；`reset=true` 先清空全部覆盖值（恢复默认即 `{scenarios: {}, reset: true}`）；与内置默认相同的项不落库（删除该覆盖），只持久化差异项；`backup.restore_result` 的 critical 事件在读取覆盖值之后强制推送 Webhook；admin + operator |
 
 ## 安全扫描
 
@@ -317,7 +317,7 @@ Body `{domains: [{domain, cert_id?, https?, force_https?}], mode: local|gateway,
 | GET | `/network/nodes/:id` | 单个节点 |
 | POST | `/network/nodes/:id/check` | 节点连通检查 |
 | POST | `/network/nodes/:id/install` | 节点安装组网客户端（异步：立即返回 `202 {task_id, status:"running"}`，轮询任务接口取结果） |
-| POST | `/network/nodes/:id/join` | 选中主机加入组网（可选 `netfilter_mode`，缺省继承全局配置；Linux 且为 `auto` 时入网前自动探测 `/etc/resolv.conf`、`/run/systemd/resolve/resolv.conf` 与主路由表是否使用 `100.64.0.0/10`，普通节点检测到冲突自动传 `--netfilter-mode=off`，子网广播/出口节点保持 `on` 并回告警；Windows 忽略该旗标；异步：立即返回 `202 {task_id, status:"running"}`，轮询任务接口取结果；成功回 `ip` / `previous_ip` / `ip_changed`；加入前先探测登录服务器可达性，不通直接 400 + `code: control_plane_unreachable`，不下发任务；加入失败时若输出含取控制密钥失败，detail 前附控制面不可达提示） |
+| POST | `/network/nodes/:id/join` | 选中主机加入组网（可选 `netfilter_mode`，缺省继承全局配置；Linux 且为 `auto` 时入网前自动探测 `/etc/resolv.conf`、`/run/systemd/resolve/resolv.conf` 与主路由表是否使用 `100.64.0.0/10`，普通节点检测到冲突自动传 `--netfilter-mode=off`，子网广播/出口节点保持 `on` 并回告警，无冲突传 `on`；探测失败不传该旗标并在任务 `warning` 回「CGNAT 探测失败，未调整 netfilter 模式」；网关（`via`）落在该网段同样算冲突；Windows 主机（按 OS 判定）忽略该旗标；异步：立即返回 `202 {task_id, status:"running"}`，轮询任务接口取结果；成功回 `ip` / `previous_ip` / `ip_changed`；加入前先探测登录服务器可达性，不通直接 400 + `code: control_plane_unreachable`，不下发任务；加入失败时若输出含取控制密钥失败，detail 前附控制面不可达提示） |
 | GET | `/network/nodes/:id/tasks/:taskId` | 组网任务状态（`{task_id, host_id, kind, status: running\|success\|failed, message, detail, warning, netfilter_mode, ip, previous_ip, ip_changed, duration_ms}`；只读免审计；结果保留 10 分钟） |
 | POST | `/network/nodes/:id/leave` | 节点离开组网 |
 | POST | `/network/nodes/:id/ping` | 节点间 ping |

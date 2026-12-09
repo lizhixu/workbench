@@ -133,6 +133,7 @@ export function listScenarios() {
   return unwrap<{ data: ScenarioItem[] }>(http.get('/alerts/scenarios')).then((r) => r.data)
 }
 
-export function updateScenarios(scenarios: Record<string, ScenarioPref>) {
-  return unwrap<{ ok: boolean; data: ScenarioItem[] }>(http.put('/alerts/scenarios', { scenarios }))
+// reset=true 先清空全部覆盖值；与默认相同的项服务端不落库（删除覆盖）。
+export function updateScenarios(scenarios: Record<string, ScenarioPref>, reset = false) {
+  return unwrap<{ ok: boolean; data: ScenarioItem[] }>(http.put('/alerts/scenarios', { scenarios, reset }))
 }

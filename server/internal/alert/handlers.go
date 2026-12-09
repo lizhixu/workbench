@@ -4,10 +4,13 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"watchman/server/internal/auth"
 )
 
 // Handlers bundles the alert REST endpoints.
@@ -166,7 +169,38 @@ func (h *Handlers) clearEvents(c *gin.Context) {
 
 func (h *Handlers) getWebhook(c *gin.Context) {
 	w := h.store.GetWebhook()
+	if w.Secret != "" {
+		w.Secret = "********"
+	}
+	// Webhook URLs embed bearer-equivalent tokens (DingTalk access_token,
+	// WeCom key, Feishu hook path). Only roles that may edit the target see
+	// it in full; viewers get the host plus a masked path/query.
+	if r := auth.RoleOf(c); r != auth.RoleAdmin && r != auth.RoleOperator {
+		w.URL = MaskWebhookURL(w.URL)
+		w.Secret = ""
+	}
 	c.JSON(http.StatusOK, gin.H{"data": w})
+}
+
+// MaskWebhookURL keeps scheme+host and replaces the path and query with a
+// mask, since either may carry the receiver's token.
+func MaskWebhookURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "********"
+	}
+	out := u.Scheme + "://" + u.Host
+	if u.Path != "" && u.Path != "/" {
+		out += "/********"
+	}
+	if u.RawQuery != "" {
+		out += "?********"
+	}
+	return out
 }
 
 func (h *Handlers) setWebhook(c *gin.Context) {
@@ -262,12 +296,13 @@ func (h *Handlers) listScenarios(c *gin.Context) {
 func (h *Handlers) updateScenarios(c *gin.Context) {
 	var body struct {
 		Scenarios map[string]ScenarioPref `json:"scenarios"`
+		Reset     bool                    `json:"reset"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if err := h.store.UpdateScenarios(body.Scenarios); err != nil {
+	if err := h.store.UpdateScenarios(body.Reset, body.Scenarios); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}

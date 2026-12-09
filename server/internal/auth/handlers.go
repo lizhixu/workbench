@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"strings"
 	"sync"
@@ -112,11 +114,35 @@ const (
 	loginFailThreshold = 5
 )
 
+// maxLoginNameLen caps how much of an attacker-supplied username is kept in
+// memory or forwarded to alerts.
+const maxLoginNameLen = 64
+
+// TruncateLoginName trims and caps a username to maxLoginNameLen runes.
+func TruncateLoginName(username string) string {
+	u := strings.TrimSpace(username)
+	if r := []rune(u); len(r) > maxLoginNameLen {
+		u = string(r[:maxLoginNameLen])
+	}
+	return u
+}
+
+// LoginNameHash returns a short stable hash of the normalised username, used
+// as map / dedup key so arbitrary-length input never becomes a key verbatim.
+func LoginNameHash(username string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(username))))
+	return hex.EncodeToString(sum[:8])
+}
+
+func loginFailKey(username, clientIP string) string {
+	return LoginNameHash(username) + "|" + clientIP
+}
+
 func (h *Handlers) recordLoginFailure(username, clientIP string) {
 	if h.onBruteForce == nil {
 		return
 	}
-	key := strings.ToLower(strings.TrimSpace(username)) + "|" + clientIP
+	key := loginFailKey(username, clientIP)
 	now := time.Now()
 	cutoff := now.Add(-loginFailWindow)
 
@@ -147,13 +173,15 @@ func (h *Handlers) recordLoginFailure(username, clientIP string) {
 	count := len(kept)
 	h.failMu.Unlock()
 
-	if count >= loginFailThreshold {
-		go h.onBruteForce(username, clientIP, count)
+	// Fire exactly once per window crossing; further failures in the same
+	// window must not re-trigger the callback.
+	if count == loginFailThreshold {
+		go h.onBruteForce(TruncateLoginName(username), clientIP, count)
 	}
 }
 
 func (h *Handlers) clearLoginFailures(username, clientIP string) {
-	key := strings.ToLower(strings.TrimSpace(username)) + "|" + clientIP
+	key := loginFailKey(username, clientIP)
 	h.failMu.Lock()
 	delete(h.loginFails, key)
 	h.failMu.Unlock()

@@ -16,10 +16,11 @@ import (
 type Guard struct {
 	settings  *settings.Store
 	log       *slog.Logger
-	certReady func() bool
+	certState func() CertState
 
-	mu       sync.Mutex
-	lastWarn time.Time
+	mu              sync.Mutex
+	lastWarn        time.Time
+	lastInvalidWarn time.Time
 }
 
 // NewGuard builds a panel security guard.
@@ -30,27 +31,31 @@ func NewGuard(st *settings.Store, log *slog.Logger) *Guard {
 	return &Guard{settings: st, log: log}
 }
 
-// SetCertReadyCheck registers a callback that reports whether a real
-// configured panel HTTPS certificate is currently valid. When a panel domain is
-// bound without an active formal certificate, DomainMiddleware enters grace
-// mode and keeps literal IP access open so the admin cannot get locked out.
-func (g *Guard) SetCertReadyCheck(fn func() bool) {
+// SetCertStateCheck registers the formal-certificate classifier (normally
+// CertProvider.CertState). Grace mode (literal IP access kept open) applies
+// only while panel SSL has never been enabled; an enabled-but-broken
+// certificate keeps strict domain checking.
+func (g *Guard) SetCertStateCheck(fn func() CertState) {
 	g.mu.Lock()
-	g.certReady = fn
+	g.certState = fn
 	g.mu.Unlock()
 }
 
-func (g *Guard) hasActiveCert(sec settings.PanelSecurityConfig) bool {
+// ipGraceAllowed reports whether direct literal-IP access may bypass the
+// domain restriction. Without an injected classifier and with SSL enabled the
+// guard defaults to strict.
+func (g *Guard) ipGraceAllowed(sec settings.PanelSecurityConfig) (allowed bool, state CertState) {
 	if !sec.SSLEnabled {
-		return false
+		return true, CertStateNone
 	}
 	g.mu.Lock()
-	fn := g.certReady
+	fn := g.certState
 	g.mu.Unlock()
-	if fn != nil {
-		return fn()
+	if fn == nil {
+		return false, CertStateInvalid
 	}
-	return true
+	st := fn()
+	return st == CertStateNone, st
 }
 
 func domainExemptPath(method, p string) bool {
@@ -147,7 +152,16 @@ func (g *Guard) DomainMiddleware() gin.HandlerFunc {
 			// formal HTTPS certificate (e.g. on Cloudflare 8443 before cert
 			// issuance/upload completes), keep literal IP access open while
 			// still blocking unauthorized domain names.
-			if net.ParseIP(host) != nil && !g.hasActiveCert(sec) {
+			isIP := net.ParseIP(host) != nil
+			grace, state := g.ipGraceAllowed(sec)
+			if isIP && state == CertStateInvalid {
+				g.throttle(&g.lastInvalidWarn, "panel certificate configured but invalid (expired/deleted/not covering domain); strict domain restriction kept, direct IP blocked",
+					"requested_host", c.Request.Host,
+					"bound_domain", wantDomain,
+					"client_ip", c.ClientIP(),
+				)
+			}
+			if isIP && grace {
 				g.warnThrottled("panel domain bound without active HTTPS certificate; allowing direct IP access in grace mode",
 					"requested_host", c.Request.Host,
 					"bound_domain", wantDomain,
@@ -203,11 +217,16 @@ func (g *Guard) httpsReachable(r *http.Request) bool {
 // warnThrottled logs a degraded-access warning at most once a minute so a
 // browser stuck in a redirect loop cannot flood the log.
 func (g *Guard) warnThrottled(msg string, args ...any) {
+	g.throttle(&g.lastWarn, msg, args...)
+}
+
+// throttle emits a WARN at most once a minute per timestamp slot.
+func (g *Guard) throttle(slot *time.Time, msg string, args ...any) {
 	g.mu.Lock()
 	now := time.Now()
-	emit := now.Sub(g.lastWarn) > time.Minute
+	emit := now.Sub(*slot) > time.Minute
 	if emit {
-		g.lastWarn = now
+		*slot = now
 	}
 	g.mu.Unlock()
 	if emit {

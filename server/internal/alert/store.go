@@ -506,18 +506,26 @@ func (s *Store) ListScenarios() []ScenarioItem {
 	return out
 }
 
-// UpdateScenarios replaces overrides for the supplied scenario keys and persists.
-func (s *Store) UpdateScenarios(prefs map[string]ScenarioPref) error {
+// UpdateScenarios applies overrides for the supplied scenario keys and persists.
+// reset=true drops every stored override first (restore defaults). Only values
+// that differ from the built-in default are stored; a pref equal to the default
+// deletes the override so later default changes take effect.
+func (s *Store) UpdateScenarios(reset bool, prefs map[string]ScenarioPref) error {
 	for k := range prefs {
 		if !IsKnownScenario(k) {
 			return fmt.Errorf("unknown scenario: %s", k)
 		}
 	}
 	s.mu.Lock()
-	if s.scenarios == nil {
+	if reset || s.scenarios == nil {
 		s.scenarios = map[string]ScenarioPref{}
 	}
 	for k, pref := range prefs {
+		def := scenarioCatalog[k]
+		if pref.InApp == def.DefaultInApp && pref.Webhook == def.DefaultWebhook {
+			delete(s.scenarios, k)
+			continue
+		}
 		s.scenarios[k] = pref
 	}
 	s.mu.Unlock()
@@ -530,21 +538,22 @@ func (s *Store) ScenarioEnabled(eventType string, severity Severity) (inApp bool
 	if eventType == "" {
 		return true, true
 	}
-	s.mu.RLock()
-	pref, hasOverride := s.scenarios[eventType]
-	s.mu.RUnlock()
-	if hasOverride {
-		return pref.InApp, pref.Webhook
-	}
 	def, ok := scenarioCatalog[eventType]
 	if !ok {
 		return true, true
 	}
-	wh := def.DefaultWebhook
+	inApp, wh := def.DefaultInApp, def.DefaultWebhook
+	s.mu.RLock()
+	if pref, hasOverride := s.scenarios[eventType]; hasOverride {
+		inApp, wh = pref.InApp, pref.Webhook
+	}
+	s.mu.RUnlock()
+	// Forced push is decided after overrides so a user override cannot
+	// silently drop a critical restore failure.
 	if eventType == "backup.restore_result" && severity == SeverityCritical {
 		wh = true
 	}
-	return def.DefaultInApp, wh
+	return inApp, wh
 }
 
 // ---- Internal helpers ----

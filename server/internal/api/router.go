@@ -176,7 +176,7 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 	// Panel security: strict domain access check and force HTTPS redirection.
 	panelCertProvider := panelsec.NewCertProvider(settingsStore, certHub, nil, log)
 	panelGuard := panelsec.NewGuard(settingsStore, log)
-	panelGuard.SetCertReadyCheck(panelCertProvider.HasActiveCert)
+	panelGuard.SetCertStateCheck(panelCertProvider.CertState)
 	r.Use(panelGuard.HTTPSMiddleware(), panelGuard.DomainMiddleware())
 
 	v1 := r.Group("/api/v1")
@@ -189,7 +189,8 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 		ah := auth.NewHandlers(authStore)
 		if alertMon != nil {
 			ah.OnLoginBruteForce(func(username, clientIP string, attempts int) {
-				target := strings.TrimSpace(username)
+				nameHash := auth.LoginNameHash(username)
+				target := alert.EscapeMarkdown(auth.TruncateLoginName(username))
 				if target == "" {
 					target = "(空用户名)"
 				}
@@ -203,7 +204,7 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 					ResourceName: target + "@" + clientIP,
 					TargetRoute:  "/audit",
 					Message:      fmt.Sprintf("账号 %s 在来源 IP %s 10 分钟内连续登录失败 %d 次，疑似暴力破解", target, clientIP, attempts),
-					DedupKey:     "login-fail:" + strings.ToLower(target) + ":" + clientIP,
+					DedupKey:     "login-fail:" + nameHash + ":" + clientIP,
 					Cooldown:     15 * time.Minute,
 				})
 			})
@@ -637,6 +638,8 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 					ResourceName: hostLabel,
 					TargetRoute:  "/hosts/" + job.HostID + "?tab=vulnerabilities",
 					Message:      fmt.Sprintf("主机 %s 完成 %s 安全扫描，检出 %d 个严重、%d 个高危风险项", hostLabel, job.Type, critCount, highCount),
+					DedupKey:     "scan-risk:" + job.HostID + ":" + job.Type,
+					Cooldown:     6 * time.Hour,
 				})
 			})
 		}
@@ -811,15 +814,15 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 }
 
 type handlers struct {
-	reg       *rpc.Registry
-	log       *slog.Logger
-	sess      *session.Store
-	auth      *auth.Store
-	metrics   *metrics.Store
-	policy    *policy.Store
-	audit     *audit.Store
-	groups    *groups.Store
-	settings  *settings.Store
+	reg               *rpc.Registry
+	log               *slog.Logger
+	sess              *session.Store
+	auth              *auth.Store
+	metrics           *metrics.Store
+	policy            *policy.Store
+	audit             *audit.Store
+	groups            *groups.Store
+	settings          *settings.Store
 	certHub           *cert.Hub
 	panelCert         *panelsec.PanelCertIssuer
 	panelCertProvider *panelsec.CertProvider

@@ -406,7 +406,7 @@ func TestScenarioSubscriptionFiltering(t *testing.T) {
 	}
 
 	// Enable inApp in scenario overrides -> recorded.
-	if err := store.UpdateScenarios(map[string]ScenarioPref{
+	if err := store.UpdateScenarios(false, map[string]ScenarioPref{
 		"app.auto_deploy_ok": {InApp: true, Webhook: false},
 	}); err != nil {
 		t.Fatalf("UpdateScenarios: %v", err)
@@ -587,7 +587,7 @@ func TestHostRedirectFailedAndLegacyInference(t *testing.T) {
 
 func TestWebhookOnlyScenarioAndResolveByKeyClearsCooldown(t *testing.T) {
 	store := newTestStore(t)
-	if err := store.UpdateScenarios(map[string]ScenarioPref{
+	if err := store.UpdateScenarios(false, map[string]ScenarioPref{
 		"cert.renew_failed": {InApp: false, Webhook: true},
 	}); err != nil {
 		t.Fatalf("UpdateScenarios: %v", err)

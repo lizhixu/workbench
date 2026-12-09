@@ -40,6 +40,10 @@ func DetectPlatform(rawURL string) Platform {
 	}
 }
 
+// webhookHTTPClient is shared by all deliveries so connections are pooled.
+// It carries no Timeout: the caller's ctx is the single timeout layer.
+var webhookHTTPClient = &http.Client{}
+
 // SendWebhook dispatches an alert notification event to the configured Webhook.
 // It automatically formats the payload for DingTalk, WeChat Work, Feishu, or
 // generic endpoints, including cryptographic signatures where required.
@@ -93,17 +97,16 @@ func SendWebhook(ctx context.Context, cfg WebhookConfig, event *Event) (int, str
 		req.Header.Set(k, v)
 	}
 
-	client := &http.Client{Timeout: 12 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := webhookHTTPClient.Do(req)
 	if err != nil {
 		return 0, "", fmt.Errorf("网络请求失败: %w", err)
 	}
 	defer resp.Body.Close()
 
-	bodyData, _ := io.ReadAll(resp.Body)
+	bodyData, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	respStr := strings.TrimSpace(string(bodyData))
 
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return resp.StatusCode, respStr, fmt.Errorf("对端返回 HTTP %d: %s", resp.StatusCode, respStr)
 	}
 
@@ -160,14 +163,14 @@ func buildDingTalkPayload(rawURL, secret string, e *Event) (string, []byte) {
 		finalURL = fmt.Sprintf("%s%stimestamp=%s&sign=%s", finalURL, sep, timestamp, sign)
 	}
 
-	sevIcon := "🔔"
+	sevIcon := "INFO"
 	sevText := "INFO 信息"
 	switch e.Severity {
 	case SeverityCritical:
-		sevIcon = "🚨"
+		sevIcon = "CRITICAL"
 		sevText = "CRITICAL 严重"
 	case SeverityWarning:
-		sevIcon = "⚠️"
+		sevIcon = "WARNING"
 		sevText = "WARNING 警告"
 	}
 
@@ -189,7 +192,7 @@ func buildDingTalkPayload(rawURL, secret string, e *Event) (string, []byte) {
 	sb.WriteString(fmt.Sprintf("- **触发时间**: %s\n", firedTime))
 
 	if e.AIInterpretation != "" {
-		sb.WriteString(fmt.Sprintf("\n> 💡 **AI 智能分析与排障建议**:\n> %s\n", strings.ReplaceAll(e.AIInterpretation, "\n", "\n> ")))
+		sb.WriteString(fmt.Sprintf("\n> **AI 智能分析与排障建议**:\n> %s\n", strings.ReplaceAll(e.AIInterpretation, "\n", "\n> ")))
 	}
 
 	body, _ := json.Marshal(map[string]any{
@@ -224,7 +227,7 @@ func buildWeComPayload(e *Event) []byte {
 	}
 
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("### 🛡️ Watchman 消息通知\n"))
+	sb.WriteString("### Watchman 消息通知\n")
 	sb.WriteString(fmt.Sprintf("> 消息分类: %s\n", catLabel))
 	sb.WriteString(fmt.Sprintf("> 规则名称: <font color=\"%s\">%s</font>\n", sevColor, e.RuleName))
 	sb.WriteString(fmt.Sprintf("> 告警级别: <font color=\"%s\">%s</font>\n", sevColor, sevText))
@@ -233,7 +236,7 @@ func buildWeComPayload(e *Event) []byte {
 	sb.WriteString(fmt.Sprintf("> 触发时间: %s\n", firedTime))
 
 	if e.AIInterpretation != "" {
-		sb.WriteString(fmt.Sprintf("\n💡 **AI 智能建议**:\n%s\n", e.AIInterpretation))
+		sb.WriteString(fmt.Sprintf("\n**AI 智能建议**:\n%s\n", e.AIInterpretation))
 	}
 
 	body, _ := json.Marshal(map[string]any{
@@ -243,6 +246,31 @@ func buildWeComPayload(e *Event) []byte {
 		},
 	})
 	return body
+}
+
+// EscapeMarkdown neutralises Markdown/HTML control characters in untrusted
+// text (e.g. a login username) before it is embedded in a webhook Markdown
+// message, so it cannot inject links, formatting or <font> tags.
+func EscapeMarkdown(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch r {
+		case '<':
+			b.WriteString("&lt;")
+		case '>':
+			b.WriteString("&gt;")
+		case '&':
+			b.WriteString("&amp;")
+		case '\\', '`', '*', '_', '[', ']', '(', ')', '#', '|', '~', '!':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case '\n', '\r':
+			b.WriteByte(' ')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func eventTargetLabel(e *Event) string {
@@ -271,7 +299,7 @@ func buildFeishuPayload(secret string, e *Event) []byte {
 		firedTime = time.Now().Format("2006-01-02 15:04:05")
 	}
 
-	text := fmt.Sprintf("🛡️ Watchman 消息通知\n------------------------\n【消息分类】%s\n【规则名称】%s\n【告警级别】%s\n【关联对象】%s\n【详情说明】%s\n【触发时间】%s",
+	text := fmt.Sprintf("Watchman 消息通知\n------------------------\n【消息分类】%s\n【规则名称】%s\n【告警级别】%s\n【关联对象】%s\n【详情说明】%s\n【触发时间】%s",
 		catLabel, e.RuleName, e.Severity, target, e.Message, firedTime)
 	if e.AIInterpretation != "" {
 		text += fmt.Sprintf("\n【AI建议】%s", e.AIInterpretation)

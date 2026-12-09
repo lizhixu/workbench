@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"math"
+	"os"
 	"reflect"
 	"testing"
 	"time"
@@ -13,7 +14,24 @@ import (
 
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
-	s, err := NewStore(t.TempDir(), slog.Default())
+	// Use our own temp dir instead of t.TempDir(): on Windows, Defender or the
+	// search indexer can briefly hold freshly written files, making the
+	// built-in RemoveAll cleanup fail the test with "directory is not empty".
+	dir, err := os.MkdirTemp("", "metrics-test-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() {
+		var rerr error
+		for i := 0; i < 10; i++ {
+			if rerr = os.RemoveAll(dir); rerr == nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Logf("cleanup temp dir %s: %v", dir, rerr)
+	})
+	s, err := NewStore(dir, slog.Default())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}

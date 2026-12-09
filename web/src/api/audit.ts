@@ -111,6 +111,7 @@ export const actionLabels: Record<string, string> = {
   system_settings_update: '更新系统设置',
   policy_update: '更新高危命令策略',
   ai_config_update: '更新 AI 模型配置',
+  alert_scenarios_update: '更新消息订阅设置',
   vault_op: '凭证库操作',
   vault_secret_reveal: '查看凭据密钥明文',
   // 应用中心

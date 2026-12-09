@@ -596,6 +596,14 @@ func (s *Store) finishRestore(p *pendingRestore, cause error) error {
 	if err := os.RemoveAll(filepath.Join(s.backupDir, p.ID)); err != nil {
 		return err
 	}
+	if cause != nil {
+		s.emitEvent(BackupNotifyEvent{Kind: "restore_failed", Error: cause.Error()})
+	} else {
+		s.emitEvent(BackupNotifyEvent{
+			Kind:   "restore_ok",
+			Detail: fmt.Sprintf("已恢复 %d 个文件（安全副本: %s）", p.Result.Files, p.Result.SafetyCopy),
+		})
+	}
 	return s.loadOperations()
 }
 

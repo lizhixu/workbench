@@ -91,7 +91,16 @@ type Registry struct {
 	// reads the live setting instead of a stale copy.
 	DialTarget func() string
 	// onConnected callbacks are fired asynchronously each time an agent stream binds.
-	onConnected []func(agentID string)
+	onConnected     []func(agentID string)
+	onUpgradeFailed func(agentID, hostname, targetVersion, errMsg string)
+}
+
+// SetOnUpgradeFailed registers a callback invoked asynchronously when an agent
+// reports stage="error" during self-upgrade.
+func (r *Registry) SetOnUpgradeFailed(fn func(agentID, hostname, targetVersion, errMsg string)) {
+	r.mu.Lock()
+	r.onUpgradeFailed = fn
+	r.mu.Unlock()
 }
 
 // OnAgentConnected registers a callback invoked asynchronously whenever an agent
@@ -711,7 +720,6 @@ func (r *Registry) SetAgentUpgrading(agentID, targetVersion string) {
 // SetAgentUpgradeProgress updates the current progress stage of an agent upgrade.
 func (r *Registry) SetAgentUpgradeProgress(agentID, stage, errStr string) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	st, ok := r.upgrades[agentID]
 	if !ok {
 		st = &UpgradeState{
@@ -724,6 +732,23 @@ func (r *Registry) SetAgentUpgradeProgress(agentID, stage, errStr string) {
 	}
 	if errStr != "" {
 		st.Error = errStr
+	}
+	var (
+		fn            func(string, string, string, string)
+		hostname      string
+		targetVersion string
+	)
+	if stage == "error" && r.onUpgradeFailed != nil {
+		fn = r.onUpgradeFailed
+		targetVersion = st.TargetVersion
+		if ag, ok := r.agents[agentID]; ok && ag != nil {
+			hostname = ag.Hostname
+		}
+	}
+	r.mu.Unlock()
+
+	if fn != nil {
+		go fn(agentID, hostname, targetVersion, errStr)
 	}
 }
 

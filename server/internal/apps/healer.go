@@ -23,8 +23,25 @@ type AutoHealer struct {
 	// fight the deploy pipeline.
 	engine interface{ IsRunning(string) bool }
 
-	mu       sync.Mutex
-	failures map[string]int // app_id -> consecutive failure count
+	mu          sync.Mutex
+	failures    map[string]int // app_id -> consecutive failure count
+	onHealEvent func(HealNotifyEvent)
+}
+
+// HealNotifyEvent describes an auto-healing restart attempt.
+type HealNotifyEvent struct {
+	AppID          string
+	AppName        string
+	HostID         string
+	ContainerName  string
+	HealthcheckURL string
+	RestartErr     error
+}
+
+// SetOnHealEvent registers a callback invoked after auto-healing attempts a
+// container restart.
+func (h *AutoHealer) SetOnHealEvent(fn func(HealNotifyEvent)) {
+	h.onHealEvent = fn
 }
 
 // NewAutoHealer creates the application auto-healer.
@@ -110,14 +127,24 @@ func (h *AutoHealer) checkOne(hub *rpc.Hub, app *Application) {
 	if count >= 3 {
 		h.failures[app.ID] = 0 // reset counter before restarting
 		h.log.Warn("triggering auto-healing restart for app", "app", app.ID, "container", app.ContainerName)
-		go func(targetHub *rpc.Hub, targetContainer string, targetAppID string) {
+		go func(targetHub *rpc.Hub, targetApp *Application) {
 			_, restartErr := execOnAgent(nil, targetHub, "heal-rst-"+randomToken(4),
-				fmt.Sprintf("docker restart %s", shellQuote(targetContainer)), 60, 0, nil)
+				fmt.Sprintf("docker restart %s", shellQuote(targetApp.ContainerName)), 60, 0, nil)
 			if restartErr != nil {
-				h.log.Error("auto-healing restart failed", "app", targetAppID, "err", restartErr)
+				h.log.Error("auto-healing restart failed", "app", targetApp.ID, "err", restartErr)
 			} else {
-				h.log.Info("auto-healing restart completed", "app", targetAppID)
+				h.log.Info("auto-healing restart completed", "app", targetApp.ID)
 			}
-		}(hub, app.ContainerName, app.ID)
+			if h.onHealEvent != nil {
+				h.onHealEvent(HealNotifyEvent{
+					AppID:          targetApp.ID,
+					AppName:        targetApp.Name,
+					HostID:         targetApp.HostID,
+					ContainerName:  targetApp.ContainerName,
+					HealthcheckURL: targetApp.HealthcheckURL,
+					RestartErr:     restartErr,
+				})
+			}
+		}(hub, app)
 	}
 }

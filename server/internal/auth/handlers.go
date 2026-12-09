@@ -2,6 +2,9 @@ package auth
 
 import (
 	"net/http"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -12,11 +15,26 @@ type Handlers struct {
 	// onUserDeleted lets other stores drop data keyed by username when an
 	// account is removed, so a recreated account does not inherit it.
 	onUserDeleted func(username string)
+
+	failMu        sync.Mutex
+	loginFails    map[string][]time.Time
+	lastFailSweep time.Time
+	onBruteForce  func(username, clientIP string, attempts int)
 }
 
 // NewHandlers creates an auth Handlers backed by the given store.
 func NewHandlers(store *Store) *Handlers {
-	return &Handlers{store: store}
+	return &Handlers{
+		store:      store,
+		loginFails: make(map[string][]time.Time),
+	}
+}
+
+// OnLoginBruteForce registers a callback fired when the same username+IP fails
+// authentication at least 5 times within a 10-minute sliding window.
+func (h *Handlers) OnLoginBruteForce(fn func(username, clientIP string, attempts int)) *Handlers {
+	h.onBruteForce = fn
+	return h
 }
 
 // OnUserDeleted registers a callback invoked after an account is deleted.
@@ -77,14 +95,68 @@ func (h *Handlers) Login(c *gin.Context) {
 	}
 	tok, u, err := h.store.Authenticate(body.Username, body.Password)
 	if err != nil {
+		h.recordLoginFailure(body.Username, c.ClientIP())
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		return
 	}
+	h.clearLoginFailures(body.Username, c.ClientIP())
 	c.JSON(http.StatusOK, gin.H{
 		"token":      tok,
 		"user":       gin.H{"username": u.Username, "role": u.Role},
 		"expires_in": 86400,
 	})
+}
+
+const (
+	loginFailWindow    = 10 * time.Minute
+	loginFailThreshold = 5
+)
+
+func (h *Handlers) recordLoginFailure(username, clientIP string) {
+	if h.onBruteForce == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(username)) + "|" + clientIP
+	now := time.Now()
+	cutoff := now.Add(-loginFailWindow)
+
+	h.failMu.Lock()
+	if h.loginFails == nil {
+		h.loginFails = make(map[string][]time.Time)
+	}
+	// A failed login is the only writer, and an attacker can vary the source
+	// IP freely, so drop keys whose whole window has expired at most once per
+	// window instead of letting the map grow without bound.
+	if now.Sub(h.lastFailSweep) >= loginFailWindow {
+		h.lastFailSweep = now
+		for k, ts := range h.loginFails {
+			if len(ts) == 0 || !ts[len(ts)-1].After(cutoff) {
+				delete(h.loginFails, k)
+			}
+		}
+	}
+	prev := h.loginFails[key]
+	kept := make([]time.Time, 0, len(prev)+1)
+	for _, ts := range prev {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	kept = append(kept, now)
+	h.loginFails[key] = kept
+	count := len(kept)
+	h.failMu.Unlock()
+
+	if count >= loginFailThreshold {
+		go h.onBruteForce(username, clientIP, count)
+	}
+}
+
+func (h *Handlers) clearLoginFailures(username, clientIP string) {
+	key := strings.ToLower(strings.TrimSpace(username)) + "|" + clientIP
+	h.failMu.Lock()
+	delete(h.loginFails, key)
+	h.failMu.Unlock()
 }
 
 func (h *Handlers) listUsers(c *gin.Context) {

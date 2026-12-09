@@ -40,8 +40,24 @@ import {
   PaperPlaneOutline,
   CheckmarkCircleOutline,
   CloseCircleOutline,
+  AppsOutline,
+  ShieldCheckmarkOutline,
+  GlobeOutline,
+  ArchiveOutline,
+  RibbonOutline,
+  SettingsOutline,
 } from '@vicons/ionicons5'
-import type { AlertRule, RuleType, Severity, WebhookConfig, AlertEvent, WebhookTestResult } from '../../api/alerts'
+import type {
+  AlertRule,
+  RuleType,
+  Severity,
+  EventCategory,
+  WebhookConfig,
+  AlertEvent,
+  WebhookTestResult,
+  ScenarioItem,
+  ScenarioPref,
+} from '../../api/alerts'
 import {
   listRules,
   createRule,
@@ -50,6 +66,8 @@ import {
   getWebhook,
   setWebhook,
   testWebhook,
+  listScenarios,
+  updateScenarios,
 } from '../../api/alerts'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { useNotificationStore } from '../../stores/notifications'
@@ -70,6 +88,7 @@ const activeTab = ref('messages')
 
 // Filter state for messages tab
 const statusFilter = ref<'all' | 'unread' | 'resolved'>('all')
+const categoryFilter = ref<'all' | EventCategory>('all')
 const severityFilter = ref<string>('all')
 const searchKeyword = ref('')
 
@@ -95,7 +114,46 @@ const ruleForm = ref({
 })
 
 // Webhook
-const webhook = ref<WebhookConfig>({ url: '', secret: '', enabled: false })
+const webhook = ref<WebhookConfig>({ url: '', secret: '', enabled: false, min_severity: '' })
+
+// Scenarios
+const scenarios = ref<ScenarioItem[]>([])
+const scenarioPrefs = ref<Record<string, ScenarioPref>>({})
+const savingScenarios = ref(false)
+
+const categoryMeta: Record<EventCategory, { label: string; tagType: 'default' | 'info' | 'success' | 'warning' | 'error' }> = {
+  host: { label: '主机', tagType: 'info' },
+  app: { label: '应用', tagType: 'success' },
+  cert: { label: '证书', tagType: 'warning' },
+  security: { label: '安全', tagType: 'error' },
+  network: { label: '网络', tagType: 'info' },
+  backup: { label: '备份', tagType: 'default' },
+  system: { label: '系统', tagType: 'default' },
+}
+
+const categoryOptions = [
+  { label: '全部分类', value: 'all' },
+  { label: '主机', value: 'host' },
+  { label: '应用', value: 'app' },
+  { label: '证书', value: 'cert' },
+  { label: '安全', value: 'security' },
+  { label: '网络', value: 'network' },
+  { label: '备份', value: 'backup' },
+  { label: '系统', value: 'system' },
+]
+
+const probeCarrierOptions = [
+  { label: '全部运营商（任一超阈值触发）', value: '' },
+  { label: '电信', value: 'telecom' },
+  { label: '联通', value: 'unicom' },
+  { label: '移动', value: 'mobile' },
+]
+
+const webhookMinSeverityOptions = [
+  { label: '全部级别 (Info+)', value: '' },
+  { label: '仅警告及以上 (Warning+)', value: 'warning' },
+  { label: '仅严重 (Critical)', value: 'critical' },
+]
 
 const ruleTypeOptions = [
   { label: '主机上线', value: 'online' },
@@ -103,6 +161,8 @@ const ruleTypeOptions = [
   { label: 'CPU 使用率高', value: 'cpu_high' },
   { label: '内存使用率高', value: 'mem_high' },
   { label: '磁盘使用率高', value: 'disk_high' },
+  { label: '三网延迟高 (ms)', value: 'probe_latency_high' },
+  { label: '三网丢包率高 (%)', value: 'probe_loss_high' },
   { label: 'AI 异常检测', value: 'anomaly' },
 ]
 
@@ -122,11 +182,30 @@ const severityOptions = [
   { label: '信息 (Info)', value: 'info' },
 ]
 
+// Category and jump target are derived by the server (alert.InferCategory /
+// InferTargetRoute) and shipped on every event, so the panel must not re-derive
+// them: a second copy of the rules here drifts from the server the moment a new
+// category or route is added.
+function resolveEventCategory(e: AlertEvent): EventCategory {
+  return e.category || 'host'
+}
+
+function resolveTargetRoute(e: AlertEvent): string {
+  return e.target_route || ''
+}
+
+function eventTargetText(e: AlertEvent): string {
+  return e.hostname || e.resource_name || e.host_id || '系统全局'
+}
+
 const filteredEvents = computed(() => {
   const list = notifStore.events.filter((e) => {
     // Status filter
     if (statusFilter.value === 'unread' && e.resolved) return false
     if (statusFilter.value === 'resolved' && !e.resolved) return false
+
+    // Category filter
+    if (categoryFilter.value !== 'all' && resolveEventCategory(e) !== categoryFilter.value) return false
 
     // Severity filter
     if (severityFilter.value !== 'all' && e.severity !== severityFilter.value) return false
@@ -135,9 +214,10 @@ const filteredEvents = computed(() => {
     if (searchKeyword.value.trim()) {
       const q = searchKeyword.value.trim().toLowerCase()
       const hostMatch = (e.hostname || '').toLowerCase().includes(q)
+      const resMatch = (e.resource_name || '').toLowerCase().includes(q)
       const msgMatch = (e.message || '').toLowerCase().includes(q)
       const ruleMatch = (e.rule_name || '').toLowerCase().includes(q)
-      if (!hostMatch && !msgMatch && !ruleMatch) return false
+      if (!hostMatch && !resMatch && !msgMatch && !ruleMatch) return false
     }
 
     return true
@@ -150,7 +230,7 @@ const filteredEvents = computed(() => {
 
 // Changing a filter shrinks the result set; staying on a now-empty page would
 // look like "no messages", so snap back to the first page.
-watch([statusFilter, severityFilter, searchKeyword], () => {
+watch([statusFilter, categoryFilter, severityFilter, searchKeyword], () => {
   page.value = 1
 })
 
@@ -326,25 +406,46 @@ const eventColumns = computed<DataTableColumns<AlertEvent>>(() => [
       }),
   },
   {
+    title: '分类',
+    key: 'category',
+    width: 74,
+    render: (e) => {
+      const cat = resolveEventCategory(e)
+      const meta = categoryMeta[cat] || categoryMeta.host
+      return h(NTag, { type: meta.tagType, size: 'small', bordered: false }, { default: () => meta.label })
+    },
+  },
+  {
     title: '触发规则',
     key: 'rule_name',
-    width: 110,
+    width: 125,
     ellipsis: { tooltip: true },
     render: (e) => h('span', { class: 'rule-name-tag' }, cleanRuleName(e.rule_name)),
   },
   {
-    title: '关联主机',
+    title: '关联对象',
     key: 'hostname',
-    width: 130,
+    width: 145,
     ellipsis: { tooltip: true },
-    render: (e) =>
-      h('div', {
-        class: ['host-cell', e.host_id ? 'clickable' : ''],
-        onClick: () => goHostDetail(e.host_id, e.hostname),
+    render: (e) => {
+      const route = resolveTargetRoute(e)
+      const cat = resolveEventCategory(e)
+      const iconComp =
+        cat === 'app' ? AppsOutline
+        : cat === 'cert' ? RibbonOutline
+        : cat === 'security' ? ShieldCheckmarkOutline
+        : cat === 'network' ? GlobeOutline
+        : cat === 'backup' ? ArchiveOutline
+        : cat === 'system' ? SettingsOutline
+        : ServerOutline
+      return h('div', {
+        class: ['host-cell', route ? 'clickable' : ''],
+        onClick: () => goTarget(e),
       }, [
-        h(NIcon, { size: 14 }, { default: () => h(ServerOutline) }),
-        h('span', { class: 'host-name-text' }, e.hostname || e.host_id || '-'),
-      ]),
+        h(NIcon, { size: 14 }, { default: () => h(iconComp) }),
+        h('span', { class: 'host-name-text' }, eventTargetText(e)),
+      ])
+    },
   },
   {
     title: '消息详情',
@@ -378,30 +479,31 @@ const eventColumns = computed<DataTableColumns<AlertEvent>>(() => [
   {
     title: '状态',
     key: 'resolved',
-    width: 80,
-    render: (e) =>
-      h('div', null, [
-        h(NTag, { type: e.resolved ? 'default' : 'error', size: 'small', round: true }, {
-          default: () => (e.resolved ? '已恢复' : '告警中'),
+    width: 82,
+    render: (e) => {
+      const isInfo = e.severity === 'info'
+      const label = e.resolved ? (isInfo ? '已读' : '已恢复') : (isInfo ? '未读' : '告警中')
+      return h('div', null, [
+        h(NTag, { type: e.resolved ? 'default' : (isInfo ? 'info' : 'error'), size: 'small', round: true }, {
+          default: () => label,
         }),
         batchProgressNode(e),
-      ]),
+      ])
+    },
   },
   {
     title: '操作',
     key: 'actions',
-    width: 150,
-    render: (e) =>
-      h(NSpace, { size: 6, wrapItem: false }, {
+    width: 145,
+    render: (e) => {
+      const route = resolveTargetRoute(e)
+      return h(NSpace, { size: 6, wrapItem: false }, {
         default: () => [
           !e.resolved
-            ? h(NButton, { size: 'tiny', type: 'success', secondary: true, onClick: () => doAckEvent(e.id) }, { default: () => '解决' })
+            ? h(NButton, { size: 'tiny', type: 'success', secondary: true, onClick: () => doAckEvent(e.id) }, { default: () => (e.severity === 'info' ? '已读' : '解决') })
             : null,
-          e.host_id
-            ? h(NButton, { size: 'tiny', quaternary: true, type: 'primary', onClick: () => goHostDetail(e.host_id, e.hostname) }, { default: () => '查看' })
-            : null,
-          e.cert_id
-            ? h(NButton, { size: 'tiny', quaternary: true, type: 'primary', onClick: () => goCertCenter() }, { default: () => '查看证书' })
+          route
+            ? h(NButton, { size: 'tiny', quaternary: true, type: 'primary', onClick: () => goTarget(e) }, { default: () => '查看' })
             : null,
           h(NPopconfirm, { onPositiveClick: () => doDeleteEvent(e.id) }, {
             trigger: () => h(NButton, { size: 'tiny', quaternary: true, type: 'error' }, {
@@ -410,7 +512,8 @@ const eventColumns = computed<DataTableColumns<AlertEvent>>(() => [
             default: () => '删除此条消息？',
           }),
         ],
-      }),
+      })
+    },
   },
 ])
 
@@ -457,13 +560,21 @@ const ruleColumns = computed<DataTableColumns<AlertRule>>(() => [
   {
     title: '触发阈值',
     key: 'threshold',
-    width: 110,
-    render: (r) =>
-      r.type === 'offline'
-        ? '心跳中断'
-        : r.type === 'anomaly'
-          ? `> ${r.threshold}σ`
-          : `> ${r.threshold}%`,
+    width: 140,
+    render: (r) => {
+      if (r.type === 'offline') return '心跳中断'
+      if (r.type === 'online') return '恢复在线'
+      if (r.type === 'anomaly') return `> ${r.threshold}σ`
+      if (r.type === 'probe_latency_high') {
+        const carrier = probeCarrierOptions.find((x) => x.value === (r.metric || ''))?.label?.split('（')[0] || '全部'
+        return `${carrier} > ${r.threshold} ms`
+      }
+      if (r.type === 'probe_loss_high') {
+        const carrier = probeCarrierOptions.find((x) => x.value === (r.metric || ''))?.label?.split('（')[0] || '全部'
+        return `${carrier} > ${r.threshold}%`
+      }
+      return `> ${r.threshold}%`
+    },
   },
   {
     title: '主机过滤',
@@ -524,25 +635,27 @@ function fmtTime(s: string): string {
   return fmtDateTime(s)
 }
 
-function goHostDetail(hostId: string, hostname: string) {
-  if (!hostId) return
+function goTarget(e: AlertEvent) {
+  const route = resolveTargetRoute(e)
+  if (!route) return
+  const cat = resolveEventCategory(e)
+  const titleMap: Record<EventCategory, string> = {
+    host: eventTargetText(e),
+    app: e.resource_name || '应用详情',
+    cert: '证书中心',
+    security: route.startsWith('/hosts/') ? eventTargetText(e) : '操作审计',
+    network: eventTargetText(e),
+    backup: route === '/snapshots' ? '快照备份' : '系统设置',
+    system: '系统设置',
+  }
+  const pathOnly = route.split('?')[0]
   workspace.openTab({
-    key: `/hosts/${hostId}`,
-    title: hostname || hostId,
-    path: `/hosts/${hostId}`,
+    key: pathOnly,
+    title: pathOnly === '/settings' ? '系统设置' : (titleMap[cat] || eventTargetText(e)),
+    path: route,
     closable: true,
   })
-  router.push(`/hosts/${hostId}`)
-}
-
-function goCertCenter() {
-  workspace.openTab({
-    key: '/certs',
-    title: '证书中心',
-    path: '/certs',
-    closable: true,
-  })
-  router.push('/certs')
+  router.push(route)
 }
 
 async function loadRules() {
@@ -560,9 +673,67 @@ async function loadWebhook() {
       url: loaded.url || '',
       secret: loaded.secret || '',
       enabled: !!loaded.enabled,
+      min_severity: loaded.min_severity || '',
     }
   } catch (e: any) {
     message.error(e.message)
+  }
+}
+
+async function loadScenarios() {
+  try {
+    const list = await listScenarios()
+    scenarios.value = list
+    const prefs: Record<string, ScenarioPref> = {}
+    for (const item of list) {
+      prefs[item.key] = { in_app: item.in_app, webhook: item.webhook }
+    }
+    scenarioPrefs.value = prefs
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+const groupedScenarios = computed(() => {
+  const order: EventCategory[] = ['host', 'network', 'app', 'cert', 'security', 'backup', 'system']
+  return order
+    .map((cat) => ({
+      category: cat,
+      label: categoryMeta[cat].label,
+      tagType: categoryMeta[cat].tagType,
+      items: scenarios.value.filter((s) => s.category === cat),
+    }))
+    .filter((g) => g.items.length > 0)
+})
+
+async function saveScenarios() {
+  savingScenarios.value = true
+  try {
+    const res = await updateScenarios(scenarioPrefs.value)
+    scenarios.value = res.data || []
+    message.success('消息订阅配置已保存')
+  } catch (e: any) {
+    message.error(e.message || '保存失败')
+  } finally {
+    savingScenarios.value = false
+  }
+}
+
+async function resetScenariosDefault() {
+  const defaults: Record<string, ScenarioPref> = {}
+  for (const s of scenarios.value) {
+    defaults[s.key] = { in_app: s.default_in_app, webhook: s.default_webhook }
+  }
+  savingScenarios.value = true
+  try {
+    const res = await updateScenarios(defaults)
+    scenarios.value = res.data || []
+    scenarioPrefs.value = defaults
+    message.success('已恢复默认消息订阅设置')
+  } catch (e: any) {
+    message.error(e.message || '恢复默认失败')
+  } finally {
+    savingScenarios.value = false
   }
 }
 
@@ -574,8 +745,35 @@ async function refreshAll() {
     opStatus.value = {}
     batchSummary.value = null
   }
-  await Promise.all([notifStore.fetchEvents(), loadRules(), loadWebhook()])
+  await Promise.all([notifStore.fetchEvents(), loadRules(), loadWebhook(), loadScenarios()])
   loading.value = false
+}
+
+function onRuleTypeChange(t: RuleType) {
+  if (t === 'probe_latency_high') {
+    if (!['', 'telecom', 'unicom', 'mobile'].includes(ruleForm.value.metric)) {
+      ruleForm.value.metric = ''
+    }
+    if (ruleForm.value.threshold <= 100) {
+      ruleForm.value.threshold = 200
+    }
+  } else if (t === 'probe_loss_high') {
+    if (!['', 'telecom', 'unicom', 'mobile'].includes(ruleForm.value.metric)) {
+      ruleForm.value.metric = ''
+    }
+    if (ruleForm.value.threshold > 100 || ruleForm.value.threshold <= 0) {
+      ruleForm.value.threshold = 10
+    }
+  } else if (t === 'anomaly') {
+    if (!['cpu', 'mem', 'net_rx', 'net_tx', 'disk_read', 'disk_write'].includes(ruleForm.value.metric)) {
+      ruleForm.value.metric = 'cpu'
+    }
+    if (ruleForm.value.threshold > 10 || ruleForm.value.threshold <= 0) {
+      ruleForm.value.threshold = 3
+    }
+  } else if (ruleForm.value.threshold > 100 || ruleForm.value.threshold <= 0) {
+    ruleForm.value.threshold = 90
+  }
 }
 
 function openCreateRule() {
@@ -602,7 +800,7 @@ function openEditRule(r: AlertRule) {
     severity: r.severity,
     threshold: r.threshold,
     duration: r.duration,
-    metric: r.metric || 'cpu',
+    metric: r.metric || (r.type === 'probe_latency_high' || r.type === 'probe_loss_high' ? '' : 'cpu'),
     host_filter: r.host_filter,
     group_filter: r.group_filter,
     enabled: r.enabled,
@@ -712,13 +910,16 @@ const webhookPreview = computed(() => {
   const payload: Record<string, unknown> = {
     event: {
       id: 'preview-event',
+      category: 'system',
       rule_name: 'Webhook 告警通知',
       severity: 'info',
       hostname: 'watchman-console',
+      resource_name: 'watchman-console',
       message: '这是一条告警消息预览，真实发送时会替换为实际事件内容。',
       fired_at: '发送时动态生成',
     },
     timestamp: '发送时动态生成',
+    version: 'watchman-v1',
   }
   let body: Record<string, unknown> = payload
   let signing = '不使用签名'
@@ -729,15 +930,15 @@ const webhookPreview = computed(() => {
     body = {
       msgtype: 'markdown',
       markdown: {
-        title: '[告警通知] Webhook 告警通知: watchman-console',
-        text: '### [告警通知] Webhook 告警通知\\n\\n- **告警级别**: INFO 信息\\n- **关联主机**: `watchman-console`\\n- **详情说明**: 这是一条告警消息预览。',
+        title: '[🔔] Webhook 告警通知: watchman-console',
+        text: '### 🔔 Webhook 告警通知\\n\\n- **消息分类**: 系统\\n- **告警级别**: INFO 信息\\n- **关联对象**: `watchman-console`\\n- **详情说明**: 这是一条告警消息预览。',
       },
     }
   } else if (platform?.name.includes('企业微信')) {
     signing = '按企业微信机器人协议发送 Markdown'
     body = {
       msgtype: 'markdown',
-      markdown: { content: '### Watchman 告警通知\\n> 告警级别: <font color=\\"comment\\">信息</font>' },
+      markdown: { content: '### 🛡️ Watchman 消息通知\\n> 消息分类: 系统\\n> 告警级别: <font color=\\"comment\\">信息 (Info)</font>\\n> 关联对象: <font color=\\"info\\">watchman-console</font>' },
     }
   } else if (platform?.name.includes('飞书')) {
     signing = secret
@@ -747,7 +948,7 @@ const webhookPreview = computed(() => {
       : '未配置 Secret，不会生成签名'
     body = {
       msg_type: 'text',
-      content: { text: '[告警通知] Watchman 告警通知\\n【规则名称】Webhook 告警通知' },
+      content: { text: '🛡️ Watchman 消息通知\\n【消息分类】系统\\n【规则名称】Webhook 告警通知\\n【关联对象】watchman-console' },
     }
   } else if (secret && secret !== '********') {
     headers['X-Webhook-Secret'] = '••••••••'
@@ -885,6 +1086,13 @@ onMounted(() => {
                 </NRadioGroup>
 
                 <NSelect
+                  v-model:value="categoryFilter"
+                  :options="categoryOptions"
+                  size="small"
+                  style="width: 120px"
+                />
+
+                <NSelect
                   v-model:value="severityFilter"
                   :options="severityOptions"
                   size="small"
@@ -1006,6 +1214,69 @@ onMounted(() => {
           </div>
         </NTabPane>
 
+        <!-- 通知订阅 Tab -->
+        <NTabPane name="scenarios" tab="通知订阅">
+          <div class="scenarios-tab-content">
+            <div class="toolbar-bar">
+              <span class="result-count">按业务场景独立控制「站内消息中心」与「Webhook 外部推送」</span>
+              <NSpace :size="8">
+                <NButton size="small" quaternary :disabled="savingScenarios" @click="resetScenariosDefault">
+                  恢复默认
+                </NButton>
+                <NButton size="small" type="primary" :loading="savingScenarios" @click="saveScenarios">
+                  保存订阅
+                </NButton>
+              </NSpace>
+            </div>
+            <div class="scenario-groups">
+              <NCard
+                v-for="grp in groupedScenarios"
+                :key="grp.category"
+                size="small"
+                class="scenario-group-card"
+              >
+                <template #header>
+                  <NSpace align="center" :size="8">
+                    <NTag :type="grp.tagType" size="small" round>{{ grp.label }}</NTag>
+                    <span class="scenario-group-count">{{ grp.items.length }} 项场景</span>
+                  </NSpace>
+                </template>
+                <div class="scenario-list">
+                  <div v-for="item in grp.items" :key="item.key" class="scenario-row">
+                    <div class="scenario-info">
+                      <div class="scenario-title">
+                        <span>{{ item.name }}</span>
+                        <NTag :type="sevTagType(item.default_severity)" size="tiny" round>
+                          {{ sevLabel(item.default_severity) }}
+                        </NTag>
+                      </div>
+                      <div class="scenario-desc">{{ item.description }}</div>
+                    </div>
+                    <div class="scenario-toggles">
+                      <div class="toggle-item">
+                        <span class="toggle-label">站内消息</span>
+                        <NSwitch
+                          v-if="scenarioPrefs[item.key]"
+                          v-model:value="scenarioPrefs[item.key].in_app"
+                          size="small"
+                        />
+                      </div>
+                      <div class="toggle-item">
+                        <span class="toggle-label">Webhook</span>
+                        <NSwitch
+                          v-if="scenarioPrefs[item.key]"
+                          v-model:value="scenarioPrefs[item.key].webhook"
+                          size="small"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </NCard>
+            </div>
+          </div>
+        </NTabPane>
+
         <!-- Webhook 通知渠道 Tab -->
         <NTabPane name="webhook" tab="通知渠道 (Webhook)">
           <div class="webhook-tab-content">
@@ -1035,6 +1306,12 @@ onMounted(() => {
                     placeholder="请输入密钥，例如钉钉机器人的 SEC 开头加签密钥"
                     type="password"
                     show-password-on="click"
+                  />
+                </NFormItem>
+                <NFormItem label="最低推送级别（低于该级别的事件仅在站内记录，不推 Webhook）">
+                  <NSelect
+                    v-model:value="webhook.min_severity"
+                    :options="webhookMinSeverityOptions"
                   />
                 </NFormItem>
                 <NFormItem label="启用 Webhook 告警自动推送">
@@ -1167,7 +1444,7 @@ onMounted(() => {
           <NInput v-model:value="ruleForm.name" placeholder="例如：生产服务器 CPU 高负载预警" />
         </NFormItem>
         <NFormItem label="监控类型" required>
-          <NSelect v-model:value="ruleForm.type" :options="ruleTypeOptions" />
+          <NSelect v-model:value="ruleForm.type" :options="ruleTypeOptions" @update:value="onRuleTypeChange" />
         </NFormItem>
         <NFormItem label="告警级别" required>
           <NSelect
@@ -1175,8 +1452,19 @@ onMounted(() => {
             :options="severityOptions.filter((o) => o.value !== 'all')"
           />
         </NFormItem>
-        <NFormItem label="阈值 (%)" v-if="ruleForm.type !== 'offline' && ruleForm.type !== 'online' && ruleForm.type !== 'anomaly'">
-          <NInputNumber v-model:value="ruleForm.threshold" :min="1" :max="100" style="width: 100%" />
+        <NFormItem label="监测运营商" v-if="ruleForm.type === 'probe_latency_high' || ruleForm.type === 'probe_loss_high'">
+          <NSelect v-model:value="ruleForm.metric" :options="probeCarrierOptions" />
+        </NFormItem>
+        <NFormItem
+          :label="ruleForm.type === 'probe_latency_high' ? '延迟阈值 (ms)' : '阈值 (%)'"
+          v-if="ruleForm.type !== 'offline' && ruleForm.type !== 'online' && ruleForm.type !== 'anomaly'"
+        >
+          <NInputNumber
+            v-model:value="ruleForm.threshold"
+            :min="1"
+            :max="ruleForm.type === 'probe_latency_high' ? 5000 : 100"
+            style="width: 100%"
+          />
         </NFormItem>
         <NFormItem label="监控指标" v-if="ruleForm.type === 'anomaly'">
           <NSelect v-model:value="ruleForm.metric" :options="anomalyMetricOptions" />
@@ -1278,12 +1566,79 @@ onMounted(() => {
   }
 
   .rules-tab-content,
+  .scenarios-tab-content,
   .webhook-tab-content {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
+  }
+
+  .scenario-groups {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding-bottom: 16px;
+  }
+
+  .scenario-group-count {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .scenario-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .scenario-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: var(--bg-card-subtle);
+  }
+
+  .scenario-info {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .scenario-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-primary);
+  }
+
+  .scenario-desc {
+    margin-top: 2px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .scenario-toggles {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    flex-shrink: 0;
+  }
+
+  .toggle-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .toggle-label {
+    font-size: 12px;
+    color: var(--text-secondary);
   }
 
   .filter-toolbar {

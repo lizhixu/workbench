@@ -21,12 +21,14 @@ import (
 type RuleType string
 
 const (
-	RuleOffline  RuleType = "offline"   // agent goes offline
-	RuleOnline   RuleType = "online"    // agent comes online
-	RuleCPUHigh  RuleType = "cpu_high"  // CPU usage > threshold % for duration
-	RuleMemHigh  RuleType = "mem_high"  // memory usage > threshold % for duration
-	RuleDiskHigh RuleType = "disk_high" // any mount usage > threshold %
-	RuleAnomaly  RuleType = "anomaly"   // AI/statistical anomaly: value deviates > threshold × σ from recent mean
+	RuleOffline          RuleType = "offline"            // agent goes offline
+	RuleOnline           RuleType = "online"             // agent comes online
+	RuleCPUHigh          RuleType = "cpu_high"           // CPU usage > threshold % for duration
+	RuleMemHigh          RuleType = "mem_high"           // memory usage > threshold % for duration
+	RuleDiskHigh         RuleType = "disk_high"          // any mount usage > threshold %
+	RuleAnomaly          RuleType = "anomaly"            // AI/statistical anomaly: value deviates > threshold × σ from recent mean
+	RuleProbeLatencyHigh RuleType = "probe_latency_high" // ISP TCP probe latency > threshold ms
+	RuleProbeLossHigh    RuleType = "probe_loss_high"    // ISP TCP probe loss > threshold %
 )
 
 // Severity classifies alert events.
@@ -53,15 +55,29 @@ type Rule struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
-// Event is a fired alert.
+// Event is a fired alert or notification.
 type Event struct {
-	ID               string    `json:"id"`
-	RuleID           string    `json:"rule_id"`
-	RuleName         string    `json:"rule_name"`
-	Severity         Severity  `json:"severity"`
-	HostID           string    `json:"host_id"`
-	Hostname         string    `json:"hostname"`
-	CertID           string    `json:"cert_id,omitempty"` // set for certificate alerts (e.g. builtin-cert-expiry)
+	ID           string        `json:"id"`
+	Category     EventCategory `json:"category,omitempty"`
+	EventType    string        `json:"event_type,omitempty"`
+	RuleID       string        `json:"rule_id"`
+	RuleName     string        `json:"rule_name"`
+	Severity     Severity      `json:"severity"`
+	HostID       string        `json:"host_id"`
+	Hostname     string        `json:"hostname"`
+	CertID       string        `json:"cert_id,omitempty"` // set for certificate alerts (e.g. builtin-cert-expiry)
+	ResourceType string        `json:"resource_type,omitempty"`
+	ResourceID   string        `json:"resource_id,omitempty"`
+	ResourceName string        `json:"resource_name,omitempty"`
+	TargetRoute  string        `json:"target_route,omitempty"`
+	DedupKey     string        `json:"dedup_key,omitempty"`
+	// Stateful marks an event whose dedup key must be re-armed after a
+	// restart. Nil means the record predates the field, so load() keeps the
+	// legacy behaviour of restoring both the dedup key and the rule:host key.
+	Stateful *bool `json:"stateful,omitempty"`
+	// CooldownUntil is when a cooldown-only dedup key may fire again.
+	// Persisted so a restart inside the window does not notify twice.
+	CooldownUntil    time.Time `json:"cooldown_until,omitempty"`
 	Message          string    `json:"message"`
 	FiredAt          time.Time `json:"fired_at"`
 	Resolved         bool      `json:"resolved"`
@@ -81,20 +97,22 @@ func firingKeyOf(ruleID, hostID, certID string) string {
 
 // WebhookConfig defines where notifications are sent.
 type WebhookConfig struct {
-	URL     string `json:"url"`
-	Secret  string `json:"secret"`
-	Enabled bool   `json:"enabled"`
+	URL         string   `json:"url"`
+	Secret      string   `json:"secret"`
+	Enabled     bool     `json:"enabled"`
+	MinSeverity Severity `json:"min_severity,omitempty"`
 }
 
-// Store persists rules, events, and webhook config.
+// Store persists rules, events, webhook config, and scenario subscriptions.
 type Store struct {
-	mu       sync.RWMutex
-	rules    map[string]*Rule
-	events   []*Event
-	webhook  WebhookConfig
-	filePath string
+	mu        sync.RWMutex
+	rules     map[string]*Rule
+	events    []*Event
+	webhook   WebhookConfig
+	scenarios map[string]ScenarioPref
+	filePath  string
 	// Track which rules are currently firing per host (to avoid duplicate events).
-	firing map[string]bool // key = ruleID:hostID
+	firing map[string]bool // key = ruleID:hostID or DedupKey
 	// Track when each rule:host condition was first observed true, so rules with
 	// a Duration only fire once the condition has held that long. In-memory only:
 	// a restart deliberately restarts every sustain window rather than firing on
@@ -108,10 +126,11 @@ func NewStore(dataDir string) (*Store, error) {
 		dataDir = filepath.Join(os.TempDir(), "watchman")
 	}
 	s := &Store{
-		rules:    map[string]*Rule{},
-		filePath: filepath.Join(dataDir, "alerts.json"),
-		firing:   map[string]bool{},
-		pending:  map[string]time.Time{},
+		rules:     map[string]*Rule{},
+		scenarios: map[string]ScenarioPref{},
+		filePath:  filepath.Join(dataDir, "alerts.json"),
+		firing:    map[string]bool{},
+		pending:   map[string]time.Time{},
 	}
 	if err := s.load(); err != nil {
 		return nil, err
@@ -165,9 +184,10 @@ func (s *Store) seedBuiltinRules() {
 }
 
 type persisted struct {
-	Rules   []*Rule       `json:"rules"`
-	Events  []*Event      `json:"events"`
-	Webhook WebhookConfig `json:"webhook"`
+	Rules     []*Rule                 `json:"rules"`
+	Events    []*Event                `json:"events"`
+	Webhook   WebhookConfig           `json:"webhook"`
+	Scenarios map[string]ScenarioPref `json:"scenarios,omitempty"`
 }
 
 func (s *Store) load() error {
@@ -188,10 +208,28 @@ func (s *Store) load() error {
 	}
 	s.events = p.Events
 	s.webhook = p.Webhook
+	for k, pref := range p.Scenarios {
+		if IsKnownScenario(k) {
+			s.scenarios[k] = pref
+		}
+	}
 	// Restore active alerts into s.firing so a server restart does not re-fire
-	// existing un-resolved alerts (CPU/mem/disk high, offline, cert expiry, etc.).
+	// existing un-resolved alerts (CPU/mem/disk high, offline, cert expiry, etc.)
+	// and backfill legacy category/target_route fields.
 	for _, e := range s.events {
-		if e.Resolved || e.RuleID == "" {
+		e.Category = InferCategory(e)
+		e.TargetRoute = InferTargetRoute(e)
+		if e.Resolved {
+			continue
+		}
+		// Cooldown-only events must not re-arm anything: their dedup key is
+		// time-boxed rather than state-derived, and re-arming the rule:host
+		// key would suppress the rule engine's own alerts for that host.
+		stateful := e.Stateful == nil || *e.Stateful
+		if stateful && e.DedupKey != "" {
+			s.firing[e.DedupKey] = true
+		}
+		if !stateful || e.RuleID == "" {
 			continue
 		}
 		if e.CertID != "" {
@@ -248,9 +286,10 @@ func (s *Store) snapshotForPersistLocked() persisted {
 		events = events[len(events)-500:]
 	}
 	return persisted{
-		Rules:   rules,
-		Events:  events,
-		Webhook: s.webhook,
+		Rules:     rules,
+		Events:    events,
+		Webhook:   s.webhook,
+		Scenarios: s.scenarios,
 	}
 }
 
@@ -444,6 +483,70 @@ func (s *Store) SetWebhook(w WebhookConfig) error {
 	return s.persist()
 }
 
+// ---- Scenarios ----
+
+// ListScenarios returns all built-in scenarios merged with persisted user overrides.
+func (s *Store) ListScenarios() []ScenarioItem {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]ScenarioItem, 0, len(BuiltinScenarios))
+	for _, def := range BuiltinScenarios {
+		inApp := def.DefaultInApp
+		webhook := def.DefaultWebhook
+		if pref, ok := s.scenarios[def.Key]; ok {
+			inApp = pref.InApp
+			webhook = pref.Webhook
+		}
+		out = append(out, ScenarioItem{
+			ScenarioDef: def,
+			InApp:       inApp,
+			Webhook:     webhook,
+		})
+	}
+	return out
+}
+
+// UpdateScenarios replaces overrides for the supplied scenario keys and persists.
+func (s *Store) UpdateScenarios(prefs map[string]ScenarioPref) error {
+	for k := range prefs {
+		if !IsKnownScenario(k) {
+			return fmt.Errorf("unknown scenario: %s", k)
+		}
+	}
+	s.mu.Lock()
+	if s.scenarios == nil {
+		s.scenarios = map[string]ScenarioPref{}
+	}
+	for k, pref := range prefs {
+		s.scenarios[k] = pref
+	}
+	s.mu.Unlock()
+	return s.persist()
+}
+
+// ScenarioEnabled returns whether in-app recording and webhook delivery are
+// enabled for the given scenario key and event severity.
+func (s *Store) ScenarioEnabled(eventType string, severity Severity) (inApp bool, webhook bool) {
+	if eventType == "" {
+		return true, true
+	}
+	s.mu.RLock()
+	pref, hasOverride := s.scenarios[eventType]
+	s.mu.RUnlock()
+	if hasOverride {
+		return pref.InApp, pref.Webhook
+	}
+	def, ok := scenarioCatalog[eventType]
+	if !ok {
+		return true, true
+	}
+	wh := def.DefaultWebhook
+	if eventType == "backup.restore_result" && severity == SeverityCritical {
+		wh = true
+	}
+	return def.DefaultInApp, wh
+}
+
 // ---- Internal helpers ----
 
 func (s *Store) isFiring(key string) bool {
@@ -452,9 +555,26 @@ func (s *Store) isFiring(key string) bool {
 	return s.firing[key]
 }
 
+// trySetFiring atomically claims a firing key if it is not already set.
+func (s *Store) trySetFiring(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.firing[key] {
+		return false
+	}
+	s.firing[key] = true
+	return true
+}
+
 func (s *Store) setFiring(key string, v bool) {
 	s.mu.Lock()
-	s.firing[key] = v
+	if v {
+		s.firing[key] = true
+	} else {
+		// Delete rather than store false: cleared keys would otherwise
+		// accumulate for every rule:host pair that ever fired.
+		delete(s.firing, key)
+	}
 	s.mu.Unlock()
 }
 

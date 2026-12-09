@@ -319,6 +319,333 @@ func TestMonitorRemoveHost(t *testing.T) {
 	}
 }
 
+func TestMonitorEmitAndCooldown(t *testing.T) {
+	store := newTestStore(t)
+	mon := NewMonitor(store, &mockProvider{}, nil, nil, slog.Default())
+
+	// First emit with cooldown succeeds.
+	ev1 := mon.Emit(EmitRequest{
+		Category:     CategorySecurity,
+		EventType:    "security.login_failed",
+		RuleName:     "多次登录失败告警",
+		Severity:     SeverityCritical,
+		ResourceType: "security",
+		ResourceName: "admin@1.2.3.4",
+		TargetRoute:  "/audit",
+		Message:      "连续失败 5 次",
+		DedupKey:     "login-fail:admin:1.2.3.4",
+		Cooldown:     time.Minute,
+	})
+	if ev1 == nil {
+		t.Fatal("expected first Emit to record event")
+	}
+
+	// Second emit within cooldown is suppressed.
+	ev2 := mon.Emit(EmitRequest{
+		Category:  CategorySecurity,
+		EventType: "security.login_failed",
+		RuleName:  "多次登录失败告警",
+		Severity:  SeverityCritical,
+		Message:   "连续失败 6 次",
+		DedupKey:  "login-fail:admin:1.2.3.4",
+		Cooldown:  time.Minute,
+	})
+	if ev2 != nil {
+		t.Fatal("expected duplicate Emit within cooldown to be suppressed")
+	}
+
+	// Stateful emit deduplicates until ResolveByKey is called.
+	st1 := mon.Emit(EmitRequest{
+		Category:  CategoryCert,
+		EventType: "cert.renew_failed",
+		RuleName:  "证书续期失败",
+		Severity:  SeverityCritical,
+		CertID:    "crt_1",
+		Message:   "dns error",
+		DedupKey:  "cert.renew_failed:crt_1",
+		Stateful:  true,
+	})
+	if st1 == nil {
+		t.Fatal("expected stateful Emit to succeed")
+	}
+	st2 := mon.Emit(EmitRequest{
+		Category:  CategoryCert,
+		EventType: "cert.renew_failed",
+		RuleName:  "证书续期失败",
+		Severity:  SeverityCritical,
+		CertID:    "crt_1",
+		Message:   "dns error",
+		DedupKey:  "cert.renew_failed:crt_1",
+		Stateful:  true,
+	})
+	if st2 != nil {
+		t.Fatal("expected repeated stateful Emit to be suppressed while unresolved")
+	}
+
+	mon.ResolveByKey("cert.renew_failed:crt_1")
+	for _, ev := range store.ListEvents(100) {
+		if ev.ID == st1.ID && !ev.Resolved {
+			t.Error("expected stateful event to be resolved after ResolveByKey")
+		}
+	}
+}
+
+func TestScenarioSubscriptionFiltering(t *testing.T) {
+	store := newTestStore(t)
+	mon := NewMonitor(store, &mockProvider{}, nil, nil, slog.Default())
+
+	// Default for app.auto_deploy_ok is inApp=false -> suppressed.
+	if ev := mon.Emit(EmitRequest{
+		Category:  CategoryApp,
+		EventType: "app.auto_deploy_ok",
+		RuleName:  "应用自动部署成功",
+		Severity:  SeverityInfo,
+		Message:   "deployed",
+	}); ev != nil {
+		t.Fatal("expected app.auto_deploy_ok to be suppressed by default")
+	}
+
+	// Enable inApp in scenario overrides -> recorded.
+	if err := store.UpdateScenarios(map[string]ScenarioPref{
+		"app.auto_deploy_ok": {InApp: true, Webhook: false},
+	}); err != nil {
+		t.Fatalf("UpdateScenarios: %v", err)
+	}
+	if ev := mon.Emit(EmitRequest{
+		Category:  CategoryApp,
+		EventType: "app.auto_deploy_ok",
+		RuleName:  "应用自动部署成功",
+		Severity:  SeverityInfo,
+		Message:   "deployed",
+	}); ev == nil {
+		t.Fatal("expected app.auto_deploy_ok to emit once enabled")
+	}
+
+	if !SeverityAtLeast(SeverityCritical, SeverityWarning) {
+		t.Error("critical should satisfy warning threshold")
+	}
+	if SeverityAtLeast(SeverityInfo, SeverityWarning) {
+		t.Error("info should not satisfy warning threshold")
+	}
+}
+
+func TestHostExpiryTieredReminders(t *testing.T) {
+	store := newTestStore(t)
+	in20Days := time.Now().Add(20 * 24 * time.Hour).Format("2006/01/02")
+	in5Days := time.Now().Add(5 * 24 * time.Hour).Format("2006/01/02")
+	in12Hours := time.Now().Add(12 * time.Hour).Format("2006/01/02")
+	in60Days := time.Now().Add(60 * 24 * time.Hour).Format("2006/01/02")
+
+	prov := &mockProvider{
+		hosts: []HostInfo{
+			{ID: "h1", Hostname: "manual-host", Status: "online", ExpiresAt: in20Days, AutoRenewal: false},
+			{ID: "h2", Hostname: "auto-host", Status: "online", ExpiresAt: in5Days, AutoRenewal: true},
+		},
+	}
+	mon := NewMonitor(store, prov, nil, nil, slog.Default())
+	mon.SetBootGraceForTest(0)
+	mon.evaluate()
+
+	// h1 gets 30d warning; h2 (auto_renewal) skips 7d warning.
+	events := store.ListEvents(100)
+	if len(events) != 1 || events[0].HostID != "h1" || events[0].Severity != SeverityWarning {
+		t.Fatalf("unexpected initial expiry events: %+v", events)
+	}
+
+	// Escalate h1 to 7d and h2 to <=1d fallback critical.
+	prov.hosts[0].ExpiresAt = in5Days
+	prov.hosts[1].ExpiresAt = in12Hours
+	mon.evaluate()
+
+	events = store.ListEvents(100)
+	if len(events) != 3 {
+		t.Fatalf("expected 3 events after escalation, got %d", len(events))
+	}
+	// Old 30d reminder for h1 must be resolved.
+	if !events[0].Resolved {
+		t.Errorf("expected old 30d reminder to be resolved when 7d tier fired")
+	}
+	if events[2].HostID != "h2" || events[2].Severity != SeverityCritical {
+		t.Errorf("expected h2 auto-renewal <=1d fallback critical alert, got %+v", events[2])
+	}
+
+	// Renew h1 beyond 30d -> resolves all active h1 expiry events.
+	prov.hosts[0].ExpiresAt = in60Days
+	mon.evaluate()
+	for _, ev := range store.ListEvents(100) {
+		if ev.HostID == "h1" && !ev.Resolved {
+			t.Errorf("expected renewed h1 expiry event to be resolved: %+v", ev)
+		}
+	}
+
+	// Clearing ExpiresAt on h2 must also resolve its active expiry reminder.
+	prov.hosts[1].ExpiresAt = ""
+	mon.evaluate()
+	for _, ev := range store.ListEvents(100) {
+		if ev.HostID == "h2" && !ev.Resolved {
+			t.Errorf("expected cleared h2 expiry event to be resolved: %+v", ev)
+		}
+	}
+}
+
+func TestProbeLatencyAndLossRules(t *testing.T) {
+	store := newTestStore(t)
+	_ = store.CreateRule(&Rule{
+		ID:        "r-lat",
+		Name:      "三网延迟高",
+		Type:      RuleProbeLatencyHigh,
+		Severity:  SeverityWarning,
+		Threshold: 100,
+		Metric:    "telecom",
+		Enabled:   true,
+	})
+	_ = store.CreateRule(&Rule{
+		ID:        "r-loss",
+		Name:      "三网丢包高",
+		Type:      RuleProbeLossHigh,
+		Severity:  SeverityCritical,
+		Threshold: 5,
+		Enabled:   true,
+	})
+
+	prov := &mockProvider{
+		hosts: []HostInfo{
+			{
+				ID:       "h1",
+				Hostname: "edge-1",
+				Status:   "online",
+				Metrics: &agentpb.MetricsSample{
+					ProbeResults: map[string]*agentpb.ProbeResult{
+						"telecom": {LatencyMs: 185, LossPct: 0},
+						"unicom":  {LatencyMs: 40, LossPct: 20},
+					},
+				},
+			},
+		},
+	}
+
+	mon := NewMonitor(store, prov, nil, nil, slog.Default())
+	mon.SetBootGraceForTest(0)
+	mon.evaluate()
+
+	events := store.ListEvents(100)
+	if len(events) != 2 {
+		t.Fatalf("expected 2 probe alerts, got %d", len(events))
+	}
+	for _, ev := range events {
+		if ev.Category != CategoryNetwork {
+			t.Errorf("expected network category, got %q", ev.Category)
+		}
+	}
+
+	// Recover probe quality -> both alerts auto-resolve.
+	prov.hosts[0].Metrics.ProbeResults["telecom"].LatencyMs = 30
+	prov.hosts[0].Metrics.ProbeResults["unicom"].LossPct = 0
+	mon.evaluate()
+	for _, ev := range store.ListEvents(100) {
+		if !ev.Resolved {
+			t.Errorf("expected probe alert to resolve on recovery: %+v", ev)
+		}
+	}
+}
+
+func TestHostRedirectFailedAndLegacyInference(t *testing.T) {
+	store := newTestStore(t)
+	prov := &mockProvider{
+		hosts: []HostInfo{
+			{ID: "h1", Hostname: "migrated-host", Status: "online", RedirectFailedTarget: "new.example.com:9090"},
+		},
+	}
+	mon := NewMonitor(store, prov, nil, nil, slog.Default())
+	mon.SetBootGraceForTest(0)
+	mon.evaluate()
+
+	events := store.ListEvents(100)
+	if len(events) != 1 || events[0].EventType != "host.redirect_failed" {
+		t.Fatalf("expected host.redirect_failed event, got %+v", events)
+	}
+
+	prov.hosts[0].RedirectFailedTarget = ""
+	mon.evaluate()
+	if !store.ListEvents(100)[0].Resolved {
+		t.Error("expected redirect_failed event to resolve when cleared")
+	}
+
+	if got := InferCategory(&Event{CertID: "crt_1"}); got != CategoryCert {
+		t.Errorf("InferCategory(cert) = %q, want cert", got)
+	}
+	if got := InferTargetRoute(&Event{CertID: "crt_1"}); got != "/certs" {
+		t.Errorf("InferTargetRoute(cert) = %q, want /certs", got)
+	}
+	if got := InferTargetRoute(&Event{TargetRoute: "/settings/backup"}); got != "/settings?s=backup" {
+		t.Errorf("InferTargetRoute(/settings/backup) = %q, want /settings?s=backup", got)
+	}
+	if got := InferTargetRoute(&Event{TargetRoute: "/settings/upgrade"}); got != "/settings?s=upgrade" {
+		t.Errorf("InferTargetRoute(/settings/upgrade) = %q, want /settings?s=upgrade", got)
+	}
+}
+
+func TestWebhookOnlyScenarioAndResolveByKeyClearsCooldown(t *testing.T) {
+	store := newTestStore(t)
+	if err := store.UpdateScenarios(map[string]ScenarioPref{
+		"cert.renew_failed": {InApp: false, Webhook: true},
+	}); err != nil {
+		t.Fatalf("UpdateScenarios: %v", err)
+	}
+
+	mon := NewMonitor(store, &mockProvider{}, nil, nil, slog.Default())
+	ev := mon.Emit(EmitRequest{
+		Category:  CategoryCert,
+		EventType: "cert.renew_failed",
+		RuleName:  "证书自动续期失败",
+		Severity:  SeverityCritical,
+		CertID:    "crt_wh",
+		Message:   "acme failed",
+		DedupKey:  "cert.renew_failed:crt_wh",
+		Cooldown:  time.Hour,
+		Stateful:  true,
+	})
+	if ev == nil {
+		t.Fatal("expected webhook-only Emit to return event")
+	}
+	if got := len(store.ListEvents(100)); got != 0 {
+		t.Fatalf("expected 0 in-app events when in_app=false, got %d", got)
+	}
+	if !store.isFiring("cert.renew_failed:crt_wh") {
+		t.Fatal("expected stateful firing key to be armed for webhook-only scenario")
+	}
+
+	// Second emit while armed is suppressed; ResolveByKey clears both firing and cooldown.
+	if dup := mon.Emit(EmitRequest{
+		Category:  CategoryCert,
+		EventType: "cert.renew_failed",
+		RuleName:  "证书自动续期失败",
+		Severity:  SeverityCritical,
+		CertID:    "crt_wh",
+		Message:   "acme failed again",
+		DedupKey:  "cert.renew_failed:crt_wh",
+		Cooldown:  time.Hour,
+		Stateful:  true,
+	}); dup != nil {
+		t.Fatal("expected duplicate emit to be suppressed")
+	}
+
+	mon.ResolveByKey("cert.renew_failed:crt_wh")
+	if ev2 := mon.Emit(EmitRequest{
+		Category:  CategoryCert,
+		EventType: "cert.renew_failed",
+		RuleName:  "证书自动续期失败",
+		Severity:  SeverityCritical,
+		CertID:    "crt_wh",
+		Message:   "acme failed later",
+		DedupKey:  "cert.renew_failed:crt_wh",
+		Cooldown:  time.Hour,
+		Stateful:  true,
+	}); ev2 == nil {
+		t.Fatal("expected emit after ResolveByKey to succeed (cooldown cleared)")
+	}
+}
+
 func TestMonitorHostSpecificTrafficAlert(t *testing.T) {
 	tmp := t.TempDir()
 	store, _ := NewStore(tmp)

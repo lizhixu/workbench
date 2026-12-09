@@ -102,7 +102,7 @@ web/
     │   ├── audit/
     │   │   ├── AuditList.vue           # 系统全量操作审计日志
     │   │   └── SessionList.vue         # 会话审计列表 + asciinema 回放
-    │   ├── alerts/AlertList.vue        # 活跃与历史告警 + 告警规则 CRUD（规则弹窗内）
+    │   ├── alerts/AlertList.vue        # 消息中心（消息列表 + 规则 CRUD + 通知订阅 + Webhook）
     │   ├── groups/GroupList.vue        # 分组树 + 主机/用户授权 (双视角)
     │   ├── users/
     │   │   ├── UserList.vue            # 用户管理与 RBAC 角色分配
@@ -137,7 +137,7 @@ web/
 /files/:id                              FileManager.vue（独立文件管理页）
 /sessions                               SessionList.vue（会话历史与回放）
 /audit                                  AuditList.vue（操作审计）
-/alerts                                 AlertList.vue（告警列表 + 规则 CRUD）
+/alerts                                 AlertList.vue（消息中心：列表/规则/订阅/Webhook）
 /vault                                  CredentialList.vue（凭据保险库）
 /network                                NetworkList.vue（动态组网；/networks 重定向至此）
 /apps                                   AppList.vue（应用中心列表）
@@ -759,3 +759,11 @@ pre-auth key 是 Headscale 实例自己的凭据（运行期落在它自己的 `
 - **生成弹窗**：`NModal preset="card"`、`width: 560px`，字段固定为「用户名（默认 `watchman`）→ 可复用 `NSwitch`（默认开）→ 有效期（默认 `24h`）」，一次只针对当前应用，不再有应用下拉。
 - **结果区**：`success` 提示（用户 / 可复用 / 有效期）+ 只读 `NInput`（等宽字体）+「复制」（复制后变「已复制」）+ 12px 灰字「只回显一次、服务端不保存」。页脚无结果时为「生成」，有结果时保留次按钮「重新生成」并切换主按钮为「写入组网预设」（调用应用接口写全局预设，成功即关闭弹窗并把卡片状态改为已配置；响应 `server_url_match=false` 时改用 `message.warning`（8 秒）说明「已写入但不是同一实例」；失败在弹窗内报错、保留密钥可继续复制）。
 - **组网设置弹窗**：预设 Auth Key 行只保留密码输入框与保存，输入框下方一行 `.authkey-hint`（12px 灰字）指引「到应用中心该 Headscale 应用的详情页生成，可一键写入这里」；不放置生成按钮，避免两处入口产出不同密钥。
+
+### 9.24 通知订阅页签（`AlertList.vue`）
+消息中心新增「通知订阅」页签，与「消息列表」「告警规则」「通知渠道 (Webhook)」并列，按 §9.5 与表格卡片彻底分层；它承载的是**订阅开关**，不是数据列表，因此不使用 `NDataTable`，也不分页。
+- **工具栏**：左侧一句 `.result-count` 说明（「按业务场景独立控制『站内消息中心』与『Webhook 外部推送』」），右侧 `NSpace` 放「恢复默认」（`quaternary`）与「保存订阅」（`primary`，`loading` 绑保存中标志）。保存是整表提交（`PUT /alerts/scenarios` 提交当前全部场景偏好），不做逐行即时保存，避免中途刷新丢失编辑态；「恢复默认」按服务端下发的 `default_in_app`/`default_webhook` 回填表单后立即保存，不另起确认弹窗。
+- **分组卡片**：按 7 大业务域（主机 / 网络 / 应用 / 证书 / 安全 / 备份 / 系统）各一张 `NCard size="small"`，纵向堆叠（`.scenario-groups` flex 列、间距 12px、底部留 16px）。卡片头为分类 `NTag`（复用列表页同一套 `categoryMeta` 的标签色，分类色只定义一次）+「N 项场景」12px 灰字。
+- **场景行**：`.scenario-row` 为左右两端对齐的 flex 行（8px/10px 内边距、6px 圆角、`var(--bg-card-subtle)` 底）。左侧 `.scenario-info`（`flex: 1`、`min-width: 0`）为场景名（13px/500）+ 默认级别 `NTag size="tiny" round`，下一行 `.scenario-desc` 12px 灰字说明；右侧 `.scenario-toggles` 固定不压缩（`flex-shrink: 0`、间距 18px），两个 `.toggle-item` 各为「站内消息」「Webhook」标签 + `NSwitch size="small"`。
+- **开关渲染守卫**：两个 `NSwitch` 都带 `v-if="scenarioPrefs[item.key]"`——偏好数据未到位前不渲染开关，杜绝「开关显示为关、实际只是还没加载」的误读（§9.21 加载态与空态必须分开）。
+- **角色口径**：该页签与规则、Webhook 的**读取**对所有登录角色开放，**保存/删除等写操作**仅 admin + operator（服务端 `hostWrite` 组强制）；viewer 点保存会被服务端 403 拒绝，前端只需如实展示错误，不静默伪装成功。

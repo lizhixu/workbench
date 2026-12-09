@@ -314,10 +314,13 @@ Agent 回连控制面的地址，新装机与已纳管共用同一入口；主�
   - **流量重置日**由面板「财务与规格」统一下发：`RegisterResponse.traffic_reset_day`（proto field 7）在每次 Agent（重）连时推送，Agent 经 `SetResetDay` 热应用并持久化，**面板保存后同时经 `ServerMessage.config_update`（field 20，`ConfigUpdate.traffic_reset_day`）对在线 Agent 即时下发**（`Registry.PushRuntimeConfig`，离线 Agent 下次重连兜底，见 §3.2 兼容说明）；取值范围统一为 1~28（server 侧 `SetAgentBilling` 同步钳制，前端输入框 `max=28`）。
   - **月流量手动校正**：统计出错（如幻影累计）时，admin 在主机详情「资源监控」页「本月流量」卡片点「校正」，输入正确的下行/上行 GB（与卡片同一口径），面板经月流量校正接口（见 API.md「主机」）下发 `ServerMessage.traffic_correct`（field 23，`TrafficCorrect`），Agent 经 `SetTrafficCorrection` 把 MonthRx/MonthTx 设为该值并落盘，之后只加新产生的增量。Agent 必须在线（离线返回 503，不谎报成功）；旧版 Agent 不认识该字段会静默忽略，校正按钮须等 Agent 升级后才生效。
   - **单位**：配额换算与展示按 §3.2 单位口径（1 GB = 1024³ B）。
-- **到期续费提醒（内置，非规则）**：主机在「财务与规格」中配置了「到期时间」后，距到期不足 30 天时自动发起一次续费提醒（触发 ID `builtin-expiry-remind`，警告级别，走告警中心与 webhook 通知）；到期时间在 30 天以外的主机不提醒，续费（到期时间推后）后提醒自动解除，逾期未续保持提醒且不重复触发。
+- **到期续费提醒（内置，非规则）**：主机在「财务与规格」中配置了「到期时间」后，按 **30 天（`warning`）→ 7 天（`warning`）→ ≤1 天/逾期（`critical`）** 三档阶梯自动发起续费提醒（触发 ID `builtin-expiry-remind`，场景 `host.expiry_remind`，升档时自动收敛上一档未解决事件）；当主机勾选了「自动续费（`auto_renewal=true`）」时跳过 30 天与 7 天常规提醒，仅在 ≤1 天且到期日尚未刷新时发一次 `critical` 兜底提醒；续费（到期时间推后至 30 天以外）后提醒自动解除。
+- **Agent 重定向失败提醒（内置，非规则）**：当主机存在未解决的重定向失败目标（`RedirectFailedTarget != ""`）时自动发出 `host.redirect_failed`（`warning`），恢复后自动收敛。
+- **三网网络质量告警（规则）**：告警规则新增 `probe_latency_high`（TCP 探测延迟 > 阈值 ms）与 `probe_loss_high`（TCP 探测丢包率 > 阈值 %），支持通过 `metric` 指定运营商（空 = 全部 / `telecom` / `unicom` / `mobile`）及 `duration` 持续窗口防抖，属于 `network` 分类（`network.probe_alert`）。
 - **证书到期提醒（内置，非规则）**：不会自动续期的证书（手动 DNS-01 两阶段签发的、手动上传的）在到期阈值内自动发起一次到期提醒（触发 ID `builtin-cert-expiry`，警告级别，走告警中心与 webhook 通知，告警可跳转证书中心）；提前天数可在「证书中心 → 证书时间设置」中配置（`certs.expiry_reminder_days`，默认 30 天，1~90）；阈值与自动续期缩放一致（`min(配置天数, 有效期/3)`）；证书被续期/替换（到期时间推后）或删除后提醒自动解除，逾期未处理保持提醒且不重复触发。手动 DNS-01 签发的证书不自动续期（续期走自动验证通道，与管理员选择手动的原因相悖）。
+- **全域业务事件接入与场景订阅**：消息中心通过统一事件发布总线（`Monitor.Emit` + 冷却/状态去重）覆盖 7 大业务分类（`host` 主机、`network` 网络、`app` 应用、`cert` 证书、`security` 安全、`backup` 备份、`system` 系统），接入应用部署失败/自动部署/容器自愈、ACME 自动续期与后台签发结果、连续登录失败（10 分钟 ≥5 次，15 分钟冷却）、高危命令黑名单拦截、安全扫描高危发现、定时控制端备份/恢复/定时快照结果、控制端新版本发布（按版本号去重）与 Agent 升级失败。采用低噪默认策略（异常/失败默认开启站内+Webhook，常规成功类通知作为可选 `info` 订阅默认关闭），支持在「通知订阅」页签按场景独立开关站内记录与 Webhook 推送，Webhook 同时支持最低推送级别（`min_severity`）过滤。
 - **自定义监控项**：可添加监控参数并设置告警条件。
-- **消息通知**：支持配置告警 Webhook 通知。
+- **消息通知**：支持配置告警 Webhook 通知（钉钉 / 企业微信 / 飞书 / 通用 JSON）。
 - **秒级感知**：主机状态变化及时告警。
 
 ### 3.12 系统设置

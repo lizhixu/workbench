@@ -141,6 +141,8 @@ type Hub struct {
 	certs    map[string]*Certificate
 	tasks    map[string]*IssueTask
 	liveLogs sync.Map // id (string) -> *certLogger
+	// onCertEvent is invoked on renewal and background issuance outcomes.
+	onCertEvent func(CertNotifyEvent)
 	// deletedCerts records ids removed through Delete. Issue/Import and the
 	// manual flow call storeResult with a brand-new id, so a missing certs[id]
 	// alone cannot distinguish "new certificate" from "deleted while a renewal
@@ -181,6 +183,31 @@ type Hub struct {
 	// and the panel address; nil means "no opinion" (keep auto's http-01
 	// preference).
 	http01LocalUnusable func(domains []string) bool
+}
+
+// CertNotifyEvent summarizes a certificate renewal or background issuance outcome.
+type CertNotifyEvent struct {
+	Kind    string // "renew_ok" | "renew_failed" | "issue_ok" | "issue_failed"
+	CertID  string
+	Domains []string
+	Error   string
+}
+
+// SetOnCertEvent registers a callback invoked asynchronously on renewal or
+// background issuance completion/failure.
+func (h *Hub) SetOnCertEvent(fn func(CertNotifyEvent)) {
+	h.mu.Lock()
+	h.onCertEvent = fn
+	h.mu.Unlock()
+}
+
+func (h *Hub) emitCertEvent(ev CertNotifyEvent) {
+	h.mu.RLock()
+	fn := h.onCertEvent
+	h.mu.RUnlock()
+	if fn != nil {
+		go fn(ev)
+	}
 }
 
 // SetHTTP01LocalUnusable injects the predicate that tells auto mode when a
@@ -1478,6 +1505,7 @@ func (h *Hub) startIssueTask(identifiers []string, accountID string, ch Challeng
 			}); updateErr != nil {
 				h.log.Error("persist failed cert issue task state", "id", task.ID, "err", updateErr)
 			}
+			h.emitCertEvent(CertNotifyEvent{Kind: "issue_failed", CertID: certID, Domains: clean, Error: err.Error()})
 			return
 		}
 		clog.Logf("完成入库", "证书获取完成，正在入库: ID=%s", certID)
@@ -1497,6 +1525,7 @@ func (h *Hub) startIssueTask(identifiers []string, accountID string, ch Challeng
 			}); updateErr != nil {
 				h.log.Error("persist failed cert issue task state", "id", task.ID, "err", updateErr)
 			}
+			h.emitCertEvent(CertNotifyEvent{Kind: "issue_failed", CertID: certID, Domains: clean, Error: err.Error()})
 			return
 		}
 		clog.Logf("完成入库", "证书已成功入库: %s", certID)
@@ -1531,6 +1560,7 @@ func (h *Hub) startIssueTask(identifiers []string, accountID string, ch Challeng
 		}); updateErr != nil {
 			h.log.Error("persist successful cert issue task state failed", "id", task.ID, "err", updateErr)
 		}
+		h.emitCertEvent(CertNotifyEvent{Kind: "issue_ok", CertID: certID, Domains: clean})
 	}()
 
 	var certCopy *Certificate
@@ -1659,6 +1689,7 @@ func (h *Hub) StartReissueTaskWithForward(id string, identifiers []string, accou
 			}); updateErr != nil {
 				h.log.Error("persist failed cert reissue task state", "id", task.ID, "err", updateErr)
 			}
+			h.emitCertEvent(CertNotifyEvent{Kind: "issue_failed", CertID: id, Domains: clean, Error: err.Error()})
 			return
 		}
 		clog.Logf("完成入库", "证书获取完成，正在入库: ID=%s", id)
@@ -1674,6 +1705,7 @@ func (h *Hub) StartReissueTaskWithForward(id string, identifiers []string, accou
 			}); updateErr != nil {
 				h.log.Error("persist failed cert reissue task state", "id", task.ID, "err", updateErr)
 			}
+			h.emitCertEvent(CertNotifyEvent{Kind: "issue_failed", CertID: id, Domains: clean, Error: err.Error()})
 			return
 		}
 		clog.Logf("完成入库", "证书已成功入库: %s", id)
@@ -1688,6 +1720,7 @@ func (h *Hub) StartReissueTaskWithForward(id string, identifiers []string, accou
 		}); updateErr != nil {
 			h.log.Error("persist successful cert reissue task state failed", "id", task.ID, "err", updateErr)
 		}
+		h.emitCertEvent(CertNotifyEvent{Kind: "issue_ok", CertID: id, Domains: clean})
 	}()
 
 	certCopy, _ := h.Get(id)
@@ -2028,6 +2061,9 @@ func (h *Hub) renewExpiring() {
 		h.log.Info("renewing certificate", "id", c.ID, "domains", c.Domains, "not_after", c.NotAfter)
 		if _, err := h.Renew(c.ID); err != nil {
 			h.log.Warn("certificate renewal failed", "id", c.ID, "err", err)
+			h.emitCertEvent(CertNotifyEvent{Kind: "renew_failed", CertID: c.ID, Domains: c.Domains, Error: err.Error()})
+		} else {
+			h.emitCertEvent(CertNotifyEvent{Kind: "renew_ok", CertID: c.ID, Domains: c.Domains})
 		}
 	}
 }

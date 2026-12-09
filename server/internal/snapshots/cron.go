@@ -53,8 +53,12 @@ func (e *Engine) runDue(now time.Time, log *slog.Logger) {
 			continue
 		}
 		go func(j *Job) {
-			if _, err := e.Run(j); err != nil {
+			_, err := e.Run(j)
+			if err != nil {
 				log.Warn("scheduled backup failed", "job", j.ID, "err", err)
+			}
+			if e.onJobResult != nil {
+				e.onJobResult(j, err)
 			}
 		}(job)
 	}

@@ -23,10 +23,13 @@ type HostInfo struct {
 	Status          string // online / offline
 	Metrics         *agentpb.MetricsSample
 	ReconnectReason string // "upgrade", "maintenance"
-	TrafficLimitGB  float64
-	TrafficCalcType string
-	TrafficResetDay int
-	ExpiresAt       string // 资费到期时间（yyyy/MM/dd，来自主机财务与规格配置）
+	TrafficLimitGB       float64
+	TrafficCalcType      string
+	TrafficResetDay      int
+	ExpiresAt            string // 资费到期时间（yyyy/MM/dd，来自主机财务与规格配置）
+	AutoRenewal          bool
+	RenewalURL           string
+	RedirectFailedTarget string
 }
 
 // HostProvider supplies the current host list to the monitor. The registry
@@ -80,6 +83,7 @@ type Monitor struct {
 	prevStatus           map[string]string    // hostID -> "online" | "offline"
 	startupOnlinePending map[string]bool      // known-at-start offline hosts: suppress first reconnect
 	maintenanceUntil     map[string]time.Time // hostID -> maintenance expiration time
+	cooldownUntil        map[string]time.Time // dedupKey -> cooldown expiration time
 }
 
 // NewMonitor creates a monitor that evaluates rules every interval.
@@ -89,7 +93,7 @@ func NewMonitor(store *Store, provider HostProvider, metricsStore *metrics.Store
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Monitor{
+	m := &Monitor{
 		store:                store,
 		provider:             provider,
 		metricsStore:         metricsStore,
@@ -101,7 +105,18 @@ func NewMonitor(store *Store, provider HostProvider, metricsStore *metrics.Store
 		prevStatus:           make(map[string]string),
 		startupOnlinePending: make(map[string]bool),
 		maintenanceUntil:     make(map[string]time.Time),
+		cooldownUntil:        make(map[string]time.Time),
 	}
+	// Re-arm cooldown windows that outlived the process, so a restart inside
+	// the window does not deliver the same notification twice.
+	if store != nil {
+		for _, e := range store.ListEvents(0) {
+			if e.DedupKey != "" && !e.CooldownUntil.IsZero() {
+				m.cooldownUntil[e.DedupKey] = e.CooldownUntil
+			}
+		}
+	}
+	return m
 }
 
 // SetHostMaintenance sets a maintenance suppression window for a host (e.g. during upgrade).
@@ -160,6 +175,20 @@ func (m *Monitor) sweepMaintenance() {
 	for id, until := range m.maintenanceUntil {
 		if now.After(until) {
 			delete(m.maintenanceUntil, id)
+		}
+	}
+}
+
+// sweepCooldowns drops expired cooldown windows. Emit only consults the entry
+// it happens to be asked about, so a key that never fires again (a removed
+// user, a one-off command) would otherwise stay in the map forever.
+func (m *Monitor) sweepCooldowns() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	for key, until := range m.cooldownUntil {
+		if now.After(until) {
+			delete(m.cooldownUntil, key)
 		}
 	}
 }
@@ -246,6 +275,7 @@ func (m *Monitor) evaluate() {
 	// collapse them into a single summary event and downgrade the rest.
 	m.suppressStorm()
 	m.sweepMaintenance()
+	m.sweepCooldowns()
 
 	rules := m.store.ListRules()
 	hosts := m.provider.ListHosts()
@@ -304,11 +334,11 @@ func (m *Monitor) evaluate() {
 		}
 	}
 
-	// 评估各主机的专属月流量配额超标（达到80%警告，达到100%严重）
+	// 评估各主机的专属月流量配额超标、阶梯续费提醒、重定向失败
 	for _, host := range hosts {
 		m.checkHostTraffic(host)
-		// 到期时间前 30 天发起一次续费提醒
 		m.checkHostExpiry(host)
+		m.checkHostRedirectFailed(host)
 	}
 
 	// 证书到期提醒：手动签发 / 手动上传的证书不会自动续期，到期阈值内提醒一次
@@ -439,24 +469,41 @@ func (m *Monitor) checkHostTraffic(host HostInfo) {
 		key := "builtin-traffic-" + tierName + ":" + host.ID
 		if pct >= threshold {
 			if !m.store.isFiring(key) {
+				inApp, allowWH := m.store.ScenarioEnabled("host.traffic_quota", sev)
+				if !inApp && !allowWH {
+					return
+				}
 				m.store.setFiring(key, true)
 				msg := fmt.Sprintf("主机 %s 本月流量(%s) %s 已达到配额 %s 的 %.1f%% (告警阈值 %.0f%%)",
 					host.Hostname, calcDesc, fmtGB(float64(used)/(1<<30)), fmtGB(quotaGB), pct, threshold)
 				event := &Event{
-					ID:       randomID(),
-					RuleID:   "builtin-traffic-" + tierName,
-					RuleName: "月流量超额预警 (" + tierName + ")",
-					Severity: sev,
-					HostID:   host.ID,
-					Hostname: host.Hostname,
-					Message:  msg,
-					FiredAt:  time.Now(),
+					ID:           randomID(),
+					Category:     CategoryHost,
+					EventType:    "host.traffic_quota",
+					RuleID:       "builtin-traffic-" + tierName,
+					RuleName:     "月流量超额预警 (" + tierName + ")",
+					Severity:     sev,
+					HostID:       host.ID,
+					Hostname:     host.Hostname,
+					ResourceType: "host",
+					ResourceID:   host.ID,
+					ResourceName: host.Hostname,
+					TargetRoute:  "/hosts/" + host.ID,
+					DedupKey:     key,
+					Message:      msg,
+					FiredAt:      time.Now(),
 				}
-				m.store.addEvent(event)
-				_ = m.store.persist()
+				if inApp {
+					m.store.addEvent(event)
+					_ = m.store.persist()
+				}
 				m.log.Warn("traffic quota alert fired", "host", host.Hostname, "severity", sev, "msg", msg)
-				m.notify(event)
-				m.interpretAsync(event)
+				if allowWH {
+					m.notify(event)
+				}
+				if inApp {
+					m.interpretAsync(event)
+				}
 			}
 		} else {
 			if m.store.isFiring(key) {
@@ -470,10 +517,25 @@ func (m *Monitor) checkHostTraffic(host HostInfo) {
 	checkTier("100", 100, SeverityCritical)
 }
 
-// checkHostExpiry 在主机配置的到期时间前 30 天发起一次续费提醒（告警中心 + webhook），
-// 只触发一次；续费使到期时间重新推后到 30 天以外后自动解除，逾期未续则保持提醒不重复打扰。
+// checkHostExpiry evaluates tiered server renewal reminders (30d / 7d / <=1d or
+// overdue). When AutoRenewal is enabled, 30d/7d reminders are skipped and only
+// a <=1d critical fallback reminder fires if the expiry date has not rolled.
 func (m *Monitor) checkHostExpiry(host HostInfo) {
+	tier30 := "builtin-expiry-remind:30d:" + host.ID
+	tier7 := "builtin-expiry-remind:7d:" + host.ID
+	tier1 := "builtin-expiry-remind:1d:" + host.ID
+	legacy := "builtin-expiry-remind:" + host.ID
+
 	if host.ExpiresAt == "" {
+		for _, k := range []string{tier30, tier7, tier1} {
+			if m.store.isFiring(k) {
+				m.ResolveByKey(k)
+			}
+		}
+		if m.store.isFiring(legacy) {
+			m.store.setFiring(legacy, false)
+			m.resolveLegacyEvent("builtin-expiry-remind", host.ID)
+		}
 		return
 	}
 	expiry, err := parseBillingDate(host.ExpiresAt)
@@ -481,39 +543,125 @@ func (m *Monitor) checkHostExpiry(host HostInfo) {
 		return
 	}
 	daysLeft := int(math.Ceil(time.Until(expiry).Hours() / 24))
-	key := "builtin-expiry-remind:" + host.ID
-	if daysLeft <= 30 {
-		if !m.store.isFiring(key) {
-			m.store.setFiring(key, true)
-			var msg string
-			switch {
-			case daysLeft < 0:
-				msg = fmt.Sprintf("主机 %s 资费已于 %s 到期，请尽快续费", host.Hostname, host.ExpiresAt)
-			case daysLeft == 0:
-				msg = fmt.Sprintf("主机 %s 资费将于今天 (%s) 到期，请及时续费", host.Hostname, host.ExpiresAt)
-			default:
-				msg = fmt.Sprintf("主机 %s 资费将于 %s 到期（剩余 %d 天），请提前安排续费", host.Hostname, host.ExpiresAt, daysLeft)
-			}
-			event := &Event{
-				ID:       randomID(),
-				RuleID:   "builtin-expiry-remind",
-				RuleName: "主机到期续费提醒",
-				Severity: SeverityWarning,
-				HostID:   host.ID,
-				Hostname: host.Hostname,
-				Message:  msg,
-				FiredAt:  time.Now(),
-			}
-			m.store.addEvent(event)
-			_ = m.store.persist()
-			m.log.Info("host expiry reminder fired", "host", host.Hostname, "expires_at", host.ExpiresAt, "days_left", daysLeft)
-			m.notify(event)
-		}
-	} else if m.store.isFiring(key) {
-		// 已续费（到期时间推后到 30 天以外），解除提醒
-		m.store.setFiring(key, false)
-		m.resolveEvent("builtin-expiry-remind", host.ID)
+
+	// Reminders written before the tiered keys existed carry no DedupKey and
+	// are restored into the legacy firing key at load. Migrate them off on
+	// every pass, not just the "already renewed" one, so a host that is still
+	// inside the reminder window does not keep both an untiered and a tiered
+	// reminder open.
+	if m.store.isFiring(legacy) {
+		m.store.setFiring(legacy, false)
+		m.resolveLegacyEvent("builtin-expiry-remind", host.ID)
 	}
+
+	if daysLeft > 30 {
+		for _, k := range []string{tier30, tier7, tier1} {
+			if m.store.isFiring(k) {
+				m.ResolveByKey(k)
+			}
+		}
+		return
+	}
+
+	// Auto-renewal hosts skip the 30d/7d reminders. The flag may have been
+	// switched on after one already fired, so clear those tiers too instead of
+	// leaving them unresolved forever.
+	if host.AutoRenewal && daysLeft > 1 {
+		for _, k := range []string{tier30, tier7} {
+			if m.store.isFiring(k) {
+				m.ResolveByKey(k)
+			}
+		}
+		return
+	}
+
+	var tier, key, msg string
+	var sev Severity
+	switch {
+	case daysLeft <= 1:
+		tier = "1d"
+		key = tier1
+		sev = SeverityCritical
+		switch {
+		case daysLeft < 0:
+			msg = fmt.Sprintf("主机 %s 资费已于 %s 到期（已逾期 %d 天），请尽快续费", host.Hostname, host.ExpiresAt, -daysLeft)
+		case daysLeft == 0:
+			msg = fmt.Sprintf("主机 %s 资费将于今天 (%s) 到期，请立即续费", host.Hostname, host.ExpiresAt)
+		default:
+			msg = fmt.Sprintf("主机 %s 资费将于明天 (%s) 到期（剩余 1 天），请立即续费", host.Hostname, host.ExpiresAt)
+		}
+		if host.AutoRenewal {
+			msg += "（已开启自动续费但到期日期尚未刷新，请核实扣款与余额）"
+		}
+	case daysLeft <= 7:
+		tier = "7d"
+		key = tier7
+		sev = SeverityWarning
+		msg = fmt.Sprintf("主机 %s 资费将于 %s 到期（剩余 %d 天），请及时安排续费", host.Hostname, host.ExpiresAt, daysLeft)
+	default:
+		tier = "30d"
+		key = tier30
+		sev = SeverityWarning
+		msg = fmt.Sprintf("主机 %s 资费将于 %s 到期（剩余 %d 天），请提前安排续费", host.Hostname, host.ExpiresAt, daysLeft)
+	}
+
+	// Resolve any earlier lower-urgency tier so only the current tier stays active.
+	if tier == "7d" && m.store.isFiring(tier30) {
+		m.ResolveByKey(tier30)
+	}
+	if tier == "1d" {
+		if m.store.isFiring(tier30) {
+			m.ResolveByKey(tier30)
+		}
+		if m.store.isFiring(tier7) {
+			m.ResolveByKey(tier7)
+		}
+	}
+
+	if ev := m.Emit(EmitRequest{
+		Category:     CategoryHost,
+		EventType:    "host.expiry_remind",
+		RuleID:       "builtin-expiry-remind",
+		RuleName:     "服务器续费提醒",
+		Severity:     sev,
+		HostID:       host.ID,
+		Hostname:     host.Hostname,
+		ResourceType: "host",
+		ResourceID:   host.ID,
+		ResourceName: host.Hostname,
+		TargetRoute:  "/hosts/" + host.ID,
+		Message:      msg,
+		DedupKey:     key,
+		Stateful:     true,
+	}); ev != nil {
+		m.log.Info("host expiry reminder fired", "host", host.Hostname, "tier", tier, "expires_at", host.ExpiresAt, "days_left", daysLeft)
+	}
+}
+
+func (m *Monitor) checkHostRedirectFailed(host HostInfo) {
+	key := "builtin-redirect-failed:" + host.ID
+	if host.RedirectFailedTarget == "" {
+		if m.store.isFiring(key) {
+			m.ResolveByKey(key)
+		}
+		return
+	}
+	m.Emit(EmitRequest{
+		Category:     CategoryHost,
+		EventType:    "host.redirect_failed",
+		RuleID:       "builtin-redirect-failed",
+		RuleName:     "Agent 重定向失败",
+		Severity:     SeverityWarning,
+		HostID:       host.ID,
+		Hostname:     host.Hostname,
+		ResourceType: "host",
+		ResourceID:   host.ID,
+		ResourceName: host.Hostname,
+		TargetRoute:  "/hosts/" + host.ID,
+		Message:      fmt.Sprintf("主机 %s 的 Agent 无法连通迁移目标 %s，已回退原控制端地址", host.Hostname, host.RedirectFailedTarget),
+		DedupKey:     key,
+		Stateful:     true,
+	})
 }
 
 // parseBillingDate 解析「财务与规格」中配置的到期日期（yyyy/MM/dd，兼容 yyyy-MM-dd）。
@@ -560,6 +708,10 @@ func (m *Monitor) checkCertExpiry(certs []CertInfo) {
 		key := firingKeyOf("builtin-cert-expiry", "", c.ID)
 		if time.Until(c.NotAfter) <= threshold {
 			if !m.store.isFiring(key) {
+				inApp, allowWH := m.store.ScenarioEnabled("cert.expiry_remind", SeverityWarning)
+				if !inApp && !allowWH {
+					continue
+				}
 				m.store.setFiring(key, true)
 				domains := strings.Join(c.Domains, ", ")
 				var msg string
@@ -574,19 +726,30 @@ func (m *Monitor) checkCertExpiry(certs []CertInfo) {
 						domains, daysLeft, c.NotAfter.Format("2006-01-02"))
 				}
 				event := &Event{
-					ID:       randomID(),
-					RuleID:   "builtin-cert-expiry",
-					RuleName: "证书到期提醒",
-					Severity: SeverityWarning,
-					Hostname: domains,
-					CertID:   c.ID,
-					Message:  msg,
-					FiredAt:  time.Now(),
+					ID:           randomID(),
+					Category:     CategoryCert,
+					EventType:    "cert.expiry_remind",
+					RuleID:       "builtin-cert-expiry",
+					RuleName:     "证书到期提醒",
+					Severity:     SeverityWarning,
+					Hostname:     domains,
+					CertID:       c.ID,
+					ResourceType: "cert",
+					ResourceID:   c.ID,
+					ResourceName: domains,
+					TargetRoute:  "/certs",
+					DedupKey:     key,
+					Message:      msg,
+					FiredAt:      time.Now(),
 				}
-				m.store.addEvent(event)
-				_ = m.store.persist()
+				if inApp {
+					m.store.addEvent(event)
+					_ = m.store.persist()
+				}
 				m.log.Info("certificate expiry reminder fired", "cert", c.ID, "domains", domains, "days_left", daysLeft)
-				m.notify(event)
+				if allowWH {
+					m.notify(event)
+				}
 			}
 		} else if m.store.isFiring(key) {
 			// 证书已续期/替换（到期时间推后到阈值以外），解除提醒
@@ -697,6 +860,14 @@ func (m *Monitor) checkRule(rule *Rule, host HostInfo) {
 		if m.metricsStore != nil && host.Metrics != nil {
 			triggered, message = m.detectAnomaly(rule, host)
 		}
+	case RuleProbeLatencyHigh:
+		if host.Metrics != nil && rule.Threshold > 0 {
+			triggered, message = detectProbeLatency(host, rule)
+		}
+	case RuleProbeLossHigh:
+		if host.Metrics != nil && rule.Threshold > 0 {
+			triggered, message = detectProbeLoss(host, rule)
+		}
 	}
 
 	if triggered {
@@ -710,23 +881,40 @@ func (m *Monitor) checkRule(rule *Rule, host HostInfo) {
 			message = fmt.Sprintf("%s（已持续 %s）", message, fmtDuration(held))
 		}
 		if !m.store.isFiring(key) {
+			cat, evType := ruleCategoryAndEventType(rule.Type)
+			inApp, allowWH := m.store.ScenarioEnabled(evType, rule.Severity)
+			if !inApp && !allowWH {
+				return
+			}
 			m.store.setFiring(key, true)
 			event := &Event{
-				ID:       randomID(),
-				RuleID:   rule.ID,
-				RuleName: rule.Name,
-				Severity: rule.Severity,
-				HostID:   host.ID,
-				Hostname: host.Hostname,
-				Message:  message,
-				FiredAt:  time.Now(),
+				ID:           randomID(),
+				Category:     cat,
+				EventType:    evType,
+				RuleID:       rule.ID,
+				RuleName:     rule.Name,
+				Severity:     rule.Severity,
+				HostID:       host.ID,
+				Hostname:     host.Hostname,
+				ResourceType: "host",
+				ResourceID:   host.ID,
+				ResourceName: host.Hostname,
+				TargetRoute:  "/hosts/" + host.ID,
+				Message:      message,
+				FiredAt:      time.Now(),
 			}
-			m.store.addEvent(event)
-			_ = m.store.persist()
+			if inApp {
+				m.store.addEvent(event)
+				_ = m.store.persist()
+			}
 			m.log.Warn("alert fired", "rule", rule.Name, "host", host.Hostname, "severity", rule.Severity, "msg", message)
-			m.notify(event)
-			// Asynchronously generate AI interpretation (best-effort, non-blocking).
-			m.interpretAsync(event)
+			if allowWH {
+				m.notify(event)
+			}
+			if inApp {
+				// Asynchronously generate AI interpretation (best-effort, non-blocking).
+				m.interpretAsync(event)
+			}
 		}
 	} else {
 		// Condition cleared — the sustain window restarts from scratch next time.
@@ -898,6 +1086,27 @@ func (m *Monitor) resolveEvent(ruleID, hostID string) {
 	_ = m.store.persist()
 }
 
+// resolveLegacyEvent marks only the untiered reminders written before dedup
+// keys existed as resolved. resolveEvent cannot be used for that: it matches
+// every unresolved event of the rule, which would wipe a tiered reminder that
+// fired earlier in the same evaluation pass.
+func (m *Monitor) resolveLegacyEvent(ruleID, hostID string) {
+	m.store.mu.Lock()
+	changed := false
+	now := time.Now()
+	for _, e := range m.store.events {
+		if e.RuleID == ruleID && e.HostID == hostID && e.DedupKey == "" && !e.Resolved {
+			e.Resolved = true
+			e.ResolvedAt = now
+			changed = true
+		}
+	}
+	m.store.mu.Unlock()
+	if changed {
+		_ = m.store.persist()
+	}
+}
+
 // resolveCertEvent marks unresolved certificate alerts (matched by CertID)
 // as resolved.
 func (m *Monitor) resolveCertEvent(ruleID, certID string) {
@@ -917,6 +1126,9 @@ func (m *Monitor) notify(e *Event) {
 	if !cfg.Enabled || cfg.URL == "" {
 		return
 	}
+	if e != nil && cfg.MinSeverity != "" && !SeverityAtLeast(e.Severity, cfg.MinSeverity) {
+		return
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -927,6 +1139,210 @@ func (m *Monitor) notify(e *Event) {
 		}
 		m.log.Info("webhook notified successfully", "url", cfg.URL, "status", status, "resp", respStr)
 	}()
+}
+
+// EmitRequest describes an event-driven message or alert published via Monitor.Emit.
+type EmitRequest struct {
+	Category     EventCategory
+	EventType    string
+	RuleID       string
+	RuleName     string
+	Severity     Severity
+	HostID       string
+	Hostname     string
+	CertID       string
+	ResourceType string
+	ResourceID   string
+	ResourceName string
+	TargetRoute  string
+	Message      string
+	DedupKey     string
+	Cooldown     time.Duration
+	Stateful     bool
+	AIInterpret  bool
+}
+
+// Emit publishes an event-driven notification/alert through the shared message
+// center pipeline (scenario filtering, cooldown/stateful dedup, persistence,
+// webhook delivery, and optional AI interpretation).
+func (m *Monitor) Emit(req EmitRequest) *Event {
+	if m == nil || m.store == nil {
+		return nil
+	}
+	sev := req.Severity
+	if sev == "" {
+		sev = SeverityInfo
+	}
+	inApp, allowWH := m.store.ScenarioEnabled(req.EventType, sev)
+	if !inApp && !allowWH {
+		return nil
+	}
+	var cooldownUntil time.Time
+	if req.Cooldown > 0 && req.DedupKey != "" {
+		now := time.Now()
+		m.mu.Lock()
+		if until, ok := m.cooldownUntil[req.DedupKey]; ok && now.Before(until) {
+			m.mu.Unlock()
+			return nil
+		}
+		cooldownUntil = now.Add(req.Cooldown)
+		m.cooldownUntil[req.DedupKey] = cooldownUntil
+		m.mu.Unlock()
+	}
+	if req.Stateful && req.DedupKey != "" {
+		if !m.store.trySetFiring(req.DedupKey) {
+			return nil
+		}
+	}
+
+	ruleID := req.RuleID
+	if ruleID == "" {
+		ruleID = req.EventType
+	}
+	stateful := req.Stateful
+	ev := &Event{
+		ID:            randomID(),
+		Category:      req.Category,
+		EventType:     req.EventType,
+		RuleID:        ruleID,
+		RuleName:      req.RuleName,
+		Severity:      sev,
+		HostID:        req.HostID,
+		Hostname:      req.Hostname,
+		CertID:        req.CertID,
+		ResourceType:  req.ResourceType,
+		ResourceID:    req.ResourceID,
+		ResourceName:  req.ResourceName,
+		TargetRoute:   req.TargetRoute,
+		DedupKey:      req.DedupKey,
+		Stateful:      &stateful,
+		CooldownUntil: cooldownUntil,
+		Message:       req.Message,
+		FiredAt:       time.Now(),
+	}
+	ev.Category = InferCategory(ev)
+	ev.TargetRoute = InferTargetRoute(ev)
+
+	if inApp {
+		m.store.addEvent(ev)
+		_ = m.store.persist()
+	}
+	if allowWH {
+		m.notify(ev)
+	}
+	if inApp && req.AIInterpret {
+		m.interpretAsync(ev)
+	}
+	return ev
+}
+
+// ResolveByKey clears a stateful firing key, drops any active cooldown for it,
+// and marks any matching unresolved events as resolved.
+func (m *Monitor) ResolveByKey(dedupKey string) {
+	if m == nil || m.store == nil || dedupKey == "" {
+		return
+	}
+	m.store.setFiring(dedupKey, false)
+	m.mu.Lock()
+	delete(m.cooldownUntil, dedupKey)
+	m.mu.Unlock()
+	m.store.mu.Lock()
+	changed := false
+	now := time.Now()
+	for _, e := range m.store.events {
+		if e.DedupKey == dedupKey && !e.Resolved {
+			e.Resolved = true
+			e.ResolvedAt = now
+			changed = true
+		}
+	}
+	m.store.mu.Unlock()
+	if changed {
+		_ = m.store.persist()
+	}
+}
+
+func ruleCategoryAndEventType(rt RuleType) (EventCategory, string) {
+	switch rt {
+	case RuleOnline:
+		return CategoryHost, "host.online"
+	case RuleOffline:
+		return CategoryHost, "host.offline"
+	case RuleProbeLatencyHigh, RuleProbeLossHigh:
+		return CategoryNetwork, "network.probe_alert"
+	default:
+		return CategoryHost, "host.resource_alert"
+	}
+}
+
+func probeCarrierLabel(k string) string {
+	switch k {
+	case "telecom":
+		return "电信"
+	case "unicom":
+		return "联通"
+	case "mobile":
+		return "移动"
+	default:
+		return k
+	}
+}
+
+func probeCarrierKeys(metric string) []string {
+	switch metric {
+	case "telecom", "unicom", "mobile":
+		return []string{metric}
+	default:
+		return []string{"telecom", "unicom", "mobile"}
+	}
+}
+
+func detectProbeLatency(host HostInfo, rule *Rule) (bool, string) {
+	results := host.Metrics.GetProbeResults()
+	if len(results) == 0 {
+		return false, ""
+	}
+	var worstCarrier string
+	var worstVal float64
+	for _, k := range probeCarrierKeys(rule.Metric) {
+		pr, ok := results[k]
+		if !ok || pr == nil {
+			continue
+		}
+		if lat := pr.GetLatencyMs(); lat > rule.Threshold && lat > worstVal {
+			worstVal = lat
+			worstCarrier = k
+		}
+	}
+	if worstCarrier == "" {
+		return false, ""
+	}
+	return true, fmt.Sprintf("主机 %s %s网络延迟 %.0f ms 超过阈值 %.0f ms",
+		host.Hostname, probeCarrierLabel(worstCarrier), worstVal, rule.Threshold)
+}
+
+func detectProbeLoss(host HostInfo, rule *Rule) (bool, string) {
+	results := host.Metrics.GetProbeResults()
+	if len(results) == 0 {
+		return false, ""
+	}
+	var worstCarrier string
+	worstVal := -1.0
+	for _, k := range probeCarrierKeys(rule.Metric) {
+		pr, ok := results[k]
+		if !ok || pr == nil {
+			continue
+		}
+		if loss := pr.GetLossPct(); loss > rule.Threshold && loss > worstVal {
+			worstVal = loss
+			worstCarrier = k
+		}
+	}
+	if worstCarrier == "" {
+		return false, ""
+	}
+	return true, fmt.Sprintf("主机 %s %s网络丢包率 %.1f%% 超过阈值 %.0f%%",
+		host.Hostname, probeCarrierLabel(worstCarrier), worstVal, rule.Threshold)
 }
 
 // ---- Registry adapter ----
@@ -946,15 +1362,18 @@ func (a *registryAdapter) ListHosts() []HostInfo {
 	out := make([]HostInfo, 0, len(agents))
 	for _, ag := range agents {
 		hi := HostInfo{
-			ID:              ag.ID,
-			Hostname:        ag.Hostname,
-			Groups:          ag.Groups,
-			Status:          ag.Status,
-			ReconnectReason: ag.ReconnectReason,
-			TrafficLimitGB:  ag.TrafficLimitGB,
-			TrafficCalcType: ag.TrafficCalcType,
-			TrafficResetDay: ag.TrafficResetDay,
-			ExpiresAt:       ag.ExpiresAt,
+			ID:                   ag.ID,
+			Hostname:             ag.Hostname,
+			Groups:               ag.Groups,
+			Status:               ag.Status,
+			ReconnectReason:      ag.ReconnectReason,
+			TrafficLimitGB:       ag.TrafficLimitGB,
+			TrafficCalcType:      ag.TrafficCalcType,
+			TrafficResetDay:      ag.TrafficResetDay,
+			ExpiresAt:            ag.ExpiresAt,
+			AutoRenewal:          ag.AutoRenewal,
+			RenewalURL:           ag.RenewalURL,
+			RedirectFailedTarget: ag.RedirectFailedTarget,
 		}
 		hub := a.reg.Hub(ag.ID)
 		if hub != nil {

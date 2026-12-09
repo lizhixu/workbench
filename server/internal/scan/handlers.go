@@ -15,9 +15,10 @@ import (
 
 // Handlers exposes the scan REST API.
 type Handlers struct {
-	reg   *rpc.Registry
-	store *Store
-	log   *slog.Logger
+	reg        *rpc.Registry
+	store      *Store
+	log        *slog.Logger
+	onComplete func(*ScanJob)
 }
 
 // NewHandlers creates scan handlers.
@@ -26,6 +27,11 @@ func NewHandlers(reg *rpc.Registry, store *Store, log *slog.Logger) *Handlers {
 		log = slog.Default()
 	}
 	return &Handlers{reg: reg, store: store, log: log}
+}
+
+// SetOnScanComplete registers a callback invoked asynchronously when a scan finishes.
+func (h *Handlers) SetOnScanComplete(fn func(*ScanJob)) {
+	h.onComplete = fn
 }
 
 // Register mounts scan routes. Reads go on rg; triggering a scan runs commands
@@ -121,6 +127,9 @@ func (h *Handlers) triggerScan(c *gin.Context) {
 			if prog.GetDone() {
 				job = h.store.GetJob(scanID)
 				cleanupHandler()
+				if job != nil && h.onComplete != nil {
+					go h.onComplete(job)
+				}
 				if clientGone {
 					// Client already disconnected; persist result and bail silently.
 					return
@@ -159,6 +168,9 @@ func (h *Handlers) triggerScan(c *gin.Context) {
 					}
 					h.store.UpdateProgress(scanID, prog.GetProgress(), prog.GetDone(), prog.GetFindingsJson())
 					if prog.GetDone() {
+						if doneJob := h.store.GetJob(scanID); doneJob != nil && h.onComplete != nil {
+							go h.onComplete(doneJob)
+						}
 						cleanupHandler()
 						return
 					}

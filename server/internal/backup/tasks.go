@@ -152,6 +152,13 @@ func (s *Store) StartBackup(actor, note, target string, scheduled bool) (Task, e
 			meta = &m
 		}
 		s.endTask(meta, nil, err)
+		if scheduled {
+			if err != nil {
+				s.emitEvent(BackupNotifyEvent{Kind: "scheduled_failed", Error: err.Error()})
+			} else {
+				s.emitEvent(BackupNotifyEvent{Kind: "scheduled_ok", Detail: m.Name})
+			}
+		}
 	}()
 	return task, nil
 }
@@ -168,6 +175,9 @@ func (s *Store) StartRestoreFile(name, actor, passphrase string) (Task, error) {
 		defer s.opMu.Unlock()
 		res, err := s.prepareFile(name, actor, passphrase)
 		s.endTask(nil, &res, err)
+		if err != nil {
+			s.emitEvent(BackupNotifyEvent{Kind: "restore_failed", Error: err.Error()})
+		}
 	}()
 	return task, nil
 }
@@ -197,6 +207,7 @@ func (s *Store) StartRestoreUpload(r io.Reader, actor, passphrase string) (Task,
 		os.Remove(name)
 		s.endTask(nil, nil, err)
 		s.opMu.Unlock()
+		s.emitEvent(BackupNotifyEvent{Kind: "restore_failed", Error: err.Error()})
 		return Task{}, err
 	}
 	go func() {
@@ -205,11 +216,15 @@ func (s *Store) StartRestoreUpload(r io.Reader, actor, passphrase string) (Task,
 		f, err := os.Open(name)
 		if err != nil {
 			s.endTask(nil, nil, err)
+			s.emitEvent(BackupNotifyEvent{Kind: "restore_failed", Error: err.Error()})
 			return
 		}
 		defer f.Close()
 		res, err := s.prepare(f, actor, "upload", "", passphrase)
 		s.endTask(nil, &res, err)
+		if err != nil {
+			s.emitEvent(BackupNotifyEvent{Kind: "restore_failed", Error: err.Error()})
+		}
 	}()
 	return task, nil
 }

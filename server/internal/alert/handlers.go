@@ -20,29 +20,52 @@ func NewHandlers(store *Store) *Handlers {
 	return &Handlers{store: store}
 }
 
-// Register mounts alert routes on the given authenticated group.
-func (h *Handlers) Register(rg *gin.RouterGroup) {
-	rg.GET("/alerts/rules", h.listRules)
-	rg.POST("/alerts/rules", h.createRule)
-	rg.PUT("/alerts/rules/:id", h.updateRule)
-	rg.DELETE("/alerts/rules/:id", h.deleteRule)
-	rg.GET("/alerts/events", h.listEvents)
-	rg.POST("/alerts/events/ack-all", h.ackAllEvents)
-	rg.POST("/alerts/events/:id/ack", h.ackEvent)
-	rg.DELETE("/alerts/events/:id", h.deleteEvent)
-	rg.DELETE("/alerts/events", h.clearEvents)
-	rg.GET("/alerts/webhook", h.getWebhook)
-	rg.PUT("/alerts/webhook", h.setWebhook)
-	rg.POST("/alerts/webhook/test", h.testWebhook)
+// Register mounts alert routes. Reads stay on the authenticated group so a
+// viewer can inspect alerts; every mutation requires at least operator, since
+// rules, webhook targets and scenario subscriptions all change what the
+// control plane emits and where it sends it.
+func (h *Handlers) Register(readRG, writeRG *gin.RouterGroup) {
+	readRG.GET("/alerts/rules", h.listRules)
+	writeRG.POST("/alerts/rules", h.createRule)
+	writeRG.PUT("/alerts/rules/:id", h.updateRule)
+	writeRG.DELETE("/alerts/rules/:id", h.deleteRule)
+	readRG.GET("/alerts/events", h.listEvents)
+	writeRG.POST("/alerts/events/ack-all", h.ackAllEvents)
+	writeRG.POST("/alerts/events/:id/ack", h.ackEvent)
+	writeRG.DELETE("/alerts/events/:id", h.deleteEvent)
+	writeRG.DELETE("/alerts/events", h.clearEvents)
+	readRG.GET("/alerts/webhook", h.getWebhook)
+	writeRG.PUT("/alerts/webhook", h.setWebhook)
+	writeRG.POST("/alerts/webhook/test", h.testWebhook)
+	readRG.GET("/alerts/scenarios", h.listScenarios)
+	writeRG.PUT("/alerts/scenarios", h.updateScenarios)
 }
 
 func (h *Handlers) listRules(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": h.store.ListRules()})
 }
 
+func validateRule(r *Rule) error {
+	switch r.Type {
+	case RuleProbeLatencyHigh:
+		if r.Threshold <= 0 {
+			return fmt.Errorf("延迟阈值必须大于 0 ms")
+		}
+	case RuleProbeLossHigh:
+		if r.Threshold <= 0 || r.Threshold > 100 {
+			return fmt.Errorf("丢包率阈值须在 1~100%% 之间")
+		}
+	}
+	return nil
+}
+
 func (h *Handlers) createRule(c *gin.Context) {
 	var r Rule
 	if err := c.ShouldBindJSON(&r); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if err := validateRule(&r); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -57,6 +80,10 @@ func (h *Handlers) createRule(c *gin.Context) {
 func (h *Handlers) updateRule(c *gin.Context) {
 	var r Rule
 	if err := c.ShouldBindJSON(&r); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if err := validateRule(&r); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -77,7 +104,31 @@ func (h *Handlers) deleteRule(c *gin.Context) {
 }
 
 func (h *Handlers) listEvents(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{"data": h.store.ListEvents(200)})
+	events := h.store.ListEvents(200)
+	cat := strings.TrimSpace(c.Query("category"))
+	sev := strings.TrimSpace(c.Query("severity"))
+	st := strings.TrimSpace(c.Query("status"))
+	if cat == "" && sev == "" && st == "" {
+		c.JSON(http.StatusOK, gin.H{"data": events})
+		return
+	}
+	filtered := make([]*Event, 0, len(events))
+	for _, e := range events {
+		if cat != "" && string(InferCategory(e)) != cat {
+			continue
+		}
+		if sev != "" && string(e.Severity) != sev {
+			continue
+		}
+		if st == "unread" && e.Resolved {
+			continue
+		}
+		if st == "resolved" && !e.Resolved {
+			continue
+		}
+		filtered = append(filtered, e)
+	}
+	c.JSON(http.StatusOK, gin.H{"data": filtered})
 }
 
 func (h *Handlers) ackEvent(c *gin.Context) {
@@ -122,6 +173,12 @@ func (h *Handlers) setWebhook(c *gin.Context) {
 	var w WebhookConfig
 	if err := c.ShouldBindJSON(&w); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	switch w.MinSeverity {
+	case "", SeverityInfo, SeverityWarning, SeverityCritical:
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "最低推送级别必须是 info、warning 或 critical"})
 		return
 	}
 	// If the secret is the mask, preserve the existing one.
@@ -196,4 +253,23 @@ func (h *Handlers) testWebhook(c *gin.Context) {
 		"message":     "Webhook 推送成功",
 		"response":    respBody,
 	})
+}
+
+func (h *Handlers) listScenarios(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"data": h.store.ListScenarios()})
+}
+
+func (h *Handlers) updateScenarios(c *gin.Context) {
+	var body struct {
+		Scenarios map[string]ScenarioPref `json:"scenarios"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if err := h.store.UpdateScenarios(body.Scenarios); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "data": h.store.ListScenarios()})
 }

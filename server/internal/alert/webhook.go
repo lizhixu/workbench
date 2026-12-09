@@ -171,13 +171,8 @@ func buildDingTalkPayload(rawURL, secret string, e *Event) (string, []byte) {
 		sevText = "WARNING 警告"
 	}
 
-	hostname := e.Hostname
-	if hostname == "" {
-		hostname = e.HostID
-	}
-	if hostname == "" {
-		hostname = "系统全局"
-	}
+	target := eventTargetLabel(e)
+	catLabel := CategoryLabel(InferCategory(e))
 
 	firedTime := e.FiredAt.Format("2006-01-02 15:04:05")
 	if e.FiredAt.IsZero() {
@@ -185,10 +180,11 @@ func buildDingTalkPayload(rawURL, secret string, e *Event) (string, []byte) {
 	}
 
 	var sb strings.Builder
-	title := fmt.Sprintf("[%s] %s: %s", sevIcon, e.RuleName, hostname)
+	title := fmt.Sprintf("[%s] %s: %s", sevIcon, e.RuleName, target)
 	sb.WriteString(fmt.Sprintf("### %s %s\n\n", sevIcon, e.RuleName))
+	sb.WriteString(fmt.Sprintf("- **消息分类**: %s\n", catLabel))
 	sb.WriteString(fmt.Sprintf("- **告警级别**: %s\n", sevText))
-	sb.WriteString(fmt.Sprintf("- **关联主机**: `%s`\n", hostname))
+	sb.WriteString(fmt.Sprintf("- **关联对象**: `%s`\n", target))
 	sb.WriteString(fmt.Sprintf("- **详情说明**: %s\n", e.Message))
 	sb.WriteString(fmt.Sprintf("- **触发时间**: %s\n", firedTime))
 
@@ -219,13 +215,8 @@ func buildWeComPayload(e *Event) []byte {
 		sevText = "警告 (Warning)"
 	}
 
-	hostname := e.Hostname
-	if hostname == "" {
-		hostname = e.HostID
-	}
-	if hostname == "" {
-		hostname = "系统全局"
-	}
+	target := eventTargetLabel(e)
+	catLabel := CategoryLabel(InferCategory(e))
 
 	firedTime := e.FiredAt.Format("2006-01-02 15:04:05")
 	if e.FiredAt.IsZero() {
@@ -233,10 +224,11 @@ func buildWeComPayload(e *Event) []byte {
 	}
 
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("### 🛡️ Watchman 告警通知\n"))
+	sb.WriteString(fmt.Sprintf("### 🛡️ Watchman 消息通知\n"))
+	sb.WriteString(fmt.Sprintf("> 消息分类: %s\n", catLabel))
 	sb.WriteString(fmt.Sprintf("> 规则名称: <font color=\"%s\">%s</font>\n", sevColor, e.RuleName))
 	sb.WriteString(fmt.Sprintf("> 告警级别: <font color=\"%s\">%s</font>\n", sevColor, sevText))
-	sb.WriteString(fmt.Sprintf("> 关联主机: <font color=\"info\">%s</font>\n", hostname))
+	sb.WriteString(fmt.Sprintf("> 关联对象: <font color=\"info\">%s</font>\n", target))
 	sb.WriteString(fmt.Sprintf("> 告警详情: %s\n", e.Message))
 	sb.WriteString(fmt.Sprintf("> 触发时间: %s\n", firedTime))
 
@@ -253,23 +245,34 @@ func buildWeComPayload(e *Event) []byte {
 	return body
 }
 
+func eventTargetLabel(e *Event) string {
+	if e == nil {
+		return "系统全局"
+	}
+	if e.Hostname != "" {
+		return e.Hostname
+	}
+	if e.ResourceName != "" {
+		return e.ResourceName
+	}
+	if e.HostID != "" {
+		return e.HostID
+	}
+	return "系统全局"
+}
+
 // buildFeishuPayload formats Feishu custom robot payload.
 func buildFeishuPayload(secret string, e *Event) []byte {
-	hostname := e.Hostname
-	if hostname == "" {
-		hostname = e.HostID
-	}
-	if hostname == "" {
-		hostname = "系统全局"
-	}
+	target := eventTargetLabel(e)
+	catLabel := CategoryLabel(InferCategory(e))
 
 	firedTime := e.FiredAt.Format("2006-01-02 15:04:05")
 	if e.FiredAt.IsZero() {
 		firedTime = time.Now().Format("2006-01-02 15:04:05")
 	}
 
-	text := fmt.Sprintf("🛡️ Watchman 告警通知\n------------------------\n【规则名称】%s\n【告警级别】%s\n【关联主机】%s\n【告警详情】%s\n【触发时间】%s",
-		e.RuleName, e.Severity, hostname, e.Message, firedTime)
+	text := fmt.Sprintf("🛡️ Watchman 消息通知\n------------------------\n【消息分类】%s\n【规则名称】%s\n【告警级别】%s\n【关联对象】%s\n【详情说明】%s\n【触发时间】%s",
+		catLabel, e.RuleName, e.Severity, target, e.Message, firedTime)
 	if e.AIInterpretation != "" {
 		text += fmt.Sprintf("\n【AI建议】%s", e.AIInterpretation)
 	}

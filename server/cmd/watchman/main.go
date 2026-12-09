@@ -652,6 +652,10 @@ func main() {
 	// and automatically restarts containers failing 3 consecutive probes.
 	autoHealer := apps.NewAutoHealer(reg, appStore, log)
 	autoHealer.SetEngine(appEngine)
+
+	// Wire business-domain events into the unified Message Center.
+	wireMessageCenterEvents(ctx, reg, alertMonitor, appEngine, autoHealer, certHub, backupStore, snapshotEngine, settingsStore, log)
+
 	autoHealer.Start(ctx.Done())
 
 	go func() {
@@ -942,4 +946,350 @@ func splitListenHostPort(addr string) (host, port string) {
 		return h, p
 	}
 	return "", ""
+}
+
+func wireMessageCenterEvents(
+	ctx context.Context,
+	reg *rpc.Registry,
+	alertMonitor *alert.Monitor,
+	appEngine *apps.Engine,
+	autoHealer *apps.AutoHealer,
+	certHub *cert.Hub,
+	backupStore *backup.Store,
+	snapshotEngine *snapshots.Engine,
+	settingsStore *settings.Store,
+	log *slog.Logger,
+) {
+	if alertMonitor == nil {
+		return
+	}
+
+	hostNameOf := func(hostID string) string {
+		if reg == nil || hostID == "" {
+			return hostID
+		}
+		if ag := reg.GetAgent(hostID); ag != nil && ag.Hostname != "" {
+			return ag.Hostname
+		}
+		return hostID
+	}
+
+	if appEngine != nil {
+		appEngine.SetOnDeployEvent(func(ev apps.DeployNotifyEvent) {
+			appLabel := ev.AppName
+			if appLabel == "" {
+				appLabel = ev.AppID
+			}
+			hostLabel := hostNameOf(ev.HostID)
+			if ev.Success {
+				alertMonitor.Emit(alert.EmitRequest{
+					Category:     alert.CategoryApp,
+					EventType:    "app.auto_deploy_ok",
+					RuleName:     "应用自动部署成功",
+					Severity:     alert.SeverityInfo,
+					HostID:       ev.HostID,
+					Hostname:     hostLabel,
+					ResourceType: "app",
+					ResourceID:   ev.AppID,
+					ResourceName: appLabel,
+					TargetRoute:  "/apps/" + ev.AppID,
+					Message:      fmt.Sprintf("应用 %s 通过 %s 自动部署成功", appLabel, ev.Trigger),
+				})
+				return
+			}
+			sev := alert.SeverityWarning
+			if ev.RollbackIncomplete {
+				sev = alert.SeverityCritical
+			}
+			alertMonitor.Emit(alert.EmitRequest{
+				Category:     alert.CategoryApp,
+				EventType:    "app.deploy_failed",
+				RuleName:     "应用部署失败",
+				Severity:     sev,
+				HostID:       ev.HostID,
+				Hostname:     hostLabel,
+				ResourceType: "app",
+				ResourceID:   ev.AppID,
+				ResourceName: appLabel,
+				TargetRoute:  "/apps/" + ev.AppID,
+				Message:      fmt.Sprintf("应用 %s（触发方式: %s）部署失败：%s", appLabel, ev.Trigger, ev.Error),
+			})
+		})
+	}
+
+	if autoHealer != nil {
+		autoHealer.SetOnHealEvent(func(ev apps.HealNotifyEvent) {
+			appLabel := ev.AppName
+			if appLabel == "" {
+				appLabel = ev.AppID
+			}
+			hostLabel := hostNameOf(ev.HostID)
+			if ev.RestartErr != nil {
+				alertMonitor.Emit(alert.EmitRequest{
+					Category:     alert.CategoryApp,
+					EventType:    "app.auto_heal",
+					RuleName:     "容器自愈重启失败",
+					Severity:     alert.SeverityCritical,
+					HostID:       ev.HostID,
+					Hostname:     hostLabel,
+					ResourceType: "app",
+					ResourceID:   ev.AppID,
+					ResourceName: appLabel,
+					TargetRoute:  "/apps/" + ev.AppID,
+					Message:      fmt.Sprintf("应用 %s 连续 3 次健康探测失败（%s），自动重启容器 %s 失败：%v", appLabel, ev.HealthcheckURL, ev.ContainerName, ev.RestartErr),
+					DedupKey:     "app-heal-fail:" + ev.AppID,
+					Cooldown:     10 * time.Minute,
+				})
+				return
+			}
+			alertMonitor.Emit(alert.EmitRequest{
+				Category:     alert.CategoryApp,
+				EventType:    "app.auto_heal",
+				RuleName:     "容器自愈已重启",
+				Severity:     alert.SeverityWarning,
+				HostID:       ev.HostID,
+				Hostname:     hostLabel,
+				ResourceType: "app",
+				ResourceID:   ev.AppID,
+				ResourceName: appLabel,
+				TargetRoute:  "/apps/" + ev.AppID,
+				Message:      fmt.Sprintf("应用 %s 连续 3 次健康探测失败（%s），已自动重启容器 %s", appLabel, ev.HealthcheckURL, ev.ContainerName),
+				DedupKey:     "app-heal-ok:" + ev.AppID,
+				Cooldown:     10 * time.Minute,
+			})
+		})
+	}
+
+	if certHub != nil {
+		certHub.SetOnCertEvent(func(ev cert.CertNotifyEvent) {
+			domains := strings.Join(ev.Domains, ", ")
+			if domains == "" {
+				domains = ev.CertID
+			}
+			switch ev.Kind {
+			case "renew_failed":
+				alertMonitor.Emit(alert.EmitRequest{
+					Category:     alert.CategoryCert,
+					EventType:    "cert.renew_failed",
+					RuleName:     "证书自动续期失败",
+					Severity:     alert.SeverityCritical,
+					CertID:       ev.CertID,
+					Hostname:     domains,
+					ResourceType: "cert",
+					ResourceID:   ev.CertID,
+					ResourceName: domains,
+					TargetRoute:  "/certs",
+					Message:      fmt.Sprintf("证书 %s 自动续期失败：%s", domains, ev.Error),
+					DedupKey:     "cert.renew_failed:" + ev.CertID,
+					Cooldown:     12 * time.Hour,
+				})
+			case "renew_ok":
+				alertMonitor.ResolveByKey("cert.renew_failed:" + ev.CertID)
+				alertMonitor.Emit(alert.EmitRequest{
+					Category:     alert.CategoryCert,
+					EventType:    "cert.renew_ok",
+					RuleName:     "证书自动续期成功",
+					Severity:     alert.SeverityInfo,
+					CertID:       ev.CertID,
+					Hostname:     domains,
+					ResourceType: "cert",
+					ResourceID:   ev.CertID,
+					ResourceName: domains,
+					TargetRoute:  "/certs",
+					Message:      fmt.Sprintf("证书 %s 自动续期成功", domains),
+				})
+			case "issue_failed":
+				alertMonitor.Emit(alert.EmitRequest{
+					Category:     alert.CategoryCert,
+					EventType:    "cert.issue_failed",
+					RuleName:     "证书签发失败",
+					Severity:     alert.SeverityWarning,
+					CertID:       ev.CertID,
+					Hostname:     domains,
+					ResourceType: "cert",
+					ResourceID:   ev.CertID,
+					ResourceName: domains,
+					TargetRoute:  "/certs",
+					Message:      fmt.Sprintf("证书 %s 签发失败：%s", domains, ev.Error),
+				})
+			case "issue_ok":
+				alertMonitor.Emit(alert.EmitRequest{
+					Category:     alert.CategoryCert,
+					EventType:    "cert.issue_ok",
+					RuleName:     "证书签发成功",
+					Severity:     alert.SeverityInfo,
+					CertID:       ev.CertID,
+					Hostname:     domains,
+					ResourceType: "cert",
+					ResourceID:   ev.CertID,
+					ResourceName: domains,
+					TargetRoute:  "/certs",
+					Message:      fmt.Sprintf("证书 %s 签发成功", domains),
+				})
+			}
+		})
+	}
+
+	if backupStore != nil {
+		backupStore.SetOnEvent(func(ev backup.BackupNotifyEvent) {
+			switch ev.Kind {
+			case "scheduled_failed":
+				alertMonitor.Emit(alert.EmitRequest{
+					Category:     alert.CategoryBackup,
+					EventType:    "backup.scheduled_failed",
+					RuleName:     "定时控制端备份失败",
+					Severity:     alert.SeverityCritical,
+					ResourceType: "backup",
+					ResourceName: "控制端备份",
+					TargetRoute:  "/settings?s=backup",
+					Message:      fmt.Sprintf("控制端定时备份失败：%s", ev.Error),
+				})
+			case "scheduled_ok":
+				alertMonitor.Emit(alert.EmitRequest{
+					Category:     alert.CategoryBackup,
+					EventType:    "backup.scheduled_ok",
+					RuleName:     "定时控制端备份成功",
+					Severity:     alert.SeverityInfo,
+					ResourceType: "backup",
+					ResourceName: "控制端备份",
+					TargetRoute:  "/settings?s=backup",
+					Message:      fmt.Sprintf("控制端定时备份完成：%s", ev.Detail),
+				})
+			case "restore_failed":
+				alertMonitor.Emit(alert.EmitRequest{
+					Category:     alert.CategoryBackup,
+					EventType:    "backup.restore_result",
+					RuleName:     "控制端数据恢复失败",
+					Severity:     alert.SeverityCritical,
+					ResourceType: "backup",
+					ResourceName: "控制端恢复",
+					TargetRoute:  "/settings?s=backup",
+					Message:      fmt.Sprintf("控制端数据恢复失败：%s", ev.Error),
+				})
+			case "restore_ok":
+				alertMonitor.Emit(alert.EmitRequest{
+					Category:     alert.CategoryBackup,
+					EventType:    "backup.restore_result",
+					RuleName:     "控制端数据恢复完成",
+					Severity:     alert.SeverityInfo,
+					ResourceType: "backup",
+					ResourceName: "控制端恢复",
+					TargetRoute:  "/settings?s=backup",
+					Message:      fmt.Sprintf("控制端数据恢复完成：%s", ev.Detail),
+				})
+			}
+		})
+	}
+
+	if snapshotEngine != nil {
+		snapshotEngine.SetOnJobResult(func(job *snapshots.Job, err error) {
+			if job == nil {
+				return
+			}
+			jobLabel := job.Name
+			if jobLabel == "" {
+				jobLabel = job.ID
+			}
+			hostLabel := hostNameOf(job.HostID)
+			if err != nil {
+				alertMonitor.Emit(alert.EmitRequest{
+					Category:     alert.CategoryBackup,
+					EventType:    "backup.snapshot_failed",
+					RuleName:     "定时快照任务失败",
+					Severity:     alert.SeverityCritical,
+					HostID:       job.HostID,
+					Hostname:     hostLabel,
+					ResourceType: "snapshot",
+					ResourceID:   job.ID,
+					ResourceName: jobLabel,
+					TargetRoute:  "/snapshots",
+					Message:      fmt.Sprintf("定时快照任务 %s 执行失败：%v", jobLabel, err),
+				})
+				return
+			}
+			alertMonitor.Emit(alert.EmitRequest{
+				Category:     alert.CategoryBackup,
+				EventType:    "backup.snapshot_ok",
+				RuleName:     "定时快照任务成功",
+				Severity:     alert.SeverityInfo,
+				HostID:       job.HostID,
+				Hostname:     hostLabel,
+				ResourceType: "snapshot",
+				ResourceID:   job.ID,
+				ResourceName: jobLabel,
+				TargetRoute:  "/snapshots",
+				Message:      fmt.Sprintf("定时快照任务 %s 已完成", jobLabel),
+			})
+		})
+	}
+
+	if reg != nil {
+		reg.SetOnUpgradeFailed(func(agentID, hostname, targetVersion, errMsg string) {
+			hostLabel := hostname
+			if hostLabel == "" {
+				hostLabel = agentID
+			}
+			alertMonitor.Emit(alert.EmitRequest{
+				Category:     alert.CategorySystem,
+				EventType:    "system.agent_upgrade_failed",
+				RuleName:     "Agent 升级失败",
+				Severity:     alert.SeverityWarning,
+				HostID:       agentID,
+				Hostname:     hostLabel,
+				ResourceType: "host",
+				ResourceID:   agentID,
+				ResourceName: hostLabel,
+				TargetRoute:  "/hosts/" + agentID,
+				Message:      fmt.Sprintf("主机 %s 升级 Agent 至 %s 失败：%s", hostLabel, targetVersion, errMsg),
+			})
+		})
+	}
+
+	if settingsStore != nil {
+		go func() {
+			check := func() {
+				reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				defer cancel()
+				info, err := release.CheckUpdate(reqCtx, version.Get(), settingsStore.JoinBetaProgram(), false)
+				if err != nil {
+					log.Debug("periodic release check failed", "err", err)
+					return
+				}
+				if info != nil && info.HasUpdate && info.LatestVersion != "" {
+					alertMonitor.Emit(alert.EmitRequest{
+						Category:     alert.CategorySystem,
+						EventType:    "system.update_available",
+						RuleName:     "发现控制端新版本",
+						Severity:     alert.SeverityInfo,
+						ResourceType: "system",
+						ResourceID:   info.LatestVersion,
+						ResourceName: "Watchman " + info.LatestVersion,
+						TargetRoute:  "/settings?s=upgrade",
+						Message:      fmt.Sprintf("发现控制端新版本 %s（当前版本 %s），可前往「系统设置 → 系统升级」更新", info.LatestVersion, info.CurrentVersion),
+						DedupKey:     "system.update_available:" + info.LatestVersion,
+						Stateful:     true,
+					})
+				}
+			}
+
+			initial := time.NewTimer(2 * time.Minute)
+			defer initial.Stop()
+			select {
+			case <-ctx.Done():
+				return
+			case <-initial.C:
+				check()
+			}
+			ticker := time.NewTicker(12 * time.Hour)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					check()
+				}
+			}
+		}()
+	}
 }

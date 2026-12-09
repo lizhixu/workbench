@@ -78,6 +78,7 @@ func TestDeriveMutationActionCoverage(t *testing.T) {
 		{http.MethodDelete, "/api/v1/alerts/rules/:id", "alert_rule_delete", "alert", audit.RiskHigh},
 		{http.MethodDelete, "/api/v1/alerts/events", "alert_events_clear", "alert", audit.RiskHigh},
 		{http.MethodPut, "/api/v1/alerts/webhook", "alert_webhook_update", "alert", ""},
+		{http.MethodPut, "/api/v1/alerts/scenarios", "alert_scenarios_update", "alert", ""},
 		// AI config.
 		{http.MethodPut, "/api/v1/ai/config", "ai_config_update", "system", ""},
 		// Vault family.

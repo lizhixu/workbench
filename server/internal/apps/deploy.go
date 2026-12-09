@@ -89,6 +89,26 @@ type Engine struct {
 	volOpsMu sync.Mutex
 	volOps   int
 	volOpsCh chan struct{} // closed when the count drops to zero; nil while idle
+
+	onDeployEvent func(DeployNotifyEvent)
+}
+
+// DeployNotifyEvent summarizes a terminal deployment outcome for notification
+// subscribers (e.g. alert.Monitor).
+type DeployNotifyEvent struct {
+	AppID              string
+	AppName            string
+	HostID             string
+	Trigger            string
+	Success            bool
+	Error              string
+	RollbackIncomplete bool
+}
+
+// SetOnDeployEvent registers a callback invoked asynchronously on deployment
+// failures or automated deployment successes.
+func (e *Engine) SetOnDeployEvent(fn func(DeployNotifyEvent)) {
+	e.onDeployEvent = fn
 }
 
 // SetGitHubAppTokenProvider injects the GitHub App installation-token
@@ -1474,6 +1494,16 @@ func (e *Engine) finishDeploySuccess(app *Application, dep *Deployment, commit, 
 		}
 	}
 	e.log.Info("deployment succeeded", "app", app.ID, "commit", commit, "deployment", dep.ID)
+	if e.onDeployEvent != nil && (dep.Trigger == "webhook" || dep.Trigger == "github-app" || dep.Trigger == "ci") {
+		ev := DeployNotifyEvent{
+			AppID:   app.ID,
+			AppName: fresh.Name,
+			HostID:  fresh.HostID,
+			Trigger: dep.Trigger,
+			Success: true,
+		}
+		go e.onDeployEvent(ev)
+	}
 }
 
 func (e *Engine) fail(app *Application, dep *Deployment, logBuf *logBuffer, msg string) {
@@ -1487,6 +1517,7 @@ func (e *Engine) fail(app *Application, dep *Deployment, logBuf *logBuffer, msg 
 	}
 	now := time.Now()
 	finalLog := logBuf.String() + "\n[FAILED] " + msg + "\n"
+	transitioned := false
 	_ = e.store.UpdateDeployment(app.ID, dep.ID, func(d *Deployment) {
 		// Terminal guard: never overwrite a cancelled record with a
 		// failure (probe-cancel and late stage errors both funnel here),
@@ -1494,6 +1525,7 @@ func (e *Engine) fail(app *Application, dep *Deployment, logBuf *logBuffer, msg 
 		if isTerminalDeploymentStatus(d.Status) {
 			return
 		}
+		transitioned = true
 		d.Status = DeployFailed
 		d.FinishedAt = now
 		d.DurationMS = now.Sub(d.StartedAt).Milliseconds()
@@ -1501,6 +1533,25 @@ func (e *Engine) fail(app *Application, dep *Deployment, logBuf *logBuffer, msg 
 		d.BuildLog = finalLog
 	})
 	e.log.Warn("deployment failed", "app", app.ID, "deployment", dep.ID, "err", msg)
+	if transitioned && e.onDeployEvent != nil {
+		// The app pointer was captured when the deploy started, so a rename or
+		// a host change made in the meantime would notify with stale fields.
+		// The success path already re-reads for the same reason.
+		src := app
+		if fresh, ok := e.store.GetApp(app.ID); ok {
+			src = fresh
+		}
+		ev := DeployNotifyEvent{
+			AppID:              app.ID,
+			AppName:            src.Name,
+			HostID:             src.HostID,
+			Trigger:            dep.Trigger,
+			Success:            false,
+			Error:              msg,
+			RollbackIncomplete: strings.Contains(msg, "回滚未完整") || strings.Contains(msg, "回滚失败"),
+		}
+		go e.onDeployEvent(ev)
+	}
 }
 
 // cancelComposeStack tears down a compose stack that went live (or

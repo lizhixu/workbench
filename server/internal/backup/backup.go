@@ -87,6 +87,55 @@ type Store struct {
 	policy    Policy
 	s3        S3Targets
 	rename    func(string, string) error // test seam for transaction failures
+	onEvent   func(BackupNotifyEvent)
+	queued    []BackupNotifyEvent // outcomes raised before SetOnEvent was wired
+}
+
+// maxQueuedEvents bounds the pre-wiring buffer. ApplyPending runs at boot,
+// before wireMessageCenterEvents installs the listener, so a restore outcome
+// would otherwise be dropped on the floor. The cap keeps a listener that is
+// never wired from growing the slice without limit.
+const maxQueuedEvents = 32
+
+// BackupNotifyEvent summarizes a scheduled backup or restore outcome.
+type BackupNotifyEvent struct {
+	Kind   string // "scheduled_ok" | "scheduled_failed" | "restore_ok" | "restore_failed"
+	Error  string
+	Detail string
+}
+
+// SetOnEvent registers a callback invoked asynchronously on scheduled backup
+// or restore completion/failure. Events raised before the callback was
+// registered (notably the boot-time restore transaction) are replayed here.
+func (s *Store) SetOnEvent(fn func(BackupNotifyEvent)) {
+	s.mu.Lock()
+	s.onEvent = fn
+	pending := s.queued
+	if fn != nil {
+		s.queued = nil
+	}
+	s.mu.Unlock()
+	if fn == nil {
+		return
+	}
+	for _, ev := range pending {
+		go fn(ev)
+	}
+}
+
+func (s *Store) emitEvent(ev BackupNotifyEvent) {
+	s.mu.Lock()
+	fn := s.onEvent
+	if fn == nil {
+		if len(s.queued) >= maxQueuedEvents {
+			s.queued = s.queued[1:]
+		}
+		s.queued = append(s.queued, ev)
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	go fn(ev)
 }
 
 // NewStore prepares the backup directory and reconciles the archive index with

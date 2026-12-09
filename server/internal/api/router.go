@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -186,6 +187,27 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 	// Auth login.
 	if authStore != nil {
 		ah := auth.NewHandlers(authStore)
+		if alertMon != nil {
+			ah.OnLoginBruteForce(func(username, clientIP string, attempts int) {
+				target := strings.TrimSpace(username)
+				if target == "" {
+					target = "(空用户名)"
+				}
+				alertMon.Emit(alert.EmitRequest{
+					Category:     alert.CategorySecurity,
+					EventType:    "security.login_failed",
+					RuleName:     "多次登录失败告警",
+					Severity:     alert.SeverityCritical,
+					ResourceType: "security",
+					ResourceID:   clientIP,
+					ResourceName: target + "@" + clientIP,
+					TargetRoute:  "/audit",
+					Message:      fmt.Sprintf("账号 %s 在来源 IP %s 10 分钟内连续登录失败 %d 次，疑似暴力破解", target, clientIP, attempts),
+					DedupKey:     "login-fail:" + strings.ToLower(target) + ":" + clientIP,
+					Cooldown:     15 * time.Minute,
+				})
+			})
+		}
 		v1.POST("/auth/login", h.loginWithAudit(ah.Login))
 	}
 
@@ -570,7 +592,55 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 
 	// Security scanning.
 	if scanStore != nil {
-		scan.NewHandlers(reg, scanStore, log).Register(authed, hostWrite.Group("", h.auditMutation()))
+		sh := scan.NewHandlers(reg, scanStore, log)
+		if alertMon != nil {
+			sh.SetOnScanComplete(func(job *scan.ScanJob) {
+				if job == nil || job.Status != "completed" || len(job.FindingsJSON) == 0 {
+					return
+				}
+				var findings []struct {
+					Severity string `json:"severity"`
+					Title    string `json:"title"`
+				}
+				if err := json.Unmarshal(job.FindingsJSON, &findings); err != nil {
+					return
+				}
+				critCount, highCount := 0, 0
+				for _, f := range findings {
+					switch strings.ToLower(strings.TrimSpace(f.Severity)) {
+					case "critical":
+						critCount++
+					case "high":
+						highCount++
+					}
+				}
+				if critCount+highCount == 0 {
+					return
+				}
+				sev := alert.SeverityWarning
+				if critCount > 0 {
+					sev = alert.SeverityCritical
+				}
+				hostLabel := job.Hostname
+				if hostLabel == "" {
+					hostLabel = job.HostID
+				}
+				alertMon.Emit(alert.EmitRequest{
+					Category:     alert.CategorySecurity,
+					EventType:    "security.scan_high_risk",
+					RuleName:     "安全扫描高危发现",
+					Severity:     sev,
+					HostID:       job.HostID,
+					Hostname:     hostLabel,
+					ResourceType: "scan",
+					ResourceID:   job.ID,
+					ResourceName: hostLabel,
+					TargetRoute:  "/hosts/" + job.HostID + "?tab=vulnerabilities",
+					Message:      fmt.Sprintf("主机 %s 完成 %s 安全扫描，检出 %d 个严重、%d 个高危风险项", hostLabel, job.Type, critCount, highCount),
+				})
+			})
+		}
+		sh.Register(authed, hostWrite.Group("", h.auditMutation()))
 	}
 
 	// Sessions (audit / recordings). Removing a recording destroys audit
@@ -615,9 +685,13 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 		uh.Register(authed.Group("", h.auditMutation()))
 	}
 
-	// Alerts (rules + events + webhook). Mutations are audited.
+	// Alerts (rules + events + webhook). Reads are open to every logged-in
+	// role; mutations need at least operator. Both groups are audited.
 	if alertStore != nil {
-		alert.NewHandlers(alertStore).Register(authed.Group("", h.auditMutation()))
+		alert.NewHandlers(alertStore).Register(
+			authed.Group("", h.auditMutation()),
+			hostWrite.Group("", h.auditMutation()),
+		)
 	}
 
 	// Credential vault (admin-only).
@@ -1321,6 +1395,27 @@ func (h *handlers) execCommand(c *gin.Context) {
 			h.recordAudit(c, "exec", "host", hostID,
 				"命令被策略拦截: "+body.Command+" ("+res.Reason+")",
 				audit.RiskHigh, audit.ResultBlocked)
+			if h.alertMon != nil {
+				hostLabel := hostID
+				if ag := h.reg.GetAgent(hostID); ag != nil && ag.Hostname != "" {
+					hostLabel = ag.Hostname
+				}
+				h.alertMon.Emit(alert.EmitRequest{
+					Category:     alert.CategorySecurity,
+					EventType:    "security.command_blocked",
+					RuleName:     "高危命令拦截",
+					Severity:     alert.SeverityWarning,
+					HostID:       hostID,
+					Hostname:     hostLabel,
+					ResourceType: "audit",
+					ResourceID:   hostID,
+					ResourceName: hostLabel,
+					TargetRoute:  "/audit",
+					Message:      fmt.Sprintf("用户 %s 在主机 %s 上执行的命令被策略拦截：%s（%s）", username, hostLabel, truncateCmd(body.Command, 80), res.Reason),
+					DedupKey:     commandBlockDedupKey(username, hostID, body.Command),
+					Cooldown:     commandBlockCooldown,
+				})
+			}
 			c.JSON(http.StatusForbidden, gin.H{"error": res.Reason, "risk_level": res.RiskLevel, "matched_pattern": res.MatchedPattern})
 			return
 		}
@@ -1476,6 +1571,21 @@ func (h *handlers) batchExec(c *gin.Context) {
 			h.recordAudit(c, "batch_exec", "host", strings.Join(body.HostIDs, ","),
 				fmt.Sprintf("批量命令被策略拦截 (%d 台主机): %s", len(body.HostIDs), body.Command),
 				audit.RiskHigh, audit.ResultBlocked)
+			if h.alertMon != nil {
+				h.alertMon.Emit(alert.EmitRequest{
+					Category:     alert.CategorySecurity,
+					EventType:    "security.command_blocked",
+					RuleName:     "高危命令拦截",
+					Severity:     alert.SeverityWarning,
+					ResourceType: "audit",
+					ResourceID:   strings.Join(body.HostIDs, ","),
+					ResourceName: fmt.Sprintf("批量 %d 台主机", len(body.HostIDs)),
+					TargetRoute:  "/audit",
+					Message:      fmt.Sprintf("用户 %s 批量执行（%d 台主机）的命令被策略拦截：%s（%s）", username, len(body.HostIDs), truncateCmd(body.Command, 80), res.Reason),
+					DedupKey:     commandBlockDedupKey(username, "batch", body.Command),
+					Cooldown:     commandBlockCooldown,
+				})
+			}
 			c.JSON(http.StatusForbidden, gin.H{"error": res.Reason, "risk_level": res.RiskLevel, "matched_pattern": res.MatchedPattern})
 			return
 		}
@@ -2824,6 +2934,7 @@ func deriveAllMutationRules() []mutationRule {
 		{http.MethodDelete, "/api/v1/alerts/events", "alert_events_clear", "alert", "", audit.RiskHigh, "清空告警记录"},
 		{http.MethodPut, "/api/v1/alerts/webhook", "alert_webhook_update", "alert", "", "", "更新告警 Webhook 通知"},
 		{http.MethodPost, "/api/v1/alerts/webhook/test", "alert_webhook_test", "alert", "", audit.RiskLow, "测试告警 Webhook 通知"},
+		{http.MethodPut, "/api/v1/alerts/scenarios", "alert_scenarios_update", "alert", "", "", "更新消息订阅设置"},
 		// AI assistant config: model/endpoint credentials.
 		{http.MethodPut, "/api/v1/ai/config", "ai_config_update", "system", "", "", "更新 AI 模型配置"},
 		{http.MethodPost, "/api/v1/ai/config/key", "ai_config_key_reveal", "system", "", audit.RiskHigh, "查看 AI API Key 明文"},
@@ -3714,4 +3825,25 @@ func (h *handlers) upgradeAgentsBatch(c *gin.Context) {
 		"count":   len(dispatched),
 		"hosts":   dispatched,
 	})
+}
+
+func truncateCmd(s string, maxRunes int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= maxRunes {
+		return string(r)
+	}
+	return string(r[:maxRunes]) + "..."
+}
+
+// commandBlockCooldown collapses repeated blocks of the same command by the
+// same user into a single notification window. Without it a retry loop or a
+// batch push against many hosts floods the message centre and the webhook;
+// the audit trail still records every single block.
+const commandBlockCooldown = 10 * time.Minute
+
+// commandBlockDedupKey identifies one (user, scope, command) triple. The
+// command is hashed so an arbitrarily long command cannot bloat the key.
+func commandBlockDedupKey(username, scope, command string) string {
+	sum := sha256.Sum256([]byte(command))
+	return "cmd-block:" + username + ":" + scope + ":" + hex.EncodeToString(sum[:8])
 }

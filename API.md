@@ -64,18 +64,25 @@
 
 ## 监控与告警
 
+> 角色口径：本节**读取**（GET 规则 / 事件 / Webhook / 场景订阅）所有登录角色可用；**所有写操作**（规则增删改、事件确认/删除/清空、Webhook 配置与测试、场景订阅更新）限 admin + operator。
+
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/hosts/:id/metrics?metric=&from=&to=&live=` | 监控指标 |
 | GET | `/hosts/:id/metrics/history` | 监控历史 |
-| GET/POST | `/alerts/rules` | 告警规则列表 / 创建 |
-| PUT/DELETE | `/alerts/rules/:id` | 告警规则修改 / 删除 |
-| GET | `/alerts/events` | 告警事件列表 |
-| POST | `/alerts/events/:id/ack` | 确认单条告警事件 |
-| POST | `/alerts/events/ack-all` | 全部确认 |
-| DELETE | `/alerts/events/:id` | 删除告警事件 |
-| GET/PUT | `/alerts/webhook` | 告警 Webhook 配置 |
-| POST | `/alerts/webhook/test` | 测试告警 Webhook |
+| GET | `/alerts/rules` | 告警规则列表 |
+| POST | `/alerts/rules` | 创建告警规则（`type` 支持 `offline`/`online`/`cpu_high`/`mem_high`/`disk_high`/`anomaly`/`probe_latency_high`/`probe_loss_high`）；admin + operator |
+| PUT/DELETE | `/alerts/rules/:id` | 告警规则修改 / 删除；admin + operator |
+| GET | `/alerts/events` | 消息事件列表（支持可选 `?category=&severity=&status=` 过滤；事件含 `category`/`event_type`/`resource_type`/`resource_id`/`resource_name`/`target_route`） |
+| POST | `/alerts/events/:id/ack` | 确认单条告警事件；admin + operator |
+| POST | `/alerts/events/ack-all` | 全部确认；admin + operator |
+| DELETE | `/alerts/events/:id` | 删除告警事件；admin + operator |
+| DELETE | `/alerts/events` | 清空告警事件（`?resolved_only=true`）；admin + operator |
+| GET | `/alerts/webhook` | 告警 Webhook 配置 |
+| PUT | `/alerts/webhook` | 更新告警 Webhook 配置（`min_severity` 只接受 `""`/`info`/`warning`/`critical`，非法值 400）；admin + operator |
+| POST | `/alerts/webhook/test` | 测试告警 Webhook；admin + operator |
+| GET | `/alerts/scenarios` | 获取 7 大业务域通知场景订阅 |
+| PUT | `/alerts/scenarios` | 更新通知场景订阅（`{scenarios: {[key]: {in_app, webhook}}}`，记入审计）；admin + operator |
 
 ## 安全扫描
 

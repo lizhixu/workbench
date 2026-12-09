@@ -91,7 +91,14 @@ type Engine struct {
 	store *Store
 	log   *slog.Logger
 	// appVols executes kind=app_volume jobs; nil until wired in main.
-	appVols AppVolumeHost
+	appVols     AppVolumeHost
+	onJobResult func(job *Job, err error)
+}
+
+// SetOnJobResult registers a callback invoked asynchronously when a scheduled
+// snapshot job finishes.
+func (e *Engine) SetOnJobResult(fn func(job *Job, err error)) {
+	e.onJobResult = fn
 }
 
 // NewEngine creates the backup execution engine.

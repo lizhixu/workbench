@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newTestStore(t *testing.T) (*Store, string) {
@@ -420,4 +421,23 @@ func buildArchive(t *testing.T, entries map[string]string) []byte {
 		t.Fatalf("close gzip: %v", err)
 	}
 	return buf.Bytes()
+}
+
+func TestQueuedEventReplayedOnSetOnEvent(t *testing.T) {
+	s, _ := newTestStore(t)
+	s.emitEvent(BackupNotifyEvent{Kind: "restore_ok", Detail: "early-boot"})
+
+	got := make(chan BackupNotifyEvent, 1)
+	s.SetOnEvent(func(ev BackupNotifyEvent) {
+		got <- ev
+	})
+
+	select {
+	case ev := <-got:
+		if ev.Kind != "restore_ok" || ev.Detail != "early-boot" {
+			t.Fatalf("unexpected replayed event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected queued backup event to replay on SetOnEvent")
+	}
 }

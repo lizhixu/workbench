@@ -1,7 +1,16 @@
 import { http, unwrap } from './http'
 
-export type RuleType = 'offline' | 'online' | 'cpu_high' | 'mem_high' | 'disk_high' | 'anomaly'
+export type RuleType =
+  | 'offline'
+  | 'online'
+  | 'cpu_high'
+  | 'mem_high'
+  | 'disk_high'
+  | 'anomaly'
+  | 'probe_latency_high'
+  | 'probe_loss_high'
 export type Severity = 'info' | 'warning' | 'critical'
+export type EventCategory = 'host' | 'app' | 'cert' | 'security' | 'network' | 'backup' | 'system'
 
 export interface AlertRule {
   id: string
@@ -19,12 +28,18 @@ export interface AlertRule {
 
 export interface AlertEvent {
   id: string
+  category?: EventCategory
+  event_type?: string
   rule_id: string
   rule_name: string
   severity: Severity
   host_id: string
   hostname: string
   cert_id?: string
+  resource_type?: string
+  resource_id?: string
+  resource_name?: string
+  target_route?: string
   message: string
   fired_at: string
   resolved: boolean
@@ -36,6 +51,24 @@ export interface WebhookConfig {
   url: string
   secret: string
   enabled: boolean
+  min_severity?: Severity | ''
+}
+
+export interface ScenarioPref {
+  in_app: boolean
+  webhook: boolean
+}
+
+export interface ScenarioItem {
+  key: string
+  category: EventCategory
+  name: string
+  description: string
+  default_severity: Severity
+  default_in_app: boolean
+  default_webhook: boolean
+  in_app: boolean
+  webhook: boolean
 }
 
 export function listRules() {
@@ -94,4 +127,12 @@ export interface WebhookTestResult {
 
 export function testWebhook(config?: Partial<WebhookConfig>) {
   return unwrap<WebhookTestResult>(http.post('/alerts/webhook/test', config || {}))
+}
+
+export function listScenarios() {
+  return unwrap<{ data: ScenarioItem[] }>(http.get('/alerts/scenarios')).then((r) => r.data)
+}
+
+export function updateScenarios(scenarios: Record<string, ScenarioPref>) {
+  return unwrap<{ ok: boolean; data: ScenarioItem[] }>(http.put('/alerts/scenarios', { scenarios }))
 }

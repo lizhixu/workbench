@@ -90,6 +90,7 @@ func (s *Store) runDue(now time.Time) {
 	s.recordSchedule(nil)
 	if _, err := s.StartBackup("system", "定时控制端备份", p.TargetID, true); err != nil {
 		s.recordSchedule(err)
+		s.emitEvent(BackupNotifyEvent{Kind: "scheduled_failed", Error: err.Error()})
 	}
 }
 

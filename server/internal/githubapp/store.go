@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -69,6 +70,23 @@ func clonePerms(src map[string]string) map[string]string {
 	return dst
 }
 
+// DegradedRepo is a private repository that lost GitHub App coverage when the
+// installation was uninstalled or the repository was removed from it. Only
+// private repositories are recorded: public ones still clone anonymously, so
+// prompting about them would be noise. Applications whose repo_url matches an
+// entry show a reinstall/credential prompt, and the entry disappears as soon
+// as a sync or installation_repositories event reports coverage again.
+type DegradedRepo struct {
+	FullName  string    `json:"full_name"`
+	Reason    string    `json:"reason"` // installation_removed | repository_removed
+	RemovedAt time.Time `json:"removed_at"`
+}
+
+const (
+	DegradeReasonInstallationRemoved = "installation_removed"
+	DegradeReasonRepositoryRemoved   = "repository_removed"
+)
+
 // Config is the GitHub App identity. PrivateKeyPEM and WebhookSecret are
 // secrets: they are persisted (0600, same precedent as git_provider.json)
 // but never leave the server through any API response.
@@ -84,6 +102,7 @@ type Config struct {
 type fileState struct {
 	Config        *Config        `json:"config,omitempty"`
 	Installations []Installation `json:"installations,omitempty"`
+	DegradedRepos []DegradedRepo `json:"degraded_repos,omitempty"`
 }
 
 // Store persists the GitHub App configuration and installation cache under
@@ -97,6 +116,7 @@ type Store struct {
 	log           *slog.Logger
 	config        *Config
 	installations []Installation
+	degraded      []DegradedRepo
 }
 
 func NewStore(dataDir string, log *slog.Logger) (*Store, error) {
@@ -126,6 +146,7 @@ func (s *Store) load() error {
 	}
 	s.config = state.Config
 	s.installations = state.Installations
+	s.degraded = state.DegradedRepos
 	return nil
 }
 
@@ -133,7 +154,7 @@ func (s *Store) saveLocked() error {
 	if err := os.MkdirAll(s.dir, 0755); err != nil {
 		return err
 	}
-	state := fileState{Config: s.config, Installations: s.installations}
+	state := fileState{Config: s.config, Installations: s.installations, DegradedRepos: s.degraded}
 	b, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err
@@ -185,6 +206,7 @@ func (s *Store) Clear() error {
 	defer s.mu.Unlock()
 	s.config = nil
 	s.installations = nil
+	s.degraded = nil
 	return s.saveLocked()
 }
 
@@ -200,11 +222,14 @@ func (s *Store) Installations() []Installation {
 	return out
 }
 
-// SetInstallations replaces the cached installation list.
+// SetInstallations replaces the cached installation list. A full sync is
+// authoritative about current coverage, so degradation entries whose repo is
+// covered again (the App was reinstalled or the repo re-added) are dropped.
 func (s *Store) SetInstallations(list []Installation) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.installations = list
+	s.pruneCoveredDegradedLocked()
 	return s.saveLocked()
 }
 
@@ -289,6 +314,9 @@ func (s *Store) PatchInstallationRepos(base Installation, add []InstallationRepo
 		if !replaced {
 			repos = append(repos, r)
 		}
+		// A repository re-added to the installation regains coverage: drop
+		// the degradation prompt recorded when it was removed.
+		s.clearDegradedLocked(name)
 	}
 	if len(remove) > 0 {
 		drop := make(map[string]struct{}, len(remove))
@@ -310,6 +338,29 @@ func (s *Store) PatchInstallationRepos(base Installation, add []InstallationRepo
 	return s.saveLocked()
 }
 
+// RemoveInstallationAndMarkDegraded drops one installation record and records
+// its private repositories as degraded in the same persisted update, so an
+// uninstall either lands completely (record gone, related-app prompt visible)
+// or not at all — a 5xx then lets GitHub redeliver the event.
+func (s *Store) RemoveInstallationAndMarkDegraded(id int64, reason string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := -1
+	for i := range s.installations {
+		if s.installations[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil
+	}
+	removed := s.installations[idx]
+	s.installations = append(s.installations[:idx], s.installations[idx+1:]...)
+	s.markDegradedLocked(removed.Repos, reason)
+	return s.saveLocked()
+}
+
 // RemoveInstallation drops one installation record.
 func (s *Store) RemoveInstallation(id int64) error {
 	s.mu.Lock()
@@ -322,6 +373,107 @@ func (s *Store) RemoveInstallation(id int64) error {
 	}
 	s.installations = kept
 	return s.saveLocked()
+}
+
+// MarkReposDegraded records private repositories that were removed from an
+// installation (installation_repositories "removed"): the affected
+// applications lose their App credential and push auto-deploy until coverage
+// returns. Repos still covered by another installation are skipped, and
+// nothing is written when there is nothing to record.
+func (s *Store) MarkReposDegraded(repos []InstallationRepo, reason string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.markDegradedLocked(repos, reason) {
+		return nil
+	}
+	return s.saveLocked()
+}
+
+// DegradedRepos returns a copy of the degradation list, sorted by name so the
+// API response is stable.
+func (s *Store) DegradedRepos() []DegradedRepo {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]DegradedRepo, len(s.degraded))
+	copy(out, s.degraded)
+	sort.Slice(out, func(i, j int) bool { return out[i].FullName < out[j].FullName })
+	return out
+}
+
+// coveredLocked reports whether an active installation's cached repo list
+// still covers the repository.
+func (s *Store) coveredLocked(name string) bool {
+	for _, inst := range s.installations {
+		if inst.Suspended {
+			continue
+		}
+		for _, r := range inst.Repos {
+			if strings.EqualFold(r.FullName, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// markDegradedLocked upserts degradation entries for private repos that are
+// no longer covered. Returns whether the list changed.
+func (s *Store) markDegradedLocked(repos []InstallationRepo, reason string) bool {
+	changed := false
+	for _, r := range repos {
+		name := strings.ToLower(strings.TrimSpace(r.FullName))
+		if name == "" || !r.Private || s.coveredLocked(name) {
+			continue
+		}
+		entry := DegradedRepo{FullName: name, Reason: reason, RemovedAt: time.Now()}
+		replaced := false
+		for i := range s.degraded {
+			if strings.EqualFold(s.degraded[i].FullName, name) {
+				s.degraded[i] = entry
+				replaced = true
+				changed = true
+				break
+			}
+		}
+		if !replaced {
+			s.degraded = append(s.degraded, entry)
+			changed = true
+		}
+	}
+	return changed
+}
+
+// clearDegradedLocked drops the entry for one repository.
+func (s *Store) clearDegradedLocked(name string) {
+	kept := s.degraded[:0]
+	for _, d := range s.degraded {
+		if !strings.EqualFold(d.FullName, name) {
+			kept = append(kept, d)
+		}
+	}
+	if len(kept) == 0 {
+		s.degraded = nil
+		return
+	}
+	s.degraded = kept
+}
+
+// pruneCoveredDegradedLocked drops entries whose repo is covered again.
+func (s *Store) pruneCoveredDegradedLocked() {
+	if len(s.degraded) == 0 {
+		return
+	}
+	kept := make([]DegradedRepo, 0, len(s.degraded))
+	for _, d := range s.degraded {
+		if !s.coveredLocked(d.FullName) {
+			kept = append(kept, d)
+		}
+	}
+	if len(kept) == 0 {
+		s.degraded = nil
+		return
+	}
+	s.degraded = kept
 }
 
 // FindInstallationForRepo returns the installation whose cached repo list

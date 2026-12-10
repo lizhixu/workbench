@@ -3270,6 +3270,23 @@ const appManagedByGitHubApp = computed(() => {
     (inst) => !inst.suspended && (inst.repos || []).some((r) => r.full_name.toLowerCase() === norm),
   )
 })
+// GitHub App 授权降级判定：Git 来源、未配置自带 Vault 凭据，且仓库在卸载 /
+// 移出授权的 webhook 里被记为失去覆盖。此时私有仓库无法再匿名拉取、推送
+// 自动部署也已停止，详情页给出重新安装或改配凭据的入口。
+const degradedGitHubRepo = computed(() => {
+  const cur = app.value
+  if (!cur || cur.source_type !== 'git' || cur.auth_vault_id) return null
+  const st = githubAppStatus.value
+  if (!st?.configured) return null
+  const norm = normalizeRepoUrl(cur.repo_url || '')
+  if (!norm) return null
+  return (st.degraded_repos || []).find((r) => (r.full_name || '').toLowerCase() === norm) || null
+})
+const degradedGitHubReason = computed(() =>
+  degradedGitHubRepo.value?.reason === 'repository_removed'
+    ? '该仓库已从 GitHub App 的安装授权中移除'
+    : 'GitHub App 安装已被卸载',
+)
 async function loadGitHubAppStatus() {
   try {
     githubAppStatus.value = await getGitHubAppStatus()
@@ -3898,6 +3915,21 @@ onUnmounted(() => {
             </NAlert>
 
             <template v-if="app.source_type === 'git'">
+              <NAlert v-if="degradedGitHubRepo" type="warning" style="margin-top: 14px" :show-icon="true">
+                <template #header>GitHub App 授权已失效</template>
+                <div>
+                  {{ degradedGitHubReason }}，<code>{{ degradedGitHubRepo.full_name }}</code> 不再被 App 覆盖：
+                  私有仓库的代码拉取与推送自动部署均已失效。请重新安装 App 并勾选该仓库，或为该应用配置 Git 访问凭据。
+                </div>
+                <NSpace style="margin-top: 8px" :size="8">
+                  <NButton size="tiny" type="primary" @click="router.push('/settings?s=git')">
+                    前往代码源集成
+                  </NButton>
+                  <NButton v-if="canWrite" size="tiny" secondary @click="showEdit = true">
+                    编辑应用配置
+                  </NButton>
+                </NSpace>
+              </NAlert>
               <NAlert v-if="app.auto_deploy && appManagedByGitHubApp" type="success" style="margin-top: 14px" :show-icon="true">
                 <template #header>自动部署已生效（GitHub App 托管）</template>
                 <div>

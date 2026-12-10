@@ -284,7 +284,7 @@ Body `{domains: [{domain, cert_id?, https?, force_https?}], mode: local|gateway,
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/github-app/status` | App 配置与安装概览（`configured` / `app_id` / `slug` / `webhook_url` / `installations`（含 `permissions`） / `actions_permissions_required`） |
+| GET | `/github-app/status` | App 配置与安装概览（`configured` / `app_id` / `slug` / `webhook_url` / `installations`（含 `permissions`） / `degraded_repos`（失去 App 覆盖的私有仓库：`full_name` / `reason` = `installation_removed` \| `repository_removed` / `removed_at`，供应用详情与代码源集成页提示重新安装或配置凭据） / `actions_permissions_required`） |
 | GET | `/github-app/installations/repos` | 全部未暂停安装的仓库清单（App 令牌取数，按最新推送倒序，包含 `installation_id` / `account` / `account_type` / `full_name` / `private` / `description` / `default_branch` / `language` / `pushed_at`） |
 | GET | `/github-app/repos/:owner/:repo/branches` | 仓库分支（App 令牌取数；不在安装范围 404） |
 | POST | `/github-app/manifest` | 生成 Manifest（`name` 可空 → 自动生成唯一名；`state` 内存 15 分钟过期；申请 `contents:write`、`metadata:read`、`workflows:write`、`secrets:write`） |

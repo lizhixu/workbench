@@ -22,12 +22,21 @@ export interface GitHubAppInstallation {
   updated_at: string
 }
 
+// 失去 GitHub App 覆盖的私有仓库（安装被卸载或仓库被移出授权范围）。
+// 应用详情据此提示重新安装或改配 Git 访问凭据。
+export interface GitHubAppDegradedRepo {
+  full_name: string
+  reason: 'installation_removed' | 'repository_removed'
+  removed_at: string
+}
+
 export interface GitHubAppStatus {
   configured: boolean
   app_id?: number
   slug?: string
   webhook_url: string
   installations: GitHubAppInstallation[]
+  degraded_repos?: GitHubAppDegradedRepo[]
   actions_permissions_required?: string[]
 }
 

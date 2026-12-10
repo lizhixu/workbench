@@ -310,6 +310,18 @@ onMounted(() => {
             <NAlert v-else type="info" :show-icon="true" style="margin-top: 4px">
               App 已创建但尚未安装。点击下方「安装到账号或组织」选好仓库范围并授权，回到面板点击「同步安装」即可。
             </NAlert>
+            <NAlert v-if="(appStatus.degraded_repos || []).length" type="warning" :show-icon="true" style="margin-top: 10px">
+              <template #header>部分私有仓库已失去 GitHub App 授权</template>
+              <div>
+                以下仓库在安装卸载或授权范围调整后不再被 App 覆盖，相关应用的代码拉取与推送自动部署均已失效：
+              </div>
+              <NSpace :size="6" style="margin-top: 6px">
+                <code v-for="r in appStatus.degraded_repos" :key="r.full_name" class="degraded-repo">{{ r.full_name }}</code>
+              </NSpace>
+              <div style="margin-top: 8px">
+                请到 GitHub 安装页重新勾选这些仓库，再点「同步安装」消除提示；或为受影响的应用配置 Git 访问凭据（Vault）。
+              </div>
+            </NAlert>
           </NSpace>
         </div>
         <NSpace>
@@ -406,5 +418,14 @@ onMounted(() => {
   border-radius: 8px;
   padding: 14px 16px;
   background: var(--bg-card-subtle);
+}
+
+.degraded-repo {
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background-color: rgba(127, 127, 127, 0.08);
+  border: 1px solid rgba(127, 127, 127, 0.16);
 }
 </style>

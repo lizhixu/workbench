@@ -83,6 +83,7 @@ func (h *Handlers) status(c *gin.Context) {
 		"configured":                   ok,
 		"webhook_url":                  h.webhookURL(c),
 		"installations":                h.store.Installations(),
+		"degraded_repos":               h.store.DegradedRepos(),
 		"actions_permissions_required": ActionsRequiredPermissions,
 	}
 	if ok {
@@ -530,9 +531,11 @@ func (h *Handlers) webhookInstallation(c *gin.Context, body []byte) {
 	}
 	switch payload.Action {
 	case "deleted":
-		if err := h.store.RemoveInstallation(inst.ID); err != nil {
-			// Return 5xx so GitHub redelivers; silently dropping the
-			// uninstall would leave stale coverage behind.
+		// Removing the installation and recording its private repos as
+		// degraded is one persisted update: a 5xx then makes GitHub redeliver
+		// the whole event instead of leaving apps silently without a
+		// credential.
+		if err := h.store.RemoveInstallationAndMarkDegraded(inst.ID, DegradeReasonInstallationRemoved); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "删除安装记录失败: " + err.Error()})
 			return
 		}
@@ -546,6 +549,15 @@ func (h *Handlers) webhookInstallation(c *gin.Context, body []byte) {
 		if err := h.store.PatchInstallationRepos(rec, webhookRepos(payload.RepositoriesAdded), webhookRepoNames(payload.RepositoriesRemoved)); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "保存仓库清单失败: " + err.Error()})
 			return
+		}
+		if payload.Action == "removed" {
+			// The applications behind removed private repos lose their App
+			// credential and push auto-deploy; record them so the panel can
+			// prompt for reinstall or a Vault credential.
+			if err := h.store.MarkReposDegraded(webhookRepos(payload.RepositoriesRemoved), DegradeReasonRepositoryRemoved); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "记录仓库降级状态失败: " + err.Error()})
+				return
+			}
 		}
 	case "suspend", "unsuspend", "created", "new_permissions_accepted":
 		rec.Suspended = payload.Action == "suspend"

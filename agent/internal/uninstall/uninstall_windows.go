@@ -3,10 +3,12 @@
 package uninstall
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const (
@@ -32,14 +34,14 @@ const (
 func (e *Executor) removeService(self string, removeData bool) bool {
 	e.runCmd("schtasks", "/Delete", "/TN", "WatchmanAgent", "/F")
 	e.runCmd("powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-		`Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*watchman-agent-watchdog*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`)
+		`Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*watchman-agent-watchdog*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`)
 	// Best-effort fallback for a manually registered service, if any.
 	// No "sc.exe stop": that would kill this process mid-uninstall.
 	e.runCmd("sc.exe", "delete", "watchman-agent")
 
 	// Schedule self + watchdog + data dir deletion after exit: a running image
 	// cannot be removed on Windows. The detached child cmd survives our exit.
-	removeDirInBatch := removeData && safeDataDir(e.stateDir) && !containsServerData(e.stateDir)
+	removeDirInBatch := removeData && runtimeDataDirAllowed(e.stateDir) && !containsServerData(e.stateDir)
 	if self == "" && !removeDirInBatch {
 		return false
 	}
@@ -74,13 +76,18 @@ func (e *Executor) startDetached(batch string) error {
 }
 
 func (e *Executor) startBatch(batch string, flags uint32) error {
-	cmd := exec.Command("cmd.exe", "/C", batch)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: flags}
+	cmd := exec.Command("cmd.exe")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: flags,
+		CmdLine:       `cmd.exe /S /C "` + batch + `"`,
+	}
 	return cmd.Start()
 }
 
 func (e *Executor) runCmd(name string, args ...string) {
-	cmd := exec.Command(name, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		e.log.Warn("uninstall: command failed", "cmd", name+" "+strings.Join(args, " "), "err", err, "out", strings.TrimSpace(string(out)))
 	}

@@ -287,3 +287,22 @@ func TestAllowlistRestrictsInterfaces(t *testing.T) {
 		t.Fatal("loopback must stay excluded even with an allowlist")
 	}
 }
+
+// TestBlankAllowlistUsesDefaultRoute: strings.Split("", ",") used to yield
+// []string{""}, which produced an empty allow map and skipped the
+// default-route lookup entirely (falling back to every non-loopback NIC).
+// Blank entries must be ignored and the default-route selection applied.
+func TestBlankAllowlistUsesDefaultRoute(t *testing.T) {
+	orig := defaultRouteIfacesFunc
+	defaultRouteIfacesFunc = func() map[string]bool { return map[string]bool{"eth0": true} }
+	t.Cleanup(func() { defaultRouteIfacesFunc = orig })
+
+	dir := t.TempDir()
+	tr := newTrafficTracker(filepath.Join(dir, "state.json"), 1, []string{"", "  "})
+	if !tr.ifaceAllowed("eth0") {
+		t.Fatal("default-route interface must be allowed when the allowlist is blank")
+	}
+	if tr.ifaceAllowed("docker0") {
+		t.Fatal("blank allowlist must not fall back to all non-loopback interfaces")
+	}
+}

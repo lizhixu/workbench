@@ -3,11 +3,13 @@
 package uninstall
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // Well-known install paths from the official Linux installer.
@@ -67,7 +69,9 @@ func (e *Executor) removeService(self string, _ bool) bool {
 }
 
 func (e *Executor) runCmd(name string, args ...string) {
-	cmd := exec.Command(name, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		e.log.Warn("uninstall: command failed", "cmd", name+" "+strings.Join(args, " "), "err", err, "out", strings.TrimSpace(string(out)))
 	}

@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -213,19 +214,23 @@ func (m *Manager) scanWindows(req *agentpb.ScanRequest) []Finding {
 	m.sendProgress(req.GetScanId(), 0.6, false, nil, "")
 
 	// Check Windows Defender
-	defenderStatus := runPowerShell(5*time.Second, "Get-MpComputerStatus -ErrorAction SilentlyContinue | Select-Object -ExpandProperty AMRunningMode")
+	defenderStatus := runPowerShell(5*time.Second, windowsDefenderScript)
 	if f := parseWindowsDefenderFinding(defenderStatus); f != nil {
 		findings = append(findings, *f)
 	}
 
 	// Check for recent failed logins (Event Log)
-	failedLogins := runPowerShell(8*time.Second, "@(Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625} -MaxEvents 20 -ErrorAction SilentlyContinue).Count")
+	failedLogins := runPowerShell(12*time.Second, windowsFailedLoginScript)
 	if f := parseWindowsFailedLoginFinding(failedLogins); f != nil {
 		findings = append(findings, *f)
 	}
 
 	return findings
 }
+
+const windowsDefenderScript = `Get-MpComputerStatus -ErrorAction SilentlyContinue | Select-Object AMRunningMode,RealTimeProtectionEnabled,AntivirusEnabled | ConvertTo-Json -Compress`
+
+const windowsFailedLoginScript = `@(Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625;StartTime=(Get-Date).AddHours(-24)} -MaxEvents 20 -ErrorAction SilentlyContinue).Count`
 
 func parseWindowsFirewallFindings(out string) []Finding {
 	var findings []Finding
@@ -254,6 +259,28 @@ func parseWindowsRDPFinding(out string) *Finding {
 }
 
 func parseWindowsDefenderFinding(out string) *Finding {
+	trimmed := strings.TrimSpace(out)
+	if strings.HasPrefix(trimmed, "{") {
+		var st struct {
+			AMRunningMode             string `json:"AMRunningMode"`
+			RealTimeProtectionEnabled *bool  `json:"RealTimeProtectionEnabled"`
+			AntivirusEnabled          *bool  `json:"AntivirusEnabled"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &st); err == nil {
+			if (st.RealTimeProtectionEnabled != nil && !*st.RealTimeProtectionEnabled) ||
+				(st.AntivirusEnabled != nil && !*st.AntivirusEnabled) ||
+				containsAny(st.AMRunningMode, "not running", "disabled") {
+				return &Finding{
+					Category:   "antivirus",
+					Severity:   "medium",
+					Title:      "Windows Defender 未运行",
+					Detail:     "Windows Defender 防病毒未运行或已禁用。",
+					Suggestion: "启用 Windows Defender: powershell -Command Set-MpPreference -DisableRealtimeMonitoring $false",
+				}
+			}
+			return nil
+		}
+	}
 	if containsAny(out, "not running", "disabled") {
 		return &Finding{
 			Category:   "antivirus",

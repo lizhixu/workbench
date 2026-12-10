@@ -245,6 +245,33 @@ func TestCancelUnknownExecIsNoop(t *testing.T) {
 	}
 }
 
+// TestStartFailureReportsResult: a missing shell must be reported as a clean
+// ExecResult instead of panicking or hanging the manager.
+func TestStartFailureReportsResult(t *testing.T) {
+	sender := &captureSender{ch: make(chan *agentpb.ExecResult, 1)}
+	m := NewManager(slog.Default())
+	m.SetSender(sender)
+
+	m.run(&agentpb.ExecRequest{
+		ExecId:     "test-start-fail",
+		Shell:      "watchman-shell-does-not-exist-xyz",
+		Command:    "echo hi",
+		TimeoutSec: 5,
+	}, &runningExec{})
+
+	select {
+	case res := <-sender.ch:
+		if res.GetExitCode() != -1 {
+			t.Errorf("exit code = %d, want -1", res.GetExitCode())
+		}
+		if res.GetError() == "" {
+			t.Error("start failure must report an error")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("no result was sent for a start failure")
+	}
+}
+
 func TestBuildShellCommand(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -305,5 +332,27 @@ func TestBuildShellCommand(t *testing.T) {
 				t.Fatalf("args = %#v, want %#v", gotArgs, tc.wantArgs)
 			}
 		})
+	}
+}
+
+// TestShellDetectionCrossOS guards Windows path detection on non-Windows CI:
+// the basename must split on both separators, not on the host OS's separator.
+func TestShellDetectionCrossOS(t *testing.T) {
+	for _, shell := range []string{
+		`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`,
+		`C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe`,
+		`C:\Program Files\PowerShell\7\pwsh.exe`,
+	} {
+		if !isPowerShell(shell) {
+			t.Errorf("isPowerShell(%q) = false, want true", shell)
+		}
+	}
+	for _, shell := range []string{`C:\Windows\System32\cmd.exe`, `C:/Windows/System32/cmd.exe`, "cmd"} {
+		if !isCmdShell(shell) {
+			t.Errorf("isCmdShell(%q) = false, want true", shell)
+		}
+	}
+	if isPowerShell(`/usr/bin/bash`) || isCmdShell(`/usr/bin/bash`) {
+		t.Error("POSIX shell misdetected as Windows shell")
 	}
 }

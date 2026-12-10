@@ -96,7 +96,11 @@ func main() {
 	d.SetFileManager(files.NewManager(log))
 	d.SetExecManager(exec.NewManager(log))
 	mm := metrics.NewManager(log)
-	mm.SetStateFile(*state, *trafficResetDay, strings.Split(*trafficIfaces, ","))
+	var ifaceAllowlist []string
+	if v := strings.TrimSpace(*trafficIfaces); v != "" {
+		ifaceAllowlist = strings.Split(v, ",")
+	}
+	mm.SetStateFile(*state, *trafficResetDay, ifaceAllowlist)
 	d.SetMetricsManager(mm)
 	d.SetSysInfoManager(sysinfo.NewManager(log))
 	d.SetDockerManager(docker.NewManager(log))

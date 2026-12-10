@@ -24,16 +24,17 @@ func stubSideEffects(t *testing.T) *sideEffects {
 	t.Helper()
 	s := &sideEffects{}
 	fakeExe := filepath.Join(t.TempDir(), "watchman-agent-fake")
-	oldSvc, oldBin, oldExe, oldExit, oldGrace, oldAllowed :=
-		removeServiceFn, removeBinaryFn, executableFn, exitProcess, graceDelay, dataDirAllowed
+	oldSvc, oldBin, oldExe, oldExit, oldGrace, oldAllowed, oldRuntime :=
+		removeServiceFn, removeBinaryFn, executableFn, exitProcess, graceDelay, dataDirAllowed, runtimeDataDirAllowed
 	removeServiceFn = func(*Executor, string, bool) bool { s.serviceCalls.Add(1); return false }
 	removeBinaryFn = func(string) error { s.binaryCalls.Add(1); return nil }
 	executableFn = func() (string, error) { return fakeExe, nil }
 	exitProcess = func(int) { t.Error("real exit must not be used in tests") }
 	graceDelay = 0
+	runtimeDataDirAllowed = func(string) bool { return true }
 	t.Cleanup(func() {
-		removeServiceFn, removeBinaryFn, executableFn, exitProcess, graceDelay, dataDirAllowed =
-			oldSvc, oldBin, oldExe, oldExit, oldGrace, oldAllowed
+		removeServiceFn, removeBinaryFn, executableFn, exitProcess, graceDelay, dataDirAllowed, runtimeDataDirAllowed =
+			oldSvc, oldBin, oldExe, oldExit, oldGrace, oldAllowed, oldRuntime
 	})
 	return s
 }
@@ -259,6 +260,9 @@ func TestBuildWindowsCleanupBatchRejectsMetachars(t *testing.T) {
 		{"ampersand in exe", `C:\a&b\watchman-agent.exe`, "", false, true},
 		{"bang in exe", `C:\a!b\watchman-agent.exe`, "", false, true},
 		{"quote in exe", `C:\a"b\watchman-agent.exe`, "", false, true},
+		{"pipe in exe", `C:\a|b\watchman-agent.exe`, "", false, true},
+		{"redirect in exe", `C:\a>b\watchman-agent.exe`, "", false, true},
+		{"literal nul in exe", "C:\\a\x00b\\watchman-agent.exe", "", false, true},
 		{"percent in removed data dir", "", `C:\ProgramData\Watchman\a%b`, true, true},
 		{"bang in data dir not removed", `C:\Program Files\Watchman\watchman-agent.exe`, `C:\ProgramData\Watchman\a!b`, false, false},
 		{"clean paths", `C:\Program Files\Watchman\watchman-agent.exe`, `C:\ProgramData\Watchman`, true, false},
@@ -271,6 +275,40 @@ func TestBuildWindowsCleanupBatchRejectsMetachars(t *testing.T) {
 		if err != nil && b != "" {
 			t.Errorf("%s: batch must be empty on error, got %q", c.name, b)
 		}
+	}
+}
+
+func TestBuildWindowsCleanupBatchStripsTrailingBackslash(t *testing.T) {
+	b, err := buildWindowsCleanupBatch(`C:\Program Files\Watchman\watchman-agent.exe`, `C:\ProgramData\Watchman\`, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b, `rmdir /s /q "C:\ProgramData\Watchman"`) {
+		t.Fatalf("trailing backslash must be stripped before embedding:\n%s", b)
+	}
+	if strings.Contains(b, `Watchman\"`) {
+		t.Fatalf("batch must not embed a quote-escaping trailing backslash:\n%s", b)
+	}
+}
+
+func TestIsRealDirectoryRejectsSymlink(t *testing.T) {
+	target := t.TempDir()
+	if !isRealDirectory(target) {
+		t.Fatalf("isRealDirectory rejected a real directory: %s", target)
+	}
+	link := filepath.Join(t.TempDir(), "watchman-data-link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	if isRealDirectory(link) {
+		t.Fatalf("isRealDirectory accepted a symlink: %s", link)
+	}
+}
+
+func TestSafeRuntimeDataDirRejectsNonWhitelisted(t *testing.T) {
+	dir := t.TempDir()
+	if safeRuntimeDataDir(dir) {
+		t.Fatalf("safeRuntimeDataDir accepted a non-whitelisted dir: %s", dir)
 	}
 }
 

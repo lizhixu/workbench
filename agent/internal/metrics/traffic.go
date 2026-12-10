@@ -94,11 +94,12 @@ func newTrafficTracker(stateFile string, resetDay int, allowIfaces []string) *tr
 				t.allow[n] = true
 			}
 		}
-	} else {
-		// No explicit allowlist: restrict to the external NIC(s) (the
-		// interfaces carrying the default route) so virtual interfaces
-		// (tailscale, docker bridge/veth, …) do not double-count the
-		// same packet. Nil/empty falls back to all non-loopback.
+	}
+	// No usable allowlist (nil, empty, or only blank entries): restrict to the
+	// external NIC(s) (the interfaces carrying the default route) so virtual
+	// interfaces (tailscale, docker bridge/veth, …) do not double-count the
+	// same packet. Nil/empty result falls back to all non-loopback.
+	if len(t.allow) == 0 {
 		t.defaultIfaces = defaultRouteIfacesFunc()
 	}
 	if stateFile != "" {

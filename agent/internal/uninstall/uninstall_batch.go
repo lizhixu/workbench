@@ -7,9 +7,11 @@ import (
 
 // batchUnsafeChars are characters cmd.exe interprets even inside double
 // quotes (%VAR% expansion, ! delayed expansion, ^ escape) or that break out
-// of the quoting (", & command separator, newlines). Paths containing them
-// are refused rather than escaped.
-const batchUnsafeChars = "%^&!\"\r\n"
+// of the quoting (", & command separator, pipes, redirection, NUL,
+// newlines). Paths containing them are refused rather than escaped.
+// Parentheses stay allowed because Program Files (x86) is a valid install
+// location.
+const batchUnsafeChars = "%^&!\"\r\n|<>\x00"
 
 func checkBatchPath(kind, p string) error {
 	if i := strings.IndexAny(p, batchUnsafeChars); i >= 0 {
@@ -59,6 +61,9 @@ func buildWindowsCleanupBatch(self, stateDir string, removeData bool) (string, e
 	if err := checkBatchPath("executable", self); err != nil {
 		return "", err
 	}
+	// A trailing backslash before the closing quote escapes that quote for
+	// cmd.exe, so the path must be embedded without it.
+	stateDir = strings.TrimRight(stateDir, `\`)
 	removeDir := removeData && safeDataDir(stateDir)
 	if removeDir {
 		if err := checkBatchPath("data dir", stateDir); err != nil {

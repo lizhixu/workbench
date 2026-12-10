@@ -146,7 +146,9 @@ func runPowerShell(timeout time.Duration, script string) string {
 	wrapped := "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " + script
 	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", wrapped)
 	cmd.WaitDelay = 2 * time.Second
-	out, err := cmd.CombinedOutput()
+	// Output keeps stderr warnings out of the parsed stdout. PowerShell often
+	// writes non-fatal warnings to stderr with a zero exit code.
+	out, err := cmd.Output()
 	if err != nil && ctx.Err() == context.DeadlineExceeded {
 		return ""
 	}

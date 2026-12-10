@@ -21,10 +21,11 @@ package exec
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -324,10 +325,40 @@ func (m *Manager) run(req *agentpb.ExecRequest, entry *runningExec) {
 	// The stall flag is set only when the kill actually landed on a live
 	// process: if the command happened to exit in the same instant, the
 	// kill fails and no stall is reported.
-	stallSec := req.GetStallTimeoutSec()
-	var stalled atomic.Bool
+	start := time.Now()
 	var lastOut atomic.Int64
 	lastOut.Store(time.Now().UnixMilli())
+	outW := newChunkWriter(sender, req.GetExecId(), "stdout", &lastOut)
+	errW := newChunkWriter(sender, req.GetExecId(), "stderr", &lastOut)
+	cmd.Stdout = outW
+	cmd.Stderr = errW
+
+	// Start before spawning the stall watchdog: this publishes cmd.Process
+	// (happens-before the goroutine starts) so the watchdog never reads a nil
+	// process or races with Start, and a slow shell startup is not mistaken
+	// for a stall.
+	if err := cmd.Start(); err != nil {
+		outW.flush()
+		errW.flush()
+		result := &agentpb.ExecResult{
+			ExecId:     req.GetExecId(),
+			DurationMs: time.Since(start).Milliseconds(),
+			ExitCode:   -1,
+		}
+		switch {
+		case entry.cancelled.Load():
+			result.Error = "cancelled"
+		case timeoutCtx.Err() == context.DeadlineExceeded:
+			result.Error = fmt.Sprintf("timeout after %s", timeout)
+		default:
+			result.Error = err.Error()
+		}
+		sendResult(result)
+		return
+	}
+
+	stallSec := req.GetStallTimeoutSec()
+	var stalled atomic.Bool
 	if stallSec > 0 {
 		done := make(chan struct{})
 		defer close(done)
@@ -340,23 +371,24 @@ func (m *Manager) run(req *agentpb.ExecRequest, entry *runningExec) {
 					return
 				case <-t.C:
 					if time.Now().UnixMilli()-lastOut.Load() > int64(stallSec)*1000 {
-						if err := killProcessGroup(cmd); err == nil {
+						// Kill failed for a reason other than the process
+						// already being gone (e.g. restricted taskkill):
+						// keep the watchdog alive and retry next tick.
+						err := killProcessGroup(cmd)
+						if err == nil {
 							stalled.Store(true)
+							return
 						}
-						return
+						if errors.Is(err, os.ErrProcessDone) {
+							return
+						}
 					}
 				}
 			}
 		}()
 	}
 
-	start := time.Now()
-	outW := newChunkWriter(sender, req.GetExecId(), "stdout", &lastOut)
-	errW := newChunkWriter(sender, req.GetExecId(), "stderr", &lastOut)
-	cmd.Stdout = outW
-	cmd.Stderr = errW
-
-	err := cmd.Run()
+	err := cmd.Wait()
 	duration := time.Since(start)
 
 	// Flush the last partial batch before the result, so the streamed
@@ -407,7 +439,7 @@ func defaultShell() string {
 // isPowerShell 判定 shell 是 Windows PowerShell / PowerShell Core（含绝对路径
 // 与 .exe 后缀），两者都支持 `-Command -` 的 stdin 脚本模式。
 func isPowerShell(shell string) bool {
-	switch strings.ToLower(filepath.Base(shell)) {
+	switch strings.ToLower(shellBasename(shell)) {
 	case "powershell", "powershell.exe", "pwsh", "pwsh.exe":
 		return true
 	}
@@ -415,11 +447,20 @@ func isPowerShell(shell string) bool {
 }
 
 func isCmdShell(shell string) bool {
-	switch strings.ToLower(filepath.Base(shell)) {
+	switch strings.ToLower(shellBasename(shell)) {
 	case "cmd", "cmd.exe":
 		return true
 	}
 	return false
+}
+
+// shellBasename extracts the executable name without relying on the host
+// OS path separator, so Windows paths build correctly on Linux/macOS CI.
+func shellBasename(shell string) string {
+	if idx := strings.LastIndexAny(shell, `/\`); idx >= 0 {
+		return shell[idx+1:]
+	}
+	return shell
 }
 
 // buildShellCommand builds the executable and arguments for an exec request.

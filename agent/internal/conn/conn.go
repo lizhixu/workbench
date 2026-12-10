@@ -33,10 +33,12 @@ import (
 	"watchman/proto/agentpb"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // Dialer owns the lifecycle of the connection to the server.
@@ -158,7 +160,7 @@ func (d *Dialer) Run(ctx context.Context) {
 			attempt = 0
 			continue
 		}
-		backoff := d.backoff(attempt)
+		backoff := d.retryBackoff(err, attempt)
 		d.log.Warn("connection lost, retrying",
 			"err", err, "attempt", attempt, "backoff", backoff)
 		select {
@@ -180,6 +182,41 @@ func (d *Dialer) transportCreds() credentials.TransportCredentials {
 	}
 	tlsCfg := &tls.Config{ServerName: d.cfg.TLSServerName}
 	return credentials.NewTLS(tlsCfg)
+}
+
+// errRegistrationRejected marks a register response with ok=false.
+var errRegistrationRejected = errors.New("registration rejected")
+
+// isAuthRejection reports whether err means the server refused this
+// agent's identity, as opposed to a transient transport failure.
+func isAuthRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errRegistrationRejected) {
+		return true
+	}
+	if st, ok := status.FromError(err); ok {
+		switch st.Code() {
+		case codes.Unauthenticated, codes.PermissionDenied:
+			return true
+		}
+	}
+	return false
+}
+
+// maxBackoffAttempt is the exponent at which backoff reaches its 60s base
+// cap (2^6 = 64 > 60). Auth rejections jump straight to it.
+const maxBackoffAttempt = 6
+
+// retryBackoff returns how long Run waits before the next connection
+// attempt. A rejected identity cannot be fixed by retrying faster and
+// only hammers the control server, so it uses the maximum backoff.
+func (d *Dialer) retryBackoff(err error, attempt int) time.Duration {
+	if isAuthRejection(err) {
+		return d.backoff(maxBackoffAttempt)
+	}
+	return d.backoff(attempt)
 }
 
 func (d *Dialer) backoff(attempt int) time.Duration {
@@ -367,7 +404,7 @@ func (d *Dialer) connectOnce(ctx context.Context) error {
 		if regResp != nil {
 			msg = regResp.GetError()
 		}
-		return fmt.Errorf("%s", msg)
+		return fmt.Errorf("%w: %s", errRegistrationRejected, msg)
 	}
 
 	// The panel's per-host traffic reset day arrives on every (re)connect;

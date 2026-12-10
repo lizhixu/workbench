@@ -43,6 +43,10 @@ var (
 	graceDelay = 2 * time.Second
 	// dataDirAllowed decides whether the data dir may be removed recursively.
 	dataDirAllowed = safeDataDir
+	// runtimeDataDirAllowed additionally verifies, at runtime on the host OS,
+	// that the data dir is a real directory (not a symlink/junction) whose
+	// resolved path stays under this OS's official data roots.
+	runtimeDataDirAllowed = safeRuntimeDataDir
 )
 
 // Executor performs the self-uninstall.
@@ -157,6 +161,11 @@ func (e *Executor) removeDataDir() {
 		e.removeStateFiles(false)
 		return
 	}
+	if !runtimeDataDirAllowed(dir) {
+		e.log.Warn("uninstall: data dir failed runtime path safety check; removing only agent state files", "dir", dir)
+		e.removeStateFiles(false)
+		return
+	}
 	if containsServerData(dir) {
 		e.log.Warn("uninstall: refusing to remove shared control-server data dir; removing only agent state files", "dir", dir)
 		e.removeStateFiles(true)
@@ -206,12 +215,30 @@ func safeDataDir(dir string) bool {
 		return false
 	}
 	if isWindowsAbs(dir) {
-		clean := cleanWindows(dir)
-		for _, root := range windowsDataRoots {
-			if strings.EqualFold(clean, root) || strings.HasPrefix(strings.ToLower(clean), strings.ToLower(root)+`\`) {
-				return true
-			}
+		return windowsDataDirAllowed(dir)
+	}
+	return posixDataDirAllowed(dir)
+}
+
+// windowsDataDirAllowed is the lexical Windows-root check, independent of the
+// host OS so unit tests can run everywhere.
+func windowsDataDirAllowed(dir string) bool {
+	if !isWindowsAbs(dir) || hasDotDot(dir) {
+		return false
+	}
+	clean := cleanWindows(dir)
+	for _, root := range windowsDataRoots {
+		if strings.EqualFold(clean, root) || strings.HasPrefix(strings.ToLower(clean), strings.ToLower(root)+`\`) {
+			return true
 		}
+	}
+	return false
+}
+
+// posixDataDirAllowed is the lexical POSIX-root check, independent of the
+// host OS so unit tests can run everywhere.
+func posixDataDirAllowed(dir string) bool {
+	if dir == "" || hasDotDot(dir) {
 		return false
 	}
 	if !strings.HasPrefix(dir, "/") || strings.Contains(dir, `\`) {
@@ -224,6 +251,35 @@ func safeDataDir(dir string) bool {
 		}
 	}
 	return false
+}
+
+// safeRuntimeDataDir verifies the data dir on the host OS before recursive
+// deletion: the path itself must not be a symlink/junction, and its resolved
+// path must stay under this OS's official data roots. The lexical check is
+// deliberately repeated here so a path that only looks safe (e.g. /var/lib
+// on Windows, or C:\... on Linux) is rejected at runtime.
+func safeRuntimeDataDir(dir string) bool {
+	if !safeDataDir(dir) {
+		return false
+	}
+	if !isRealDirectory(dir) {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return windowsDataDirAllowed(resolved)
+	}
+	return posixDataDirAllowed(resolved)
+}
+
+// isRealDirectory reports whether path is an existing directory that is not
+// itself a symlink/junction. Recursive deletion must never follow such a link.
+func isRealDirectory(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir()
 }
 
 func hasDotDot(p string) bool {

@@ -1,6 +1,9 @@
 package sysinfo
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParseWindowsUsersJSON(t *testing.T) {
 	arr := `[
@@ -56,5 +59,43 @@ func TestParseWindowsLoginsJSON(t *testing.T) {
 
 	if got := parseWindowsLoginsJSON("invalid"); len(got) != 0 {
 		t.Fatalf("malformed json should return 0 entries, got %d", len(got))
+	}
+}
+
+// TestWindowsUsersScriptFallsBackToCIM: Get-LocalUser is missing or throws on
+// some Windows builds; the script must catch it and fall back to CIM.
+func TestWindowsUsersScriptFallsBackToCIM(t *testing.T) {
+	for _, want := range []string{
+		"try",
+		"catch",
+		"Get-LocalUser -ErrorAction Stop",
+		"$null -eq $u",
+		"Get-CimInstance Win32_UserAccount",
+	} {
+		if !strings.Contains(windowsUsersScript, want) {
+			t.Errorf("windowsUsersScript missing %q:\n%s", want, windowsUsersScript)
+		}
+	}
+	// PowerShell 5.1 has no -AsHashtable or null-coalescing syntax.
+	for _, forbidden := range []string{"-AsHashtable", "??", "?:"} {
+		if strings.Contains(windowsUsersScript, forbidden) {
+			t.Errorf("windowsUsersScript uses PowerShell 7-only syntax %q", forbidden)
+		}
+	}
+}
+
+// TestWindowsLoginsScriptFiltersLogonTypeEarly: the event query itself must
+// restrict LogonType, otherwise service/SMB logons fill MaxEvents and crowd
+// out the interactive/RDP sessions operators care about.
+func TestWindowsLoginsScriptFiltersLogonTypeEarly(t *testing.T) {
+	for _, want := range []string{"-FilterXPath", "LogonType", `"2"`, `"7"`, `"10"`, `"11"`} {
+		if !strings.Contains(windowsLoginsScript, want) {
+			t.Errorf("windowsLoginsScript missing %q:\n%s", want, windowsLoginsScript)
+		}
+	}
+	for _, forbidden := range []string{"-AsHashtable", "??", "?:"} {
+		if strings.Contains(windowsLoginsScript, forbidden) {
+			t.Errorf("windowsLoginsScript uses PowerShell 7-only syntax %q", forbidden)
+		}
 	}
 }

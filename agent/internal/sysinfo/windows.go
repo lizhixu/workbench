@@ -166,9 +166,17 @@ func runPowerShellJSON(timeout time.Duration, script string) ([]byte, error) {
 	return cmd.Output()
 }
 
+// windowsUsersScript enumerates local accounts via Get-LocalUser, falling back
+// to WMI/CIM when the cmdlet is missing or throws (older Windows builds).
+const windowsUsersScript = `$u = $null; try { $u = Get-LocalUser -ErrorAction Stop | Select-Object Name,Enabled,@{n='SID';e={$_.SID.Value}},Description } catch { $u = $null }; if ($null -eq $u) { $u = Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' | Select-Object Name,Disabled,SID,Description }; if ($null -eq $u) { '[]' } else { $u | ConvertTo-Json -Compress }`
+
+// windowsLoginsScript reads interactive/RDP Event 4624 sessions. The
+// LogonType filter runs in FilterXPath so service/SMB logons never consume
+// the MaxEvents budget before the interactive sessions are reached.
+const windowsLoginsScript = `$xp = '*[System[EventID=4624]] and *[EventData[Data[@Name="LogonType"]="2" or Data[@Name="LogonType"]="7" or Data[@Name="LogonType"]="10" or Data[@Name="LogonType"]="11"]]'; $ev = @(Get-WinEvent -LogName Security -FilterXPath $xp -MaxEvents 120 -ErrorAction SilentlyContinue | ForEach-Object { $x = [xml]$_.ToXml(); $d = @{}; foreach ($n in $x.Event.EventData.Data) { $d[$n.Name] = $n.'#text' }; if ($d['LogonType'] -in @('2','7','10','11') -and $d['TargetUserName'] -notmatch '\$$') { [pscustomobject]@{ user=$d['TargetUserName']; from=$d['IpAddress']; logon_type=$d['LogonType']; started=$_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss') } } } | Select-Object -First 30); if ($ev.Count -eq 0) { '[]' } else { $ev | ConvertTo-Json -Compress }`
+
 func collectWindowsUsers() ([]byte, error) {
-	script := `$u = $null; if (Get-Command Get-LocalUser -ErrorAction SilentlyContinue) { $u = Get-LocalUser | Select-Object Name,Enabled,@{n='SID';e={$_.SID.Value}},Description } else { $u = Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' | Select-Object Name,Disabled,SID,Description }; if ($null -eq $u) { '[]' } else { $u | ConvertTo-Json -Compress }`
-	out, err := runPowerShellJSON(8*time.Second, script)
+	out, err := runPowerShellJSON(8*time.Second, windowsUsersScript)
 	if err != nil {
 		return nil, err
 	}
@@ -184,8 +192,8 @@ func collectWindowsUsers() ([]byte, error) {
 }
 
 func collectWindowsLogins() ([]byte, error) {
-	script := `$ev = @(Get-WinEvent -FilterHashtable @{LogName='Security';Id=4624} -MaxEvents 120 -ErrorAction SilentlyContinue | ForEach-Object { $x = [xml]$_.ToXml(); $d = @{}; foreach ($n in $x.Event.EventData.Data) { $d[$n.Name] = $n.'#text' }; if ($d['LogonType'] -in @('2','10','11') -and $d['TargetUserName'] -notmatch '\$$') { [pscustomobject]@{ user=$d['TargetUserName']; from=$d['IpAddress']; logon_type=$d['LogonType']; started=$_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss') } } } | Select-Object -First 30); if ($ev.Count -eq 0) { '[]' } else { $ev | ConvertTo-Json -Compress }`
-	out, err := runPowerShellJSON(10*time.Second, script)
+	// 7s + 2s WaitDelay stays under the server's 10s sysinfo timeout.
+	out, err := runPowerShellJSON(7*time.Second, windowsLoginsScript)
 	if err != nil {
 		return json.Marshal(map[string]any{"entries": []loginEntry{}, "raw": ""})
 	}

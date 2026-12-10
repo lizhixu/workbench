@@ -35,7 +35,17 @@ func killProcessGroup(cmd *exec.Cmd) error {
 		if (errors.As(err, &exitErr) && exitErr.ExitCode() == 128) || bytes.Contains(bytes.ToLower(out), []byte("not found")) {
 			return os.ErrProcessDone
 		}
-		return err
+		// taskkill can fail for reasons unrelated to the process (restricted
+		// environment/sandbox, missing permission), so fall back to killing
+		// the direct child. ErrProcessDone is mapped so callers can treat an
+		// already-exited process as benign.
+		if killErr := cmd.Process.Kill(); killErr != nil {
+			if errors.Is(killErr, os.ErrProcessDone) {
+				return os.ErrProcessDone
+			}
+			return killErr
+		}
+		return nil
 	}
 	return nil
 }

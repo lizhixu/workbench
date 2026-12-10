@@ -2,10 +2,13 @@ package githubapp
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -110,5 +113,222 @@ func TestInstallationTokenForRepoRejectsNonGitHub(t *testing.T) {
 		if tok, ok := p.InstallationTokenForRepo(url); ok || tok != "" {
 			t.Fatalf("non-GitHub URL %q must not resolve a token", url)
 		}
+	}
+}
+
+func newTokenTestProvider(t *testing.T) *TokenProvider {
+	t.Helper()
+	store, err := NewStore(t.TempDir(), slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetConfig(&Config{AppID: 1, PrivateKeyPEM: testPrivateKey(t), WebhookSecret: "s"}); err != nil {
+		t.Fatal(err)
+	}
+	return NewTokenProvider(store, NewClient())
+}
+
+func overrideGitHubAPI(t *testing.T, srv *httptest.Server) {
+	t.Helper()
+	oldBase := githubAPIBase
+	githubAPIBase = srv.URL
+	t.Cleanup(func() { githubAPIBase = oldBase })
+}
+
+func tokenJSON(w http.ResponseWriter, token string) {
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"token":      token,
+		"expires_at": time.Now().Add(time.Hour).Format(time.RFC3339),
+	})
+}
+
+// A slow token mint must not block lookups for other installations: the
+// provider lock only guards cache and flight bookkeeping, never the HTTP call.
+func TestTokenForDoesNotLockDuringNetworkCall(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	started := make(chan struct{})
+	var startedOnce sync.Once
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/app/installations/11/access_tokens", func(w http.ResponseWriter, r *http.Request) {
+		startedOnce.Do(func() { close(started) })
+		<-release
+		tokenJSON(w, "tok-11")
+	})
+	mux.HandleFunc("/app/installations/22/access_tokens", func(w http.ResponseWriter, r *http.Request) {
+		tokenJSON(w, "tok-22")
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	overrideGitHubAPI(t, srv)
+
+	p := newTokenTestProvider(t)
+	if tok, err := p.tokenFor(22); err != nil || tok != "tok-22" {
+		t.Fatalf("warm-up tokenFor(22) = %q, %v", tok, err)
+	}
+
+	type result struct {
+		tok string
+		err error
+	}
+	res11 := make(chan result, 1)
+	go func() {
+		tok, err := p.tokenFor(11)
+		res11 <- result{tok, err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("installation 11 token request never reached the fake GitHub API")
+	}
+
+	// Installation 22 is cached, so this lookup is all lock work. It must not
+	// wait for installation 11's blocked network call.
+	done := make(chan result, 1)
+	go func() {
+		tok, err := p.tokenFor(22)
+		done <- result{tok, err}
+	}()
+	select {
+	case got := <-done:
+		if got.err != nil || got.tok != "tok-22" {
+			t.Fatalf("tokenFor(22) = %q, %v", got.tok, got.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("tokenFor(22) blocked behind installation 11's network call")
+	}
+
+	unblock()
+	select {
+	case got := <-res11:
+		if got.err != nil || got.tok != "tok-11" {
+			t.Fatalf("tokenFor(11) = %q, %v", got.tok, got.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("tokenFor(11) did not finish after the fake API was released")
+	}
+}
+
+// Concurrent cold lookups for the same installation share one GitHub mint.
+func TestTokenForCoalescesConcurrentColdLookups(t *testing.T) {
+	var calls int32
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	started := make(chan struct{})
+	var startedOnce sync.Once
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/app/installations/11/access_tokens", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		startedOnce.Do(func() { close(started) })
+		<-release
+		tokenJSON(w, "tok-11")
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	overrideGitHubAPI(t, srv)
+
+	p := newTokenTestProvider(t)
+	const n = 8
+	type result struct {
+		tok string
+		err error
+	}
+	results := make(chan result, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			tok, err := p.tokenFor(11)
+			results <- result{tok, err}
+		}()
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no token request reached the fake GitHub API")
+	}
+	unblock()
+	for i := 0; i < n; i++ {
+		select {
+		case got := <-results:
+			if got.err != nil || got.tok != "tok-11" {
+				t.Fatalf("lookup %d = %q, %v", i, got.tok, got.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("only %d/%d lookups finished", i, n)
+		}
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("GitHub token endpoint called %d times, want 1 (coalesced)", got)
+	}
+}
+
+// ResetCache during an in-flight mint must discard that result (old App
+// identity), re-mint under the current config and cache only the new token.
+func TestTokenForDiscardsStaleMintAfterReset(t *testing.T) {
+	var calls int32
+	started := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	defer release()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/app/installations/11/access_tokens", func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&calls, 1)
+		if n == 1 {
+			close(started)
+			<-releaseFirst
+		}
+		tokenJSON(w, fmt.Sprintf("tok-%d", n))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	overrideGitHubAPI(t, srv)
+
+	p := newTokenTestProvider(t)
+	type result struct {
+		tok string
+		err error
+	}
+	res := make(chan result, 1)
+	go func() {
+		tok, err := p.tokenFor(11)
+		res <- result{tok, err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("token request never reached the fake GitHub API")
+	}
+	p.ResetCache()
+	release()
+
+	select {
+	case got := <-res:
+		if got.err != nil || got.tok != "tok-2" {
+			t.Fatalf("tokenFor after reset = %q, %v; want the re-minted tok-2", got.tok, got.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("tokenFor did not finish after reset")
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("GitHub token endpoint called %d times, want 2", got)
+	}
+	p.mu.Lock()
+	cached, ok := p.cache[11]
+	p.mu.Unlock()
+	if !ok || cached.token != "tok-2" {
+		t.Fatalf("cache = %+v, want the post-reset tok-2", cached)
+	}
+	if tok, err := p.tokenFor(11); err != nil || tok != "tok-2" {
+		t.Fatalf("cached lookup = %q, %v", tok, err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("cache hit minted again: %d calls", got)
 	}
 }

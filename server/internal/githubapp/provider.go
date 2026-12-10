@@ -13,6 +13,16 @@ type cachedToken struct {
 	expiresAt time.Time
 }
 
+// tokenCall coalesces concurrent mints for one installation. gen pins the
+// call to the config generation it started under: ResetCache bumps gen, so a
+// result minted before a config change is neither cached nor handed back.
+type tokenCall struct {
+	gen  uint64
+	done chan struct{}
+	tok  string
+	err  error
+}
+
 // TokenProvider resolves a git-fetch credential for a repository from the
 // GitHub App installations. It sits between the app's explicit Vault
 // credential and the legacy provider token in the deploy credential chain:
@@ -25,10 +35,17 @@ type TokenProvider struct {
 	client *Client
 	mu     sync.Mutex
 	cache  map[int64]cachedToken
+	gen    uint64
+	flight map[int64]*tokenCall
 }
 
 func NewTokenProvider(store *Store, client *Client) *TokenProvider {
-	return &TokenProvider{store: store, client: client, cache: map[int64]cachedToken{}}
+	return &TokenProvider{
+		store:  store,
+		client: client,
+		cache:  map[int64]cachedToken{},
+		flight: map[int64]*tokenCall{},
+	}
 }
 
 // InstallationTokenForRepo returns an installation token that can read the
@@ -62,35 +79,81 @@ func (p *TokenProvider) InstallationTokenForRepo(repoURL string) (string, bool) 
 
 // ResetCache drops all cached installation tokens. Call it when the App
 // configuration changes or is disconnected, so a stale token minted under
-// an old identity can never be reused.
+// an old identity can never be reused. Bumping gen also invalidates mints
+// that are already in flight: their result is dropped and callers retry.
 func (p *TokenProvider) ResetCache() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.cache = map[int64]cachedToken{}
+	p.gen++
 }
 
+// tokenFor returns a usable token for one installation, minting it when the
+// cache is cold or nearly expired. The network call never runs under p.mu:
+// a slow GitHub response must not block token lookups for other installations.
+// Concurrent cold lookups for the same installation share one mint.
 func (p *TokenProvider) tokenFor(installationID int64) (string, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	cfg, ok := p.store.GetConfig()
-	if !ok {
-		return "", errNotConfigured
+	// Two attempts: the second covers a ResetCache landing while the first
+	// mint was in flight (its result would belong to the old App identity).
+	for attempt := 0; attempt < 2; attempt++ {
+		p.mu.Lock()
+		cfg, ok := p.store.GetConfig()
+		if !ok {
+			p.mu.Unlock()
+			return "", errNotConfigured
+		}
+		if cached, ok := p.cache[installationID]; ok && time.Until(cached.expiresAt) > 5*time.Minute {
+			p.mu.Unlock()
+			return cached.token, nil
+		}
+		if call, ok := p.flight[installationID]; ok && call.gen == p.gen {
+			p.mu.Unlock()
+			<-call.done
+			p.mu.Lock()
+			stale := call.gen != p.gen
+			p.mu.Unlock()
+			if !stale {
+				return call.tok, call.err
+			}
+			continue
+		}
+		call := &tokenCall{gen: p.gen, done: make(chan struct{})}
+		p.flight[installationID] = call
+		p.mu.Unlock()
+
+		tok, expiresAt, err := p.mint(installationID, cfg)
+
+		p.mu.Lock()
+		if err == nil && call.gen == p.gen {
+			p.cache[installationID] = cachedToken{token: tok, expiresAt: expiresAt}
+		}
+		call.tok, call.err = tok, err
+		if p.flight[installationID] == call {
+			delete(p.flight, installationID)
+		}
+		stale := call.gen != p.gen
+		p.mu.Unlock()
+		close(call.done)
+
+		if !stale {
+			return tok, err
+		}
 	}
-	if cached, ok := p.cache[installationID]; ok && time.Until(cached.expiresAt) > 5*time.Minute {
-		return cached.token, nil
-	}
+	return "", errConfigChanged
+}
+
+func (p *TokenProvider) mint(installationID int64, cfg *Config) (string, time.Time, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	jwt, err := MintJWT(cfg.AppID, cfg.PrivateKeyPEM)
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	tok, err := p.client.CreateInstallationToken(ctx, jwt, installationID)
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
-	p.cache[installationID] = cachedToken{token: tok.Token, expiresAt: tok.ExpiresAt}
-	return tok.Token, nil
+	return tok.Token, tok.ExpiresAt, nil
 }
 
 // RefreshRepos re-lists every installation's repositories from GitHub and
@@ -188,6 +251,8 @@ func (p *TokenProvider) RefreshRepos() error {
 }
 
 var errNotConfigured = errString("github app 未配置")
+
+var errConfigChanged = errString("GitHub App 配置在获取令牌期间发生变化")
 
 type errString string
 

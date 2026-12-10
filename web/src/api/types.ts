@@ -102,6 +102,15 @@ export interface ListResponse<T> {
   total: number
 }
 
+export interface SystemServiceStatus {
+  key: string
+  name: string
+  category: 'core' | 'background' | 'integration' | string
+  status: 'running' | 'disabled' | 'degraded' | string
+  endpoint?: string
+  detail: string
+}
+
 export interface HealthResponse {
   ok: boolean
   agents: number
@@ -110,6 +119,9 @@ export interface HealthResponse {
   agent_latest_version?: string
   os?: string
   arch?: string
+  started_at?: string
+  uptime_seconds?: number
+  services?: SystemServiceStatus[]
 }
 
 // ---- Terminal ----

@@ -44,7 +44,7 @@ export const settingsSections: SettingsSection[] = [
   { key: 'general', label: '通用设置', icon: SettingsOutline, component: GeneralPrefs, keywords: '通用 首选页面 默认页签 提示语 文件路径', group: '个人偏好' },
   { key: 'terminal', label: '终端偏好', icon: TerminalOutline, component: TerminalPrefs, keywords: '终端 主题 字体 字号 shell 光标 回滚', group: '个人偏好' },
   { key: 'commands', label: '命令库', icon: CodeSlashOutline, component: CommandLibrary, keywords: '命令库 常用命令 推送命令 共享命令', group: '个人偏好' },
-  { key: 'status', label: '系统状态', icon: PulseOutline, component: SystemStatus, keywords: '系统状态 健康 版本 在线主机', group: '系统管理' },
+  { key: 'status', label: '系统状态', icon: PulseOutline, component: SystemStatus, keywords: '系统状态 健康 版本 在线主机 服务 状态 监听 端口 告警 证书 AI 组网 时区', group: '系统管理' },
   { key: 'ai', label: 'AI 大模型', icon: SparklesOutline, component: AiConfig, keywords: 'AI 大模型 deepseek openai ollama 助手 诊断', group: '系统管理' },
   { key: 'git', label: '代码源集成', icon: LogoGithub, component: GitProviders, keywords: 'git github 代码源 仓库 webhook 自动部署', group: '系统管理' },
   { key: 'policy', label: '高危命令控制', icon: ShieldCheckmarkOutline, component: CommandPolicy, keywords: '高危 命令 拦截 黑名单 白名单 二次确认', group: '系统管理' },

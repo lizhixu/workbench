@@ -59,6 +59,7 @@ import (
 )
 
 func main() {
+	startedAt := time.Now()
 	grpcAddr := flag.String("grpc", ":9090", "gRPC listen address (agents)")
 	opGRPCAddr := flag.String("opgrpc", "", "operator tunnel gRPC listen address (watchmanctl data plane; empty = disabled, requires -tls-cert/-tls-key)")
 	httpAddr := flag.String("http", ":18080", "HTTP listen address (browsers)")
@@ -647,6 +648,9 @@ func main() {
 		if c.Status == "pending" || c.Status == "failed" {
 			return fmt.Errorf("证书 %s 尚未签发成功", certID)
 		}
+		if reason := cert.CertUnusableReason(c, time.Now()); reason != "" {
+			return fmt.Errorf("证书 %s 不可用：%s", certID, reason)
+		}
 		covered := false
 		for _, san := range c.Domains {
 			if cert.DomainCovers(san, domain) {
@@ -659,6 +663,9 @@ func main() {
 		}
 		if c.CertPEM == "" || c.KeyPEM == "" {
 			return fmt.Errorf("证书 %s 缺少证书或私钥材料", certID)
+		}
+		if _, err := tls.X509KeyPair([]byte(c.CertPEM), []byte(c.KeyPEM)); err != nil {
+			return fmt.Errorf("证书 %s 私钥不匹配或材料无效: %v", certID, err)
 		}
 		return nil
 	})
@@ -825,6 +832,12 @@ func main() {
 	// The serving-state provider is wired before the primary listener starts
 	// serving, so the first request already sees the live serving state
 	// instead of the setting-only fallback for the panel's advertised address.
+	api.SetRuntimeInfo(api.RuntimeInfo{
+		HTTPAddr:  httpLis.Addr().String(),
+		GRPCAddr:  *grpcAddr,
+		GRPCTLS:   tlsEnabled,
+		StartedAt: startedAt,
+	})
 	go func() {
 		log.Info("http/https server listening", "addr", httpLis.Addr().String())
 		if err := hs.Serve(dynamicHTTPListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -887,6 +900,21 @@ func main() {
 			log.Warn("operator gRPC graceful stop timed out, forcing stop")
 			ops.Stop()
 		}
+	}
+
+	// Drain async metric writes: agent streams and the auto-collector are
+	// stopped, so no new AddSample calls can start. Bound the wait so a
+	// stuck disk cannot block process exit.
+	metricsDrained := make(chan struct{})
+	go func() {
+		metricsStore.Wait()
+		close(metricsDrained)
+	}()
+	select {
+	case <-metricsDrained:
+		log.Info("metrics writes drained")
+	case <-time.After(3 * time.Second):
+		log.Warn("metrics drain timed out, some samples may be lost")
 	}
 
 	// Flush pending alert events: HTTP and agent streams are closed, so no new

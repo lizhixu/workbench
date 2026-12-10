@@ -136,6 +136,9 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 	}
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
+	// Do not trust X-Forwarded-For from arbitrary peers: ClientIP() would
+	// otherwise be attacker-controllable, defeating per-IP brute-force limits.
+	_ = r.SetTrustedProxies(nil)
 	r.Use(gin.Recovery(), requestLogger(log))
 
 	// ACME HTTP-01 challenge answering (infrastructure path). While an
@@ -181,7 +184,14 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 
 	v1 := r.Group("/api/v1")
 	entryGuard.RegisterRoutes(v1)
-	h := &handlers{reg: reg, log: log, sess: sessStore, auth: authStore, metrics: metricsStore, policy: policyStore, audit: auditStore, groups: groupStore, settings: settingsStore, certHub: certHub, panelCert: panelsec.NewPanelCertIssuer(settingsStore, certHub, log), panelCertProvider: panelCertProvider, alertMon: alertMon, opGRPCAddr: opGRPCAddr}
+	h := &handlers{
+		reg: reg, log: log, sess: sessStore, auth: authStore, metrics: metricsStore,
+		policy: policyStore, audit: auditStore, groups: groupStore, settings: settingsStore,
+		certHub: certHub, panelCert: panelsec.NewPanelCertIssuer(settingsStore, certHub, log),
+		panelCertProvider: panelCertProvider, alertMon: alertMon, opGRPCAddr: opGRPCAddr,
+		alertStore: alertStore, ai: aiAssistant, backupStore: backupStore,
+		networkStore: networkStore, appStore: appStore, snapshotStore: snapshotStore,
+	}
 
 	// ---- Public routes (no auth) ----
 	// Auth login.
@@ -827,6 +837,12 @@ type handlers struct {
 	panelCert         *panelsec.PanelCertIssuer
 	panelCertProvider *panelsec.CertProvider
 	alertMon          *alert.Monitor
+	alertStore        *alert.Store
+	ai                *ai.Assistant
+	backupStore       *backup.Store
+	networkStore      *network.Store
+	appStore          *apps.Store
+	snapshotStore     *snapshots.Store
 	// opGRPCAddr is the -opgrpc listen address ("" = operator tunnel data
 	// plane disabled); used by /tunnels/client-info to advertise the endpoint.
 	opGRPCAddr string
@@ -919,6 +935,15 @@ func (h *handlers) getPanelCertStatus(c *gin.Context) {
 		return
 	}
 	sec := h.settings.PanelSecurity()
+	// Resolve the certificate provider once so the active/grace classification
+	// here matches exactly what the domain guard (CertState) enforces.
+	cp := h.panelCertProvider
+	if cp == nil {
+		cp = panelsec.NewCertProvider(h.settings, h.certHub, nil, h.log)
+	}
+	certState := cp.CertState()
+	active := certState == panelsec.CertStateActive
+	grace := sec.PanelDomain != "" && certState == panelsec.CertStateNone
 	// 面板对外地址（派生值，不是独立配置）：绑定域名时为其 URL，
 	// 未绑定则是本次请求的地址。
 	publicBase, _ := settings.RequestBaseURL(c, h.settings)
@@ -929,25 +954,18 @@ func (h *handlers) getPanelCertStatus(c *gin.Context) {
 		"panel_domain": sec.PanelDomain,
 		// 仅当绑定域名且已有生效正式证书时，严格域名限制才拦截直连 IP；
 		// 尚未配置证书时处于防锁死宽限态（ip_access_grace=true）。
-		"strict_domain":   false,
-		"ip_access_grace": false,
-		"fallback_tls":    true,
+		"strict_domain":   sec.PanelDomain != "" && !grace,
+		"ip_access_grace": grace,
+		"fallback_tls":    !active,
 		"force_https":     sec.ForceHTTPS,
 		"public_url":      publicBase,
-		"active":          false,
+		"active":          active,
 		// The panel serves only on its primary port; the UI builds the panel
 		// address as scheme://domain:<primary port> from this.
 		"panel_http_port": h.settings.PrimaryPort(),
 	}
-	active := false
 	if h.certHub != nil || sec.SSLMode == "custom" {
-		cp := h.panelCertProvider
-		if cp == nil {
-			cp = panelsec.NewCertProvider(h.settings, h.certHub, nil, h.log)
-		}
 		if summary, err := cp.InspectActiveCert(); err == nil && summary != nil {
-			active = summary.Valid
-			res["active"] = summary.Valid
 			if sec.SSLMode == "custom" {
 				res["source"] = "自定义上传"
 			} else {
@@ -962,9 +980,6 @@ func (h *handlers) getPanelCertStatus(c *gin.Context) {
 			res["error"] = err.Error()
 		}
 	}
-	res["strict_domain"] = sec.PanelDomain != "" && active
-	res["ip_access_grace"] = sec.PanelDomain != "" && !active
-	res["fallback_tls"] = !active
 	c.JSON(http.StatusOK, res)
 }
 
@@ -2470,14 +2485,14 @@ if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Ou
 $cfg = New-Object PSObject
 if (Test-Path $cfgPath) {
     try {
-        $raw = Get-Content $cfgPath -Raw
+        $raw = Get-Content $cfgPath -Raw -Encoding UTF8
         if ($raw) {
             $parsed = $raw | ConvertFrom-Json
             if ($parsed -is [PSCustomObject]) { $cfg = $parsed }
         }
     } catch {}
 }
-$m = @('%s' | ConvertFrom-Json)
+$m = [string[]]('%s' | ConvertFrom-Json)
 $cfg | Add-Member -MemberType NoteProperty -Name "registry-mirrors" -Value $m -Force
 $json = $cfg | ConvertTo-Json -Depth 10
 [System.IO.File]::WriteAllText($cfgPath, $json, (New-Object System.Text.UTF8Encoding($false)))
@@ -3251,20 +3266,6 @@ func (h *handlers) closeTerminal(c *gin.Context) {
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "closed": closed})
-}
-
-// ---- Health ----------------------------------------------------------
-
-func (h *handlers) health(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{
-		"ok":                   true,
-		"agents":               len(h.reg.ListAgents()),
-		"version":              version.Get(),
-		"agent_latest_version": agentTargetVersion(),
-		"os":                   runtime.GOOS,
-		"arch":                 runtime.GOARCH,
-		"online_agents":        h.reg.CountOnline(),
-	})
 }
 
 // versionInfo exposes build metadata and the agent-upgrade source of

@@ -9,8 +9,12 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"watchman/proto/agentpb"
+	"watchman/server/internal/rpc"
 )
 
 func newTestHandlers(t *testing.T) *Handlers {
@@ -23,6 +27,22 @@ func newTestHandlers(t *testing.T) *Handlers {
 		t.Fatalf("NewStore failed: %v", err)
 	}
 	return NewHandlers(store, nil, nil)
+}
+
+func newTestHandlersWithHost(t *testing.T) (*Handlers, *rpc.Hub, string) {
+	t.Helper()
+	h := newTestHandlers(t)
+	h.reg = rpc.NewRegistry("", slog.Default())
+	token := h.reg.IssueEnrollToken()
+	hub, resp, err := h.reg.Register(context.Background(), &agentpb.RegisterRequest{
+		EnrollToken: token,
+		Hostname:    "host-1",
+	}, "")
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	hub.MockConnectForTest()
+	return h, hub, resp.GetAgentId()
 }
 
 // TestBuildJoinArgsQuotesInjection: user-controlled join parameters must be
@@ -77,7 +97,7 @@ func TestValidateServerURL(t *testing.T) {
 		}
 	}
 	invalid := []string{
-		"198.51.100.20:18090",        // no scheme
+		"198.51.100.20:18090",          // no scheme
 		"ftp://headscale.example.com",  // wrong scheme
 		"http://",                      // no host
 		"http://user:pass@example.com", // userinfo
@@ -363,6 +383,111 @@ func TestShellQuoteArg(t *testing.T) {
 	}
 	if got := shellQuoteArg("powershell", "a; b"); got != "'a; b'" {
 		t.Errorf("powershell quoting wrong: %q", got)
+	}
+	if got := shellQuoteArg("powershell", "o\u2019clock"); got != "'o''clock'" {
+		t.Errorf("powershell smart quote normalization wrong: %q", got)
+	}
+	if got := shellQuoteArg("powershell", "a\r\nb\x00"); got != "ab" {
+		t.Errorf("powershell control characters must be stripped: %q", got)
+	}
+	if got := shellQuoteArg("bash", "a\rb"); got != "'a\rb'" {
+		t.Errorf("posix CR must trigger quoting: %q", got)
+	}
+}
+
+func TestJoinNodeRejectsControlCharacters(t *testing.T) {
+	h, _, hostID := newTestHandlersWithHost(t)
+	for _, body := range []string{
+		`{"auth_key":"k\ninject"}`,
+		`{"auth_key":"k","server_url":"https://hs.example.com\r\nx"}`,
+		`{"auth_key":"k","advertise_routes":"10.0.0.0/8\nx"}`,
+		`{"auth_key":"k","hostname":"node\u0000x"}`,
+	} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/network/nodes/"+hostID+"/join", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Params = gin.Params{{Key: "id", Value: hostID}}
+		h.joinNode(c)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("body %q: status = %d, want 400", body, w.Code)
+		}
+	}
+}
+
+func TestPingNodeRejectsControlCharacters(t *testing.T) {
+	h, _, hostID := newTestHandlersWithHost(t)
+	for _, body := range []string{
+		`{"target":"node\r\nx"}`,
+		`{"target":"node\u0000x"}`,
+	} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/network/nodes/"+hostID+"/ping", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Params = gin.Params{{Key: "id", Value: hostID}}
+		h.pingNode(c)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("body %q: status = %d, want 400", body, w.Code)
+		}
+	}
+}
+
+func TestRunJoinTaskPersistsNetfilterWarningBeforeExecFailure(t *testing.T) {
+	h, hub, hostID := newTestHandlersWithHost(t)
+	task, ok := h.tasks.Start(hostID, TaskKindJoin)
+	if !ok {
+		t.Fatal("Start failed")
+	}
+	done := make(chan struct{})
+	go func() {
+		h.runJoinTask(task, hub, joinTaskParams{
+			shell:         "bash",
+			authKey:       "k",
+			netfilterMode: NetfilterAuto,
+		})
+		close(done)
+	}()
+
+	probeMsg, ok := hub.RecvForTest(2 * time.Second)
+	if !ok {
+		t.Fatal("probe exec was not sent")
+	}
+	probe := probeMsg.GetExec()
+	if probe == nil || !strings.Contains(probe.GetCommand(), "===RESOLV===") {
+		t.Fatalf("first exec is not the CGNAT probe: %+v", probeMsg)
+	}
+	hub.DispatchRespForTest(probe.GetExecId(), &agentpb.AgentMessage{
+		Payload: &agentpb.AgentMessage_ExecResult{
+			ExecResult: &agentpb.ExecResult{ExitCode: 127},
+		},
+	})
+
+	joinMsg, ok := hub.RecvForTest(2 * time.Second)
+	if !ok {
+		t.Fatal("tailscale up exec was not sent")
+	}
+	joinExec := joinMsg.GetExec()
+	if joinExec == nil || !strings.Contains(joinExec.GetCommand(), "tailscale up") {
+		t.Fatalf("second exec is not tailscale up: %+v", joinMsg)
+	}
+	got, _ := h.tasks.Get(task.ID)
+	if !strings.Contains(got.Warning, "CGNAT 探测失败") {
+		t.Fatalf("probe warning was not persisted before tailscale up: %q", got.Warning)
+	}
+
+	hub.DispatchRespForTest(joinExec.GetExecId(), nil)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runJoinTask did not finish")
+	}
+	got, _ = h.tasks.Get(task.ID)
+	if got.Status != TaskFailed {
+		t.Fatalf("status = %s, want failed", got.Status)
+	}
+	if !strings.Contains(got.Warning, "CGNAT 探测失败") {
+		t.Fatalf("probe warning lost after tailscale up failure: %q", got.Warning)
 	}
 }
 

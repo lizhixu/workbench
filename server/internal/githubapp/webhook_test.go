@@ -163,3 +163,53 @@ func TestWebhookInFlightConflict(t *testing.T) {
 		t.Fatalf("trigger must not run for in-flight copy, got %d calls", len(trigger.calls))
 	}
 }
+
+// An installation_repositories add or remove changes which token/repo scope
+// the provider may serve. Both actions must invalidate that installation's
+// cached token and any negative repository answers.
+func TestInstallationRepositoriesWebhookInvalidatesProvider(t *testing.T) {
+	for _, action := range []string{"added", "removed"} {
+		t.Run(action, func(t *testing.T) {
+			store := webhookStore(t)
+			seedInstallationRepos(t, store,
+				InstallationRepo{FullName: "acme/web", Private: true},
+				InstallationRepo{FullName: "acme/old", Private: true},
+			)
+			p := NewTokenProvider(store, NewClient())
+			p.mu.Lock()
+			p.cache[11] = cachedToken{token: "old", expiresAt: time.Now().Add(time.Hour)}
+			p.misses["acme/missing"] = time.Now().Add(time.Hour)
+			p.gen = 3
+			p.mu.Unlock()
+
+			h := NewHandlers(store, NewClient(), p, nil, nil)
+			var body string
+			if action == "added" {
+				body = `{"action":"added","installation":{"id":11},` +
+					`"repositories_added":[{"full_name":"acme/new","private":true}]}`
+			} else {
+				body = `{"action":"removed","installation":{"id":11},` +
+					`"repositories_removed":[{"full_name":"acme/old","private":true}]}`
+			}
+			w := webhookRequestWith(t, h, "installation_repositories", "d-provider-"+action, body)
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+			}
+
+			p.mu.Lock()
+			_, cached := p.cache[11]
+			misses := len(p.misses)
+			gen := p.gen
+			p.mu.Unlock()
+			if cached {
+				t.Error("installation token was not invalidated")
+			}
+			if misses != 0 {
+				t.Errorf("misses = %d, want cleared", misses)
+			}
+			if gen != 4 {
+				t.Errorf("gen = %d, want 4", gen)
+			}
+		})
+	}
+}

@@ -19,16 +19,24 @@ type Handlers struct {
 	onUserDeleted func(username string)
 
 	failMu        sync.Mutex
-	loginFails    map[string][]time.Time
+	loginFails    map[string]*loginFailEntry
 	lastFailSweep time.Time
 	onBruteForce  func(username, clientIP string, attempts int)
+}
+
+// loginFailEntry tracks one username+IP bucket: the timestamps of recent
+// failures inside the sliding window and when the brute-force callback last
+// fired, so sustained attacks alert at most once per cooldown window.
+type loginFailEntry struct {
+	stamps       []time.Time
+	lastNotified time.Time
 }
 
 // NewHandlers creates an auth Handlers backed by the given store.
 func NewHandlers(store *Store) *Handlers {
 	return &Handlers{
 		store:      store,
-		loginFails: make(map[string][]time.Time),
+		loginFails: make(map[string]*loginFailEntry),
 	}
 }
 
@@ -112,6 +120,15 @@ func (h *Handlers) Login(c *gin.Context) {
 const (
 	loginFailWindow    = 10 * time.Minute
 	loginFailThreshold = 5
+	// loginFailCooldown bounds how often a sustained attack re-notifies: once
+	// the threshold is crossed, further failures in the same window must not
+	// page again until this much time has elapsed.
+	loginFailCooldown = loginFailWindow
+	// maxLoginFailKeys caps the map so an attacker rotating usernames/IPs
+	// cannot grow it without bound.
+	maxLoginFailKeys = 10000
+	// maxLoginFailStamps caps the per-key timestamp slice.
+	maxLoginFailStamps = 64
 )
 
 // maxLoginNameLen caps how much of an attacker-supplied username is kept in
@@ -148,34 +165,60 @@ func (h *Handlers) recordLoginFailure(username, clientIP string) {
 
 	h.failMu.Lock()
 	if h.loginFails == nil {
-		h.loginFails = make(map[string][]time.Time)
+		h.loginFails = make(map[string]*loginFailEntry)
 	}
 	// A failed login is the only writer, and an attacker can vary the source
 	// IP freely, so drop keys whose whole window has expired at most once per
 	// window instead of letting the map grow without bound.
 	if now.Sub(h.lastFailSweep) >= loginFailWindow {
 		h.lastFailSweep = now
-		for k, ts := range h.loginFails {
-			if len(ts) == 0 || !ts[len(ts)-1].After(cutoff) {
+		for k, ent := range h.loginFails {
+			if ent == nil || len(ent.stamps) == 0 || !ent.stamps[len(ent.stamps)-1].After(cutoff) {
 				delete(h.loginFails, k)
 			}
 		}
 	}
-	prev := h.loginFails[key]
-	kept := make([]time.Time, 0, len(prev)+1)
-	for _, ts := range prev {
+	ent := h.loginFails[key]
+	if ent == nil {
+		// Still enforce a hard cap between sweeps: evict expired buckets first,
+		// then drop arbitrary buckets if the map is still full.
+		if len(h.loginFails) >= maxLoginFailKeys {
+			for k, e := range h.loginFails {
+				if e == nil || len(e.stamps) == 0 || !e.stamps[len(e.stamps)-1].After(cutoff) {
+					delete(h.loginFails, k)
+				}
+			}
+			for k := range h.loginFails {
+				if len(h.loginFails) < maxLoginFailKeys {
+					break
+				}
+				delete(h.loginFails, k)
+			}
+		}
+		ent = &loginFailEntry{}
+		h.loginFails[key] = ent
+	}
+	kept := make([]time.Time, 0, len(ent.stamps)+1)
+	for _, ts := range ent.stamps {
 		if ts.After(cutoff) {
 			kept = append(kept, ts)
 		}
 	}
 	kept = append(kept, now)
-	h.loginFails[key] = kept
+	if len(kept) > maxLoginFailStamps {
+		kept = kept[len(kept)-maxLoginFailStamps:]
+	}
+	ent.stamps = kept
 	count := len(kept)
+	fire := false
+	if count >= loginFailThreshold && now.Sub(ent.lastNotified) >= loginFailCooldown {
+		ent.lastNotified = now
+		fire = true
+	}
 	h.failMu.Unlock()
 
-	// Fire exactly once per window crossing; further failures in the same
-	// window must not re-trigger the callback.
-	if count == loginFailThreshold {
+	// Fire at most once per cooldown window even during a sustained attack.
+	if fire {
 		go h.onBruteForce(TruncateLoginName(username), clientIP, count)
 	}
 }

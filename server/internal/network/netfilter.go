@@ -15,7 +15,7 @@ const (
 	NetfilterOff      = "off"
 )
 
-const cgnatProbeCmd = `printf "===RESOLV===\n"; cat /etc/resolv.conf 2>/dev/null || true; printf "\n"; cat /run/systemd/resolve/resolv.conf 2>/dev/null || true; printf "\n===ROUTES===\n"; (ip -4 route show table main 2>/dev/null || ip route show 2>/dev/null || true)`
+const cgnatProbeCmd = `printf "===RESOLV===\n"; cat /etc/resolv.conf 2>/dev/null || true; printf "\n"; cat /run/systemd/resolve/resolv.conf 2>/dev/null || true; printf "\n===ROUTES===\n"; (ip -4 route show table main 2>/dev/null || ip route show 2>/dev/null || /sbin/ip -4 route show table main 2>/dev/null || /sbin/ip route show 2>/dev/null)`
 
 // cgnatProbeFailedWarning is returned on the join task when the auto-mode
 // CGNAT probe could not run (exec error, timeout, nil result, non-zero exit).
@@ -181,13 +181,17 @@ type cgnatProbe struct {
 }
 
 // evalCGNATProbe turns the raw exec result of cgnatProbeCmd into a cgnatProbe.
-// cgnatProbeCmd ends every sub-command with `|| true`, so a non-zero exit
-// means the probe itself did not run properly and is treated as a failure.
+// Both section markers must be present: a shell that failed before printing
+// them cannot be mistaken for a healthy host with no CGNAT conflict.
 func evalCGNATProbe(res *agentpb.ExecResult, err error) cgnatProbe {
 	if err != nil || res == nil || res.ExitCode != 0 {
 		return cgnatProbe{Failed: true}
 	}
-	conflict, reasons := detectCGNATConflict(string(res.Stdout))
+	out := string(res.Stdout)
+	if !strings.Contains(out, "===RESOLV===") || !strings.Contains(out, "===ROUTES===") {
+		return cgnatProbe{Failed: true}
+	}
+	conflict, reasons := detectCGNATConflict(out)
 	return cgnatProbe{Conflict: conflict, Reasons: reasons}
 }
 

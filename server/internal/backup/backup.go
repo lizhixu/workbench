@@ -77,18 +77,19 @@ type RestoreResult struct {
 
 // Store manages backup archives under <dataDir>/backups.
 type Store struct {
-	mu        sync.Mutex
-	opMu      sync.Mutex
-	dataDir   string
-	backupDir string
-	log       *slog.Logger
-	index     []Meta
-	task      Task
-	policy    Policy
-	s3        S3Targets
-	rename    func(string, string) error // test seam for transaction failures
-	onEvent   func(BackupNotifyEvent)
-	queued    []BackupNotifyEvent // outcomes raised before SetOnEvent was wired
+	mu         sync.Mutex
+	opMu       sync.Mutex
+	dataDir    string
+	backupDir  string
+	log        *slog.Logger
+	index      []Meta
+	task       Task
+	policy     Policy
+	s3         S3Targets
+	rename     func(string, string) error             // test seam for transaction failures
+	createTemp func(string, string) (*os.File, error) // test seam for upload spool failures
+	onEvent    func(BackupNotifyEvent)
+	queued     []BackupNotifyEvent // outcomes raised before SetOnEvent was wired
 }
 
 // maxQueuedEvents bounds the pre-wiring buffer. ApplyPending runs at boot,
@@ -152,7 +153,7 @@ func NewStore(dataDir string, log *slog.Logger) (*Store, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	s := &Store{dataDir: dataDir, log: log, rename: os.Rename}
+	s := &Store{dataDir: dataDir, log: log, rename: os.Rename, createTemp: os.CreateTemp}
 	if dataDir == "" {
 		return s, nil
 	}

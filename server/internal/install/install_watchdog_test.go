@@ -20,8 +20,11 @@ func watchdogSection(t *testing.T, script string) string {
 func TestWindowsWatchdogEscapesSingleQuotes(t *testing.T) {
 	script := windowsInstallScript("https://p.example", "to'k", "pk'1", "")
 	wd := watchdogSection(t, script)
-	if !strings.Contains(wd, "-enroll to''k") {
+	if !strings.Contains(wd, `-enroll "to''k"`) {
 		t.Errorf("token quote not escaped in watchdog:\n%s", wd)
+	}
+	if !strings.Contains(wd, `-upgrade-pubkey "pk''1"`) {
+		t.Errorf("pubkey quote not escaped in watchdog:\n%s", wd)
 	}
 	if strings.Contains(wd, "to'k") || strings.Contains(wd, "pk'1") {
 		t.Errorf("unescaped quote leaked into watchdog:\n%s", wd)

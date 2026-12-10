@@ -104,7 +104,7 @@ async function doSyncAppInstallations() {
   syncingApp.value = true
   try {
     const list = await syncGitHubAppInstallations()
-    if (appStatus.value) appStatus.value.installations = list
+    await loadAppStatus()
     message.success(`已同步 ${list.length} 个安装`)
   } catch (e: any) {
     message.error(e.message || '同步失败')

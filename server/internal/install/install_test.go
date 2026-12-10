@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -164,7 +165,7 @@ func TestInstallScriptUsesGRPCHostOverride(t *testing.T) {
 	h.RegisterRoutes(engine)
 
 	for _, osType := range []string{"linux", "windows"} {
-		req := httptest.NewRequest("GET", "http://www.wx1.us.ci/install?os_type="+osType+"&token=<redacted>", nil)
+		req := httptest.NewRequest("GET", "http://www.wx1.us.ci/install?os_type="+osType+"&token=test-token-123", nil)
 		w := httptest.NewRecorder()
 		engine.ServeHTTP(w, req)
 		if w.Code != http.StatusOK {
@@ -192,7 +193,7 @@ func TestInstallScriptUsesGRPCHostOverride(t *testing.T) {
 
 	// Without an override the script keeps deriving from the panel URL.
 	h.GRPCHostOverride = nil
-	req := httptest.NewRequest("GET", "http://10.0.0.5:18789/install?token=<redacted>", nil)
+	req := httptest.NewRequest("GET", "http://10.0.0.5:18789/install?token=test-token-123", nil)
 	w := httptest.NewRecorder()
 	engine.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -200,6 +201,93 @@ func TestInstallScriptUsesGRPCHostOverride(t *testing.T) {
 	}
 	if body := w.Body.String(); !strings.Contains(body, `WATCHMAN_GRPC="10.0.0.5:9090"`) {
 		t.Fatalf("install script without override does not derive grpc from the panel URL")
+	}
+}
+
+func TestInstallScriptValidatesParameters(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	h := NewHandler(nil, "")
+	engine := gin.New()
+	h.RegisterRoutes(engine)
+
+	bad := []string{
+		"/install?token=bad$token",
+		"/install?token=ok&server=" + url.QueryEscape("http://example.com/$(id)"),
+		"/install?token=ok&server=" + url.QueryEscape("http://example.com/\nid"),
+		"/install?token=ok&server=" + url.QueryEscape(`http://example.com/"`),
+		"/install?token=ok&server=" + url.QueryEscape("ftp://example.com"),
+		"/install?token=ok&server=" + url.QueryEscape("http://example.com/a|b"),
+		"/install?token=ok&server=" + url.QueryEscape("http://example.com:"),
+		"/install?token=ok&server=" + url.QueryEscape("http://example.com:70000"),
+	}
+	for _, target := range bad {
+		req := httptest.NewRequest("GET", target, nil)
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", target, w.Code)
+		}
+	}
+
+	req := httptest.NewRequest("GET", "/install?token=tok.en_1-2&server="+url.QueryEscape("https://panel.example.com:8443"), nil)
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("valid parameters: status = %d, want 200", w.Code)
+	}
+}
+
+func TestInstallScriptValidatesGRPCHostOverride(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	h := NewHandler(nil, "")
+	engine := gin.New()
+	h.RegisterRoutes(engine)
+
+	for _, tc := range []struct {
+		override string
+		want     int
+	}{
+		{"198.51.100.20:9090", http.StatusOK},
+		{"grpc.example.com", http.StatusOK},
+		{"[::1]:9090", http.StatusOK},
+		{"bad host", http.StatusBadRequest},
+		{"host\r\ninject", http.StatusBadRequest},
+		{"'evil'", http.StatusBadRequest},
+		{"example.com:70000", http.StatusBadRequest},
+		{"example.com:", http.StatusBadRequest},
+		{"::1", http.StatusBadRequest},
+	} {
+		h.GRPCHostOverride = func() string { return tc.override }
+		req := httptest.NewRequest("GET", "/install?token=ok", nil)
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		if w.Code != tc.want {
+			t.Errorf("grpc override %q: status = %d, want %d", tc.override, w.Code, tc.want)
+		}
+	}
+}
+
+func TestInstallScriptRejectsNonHexUpgradePubKey(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	h := NewHandler(nil, "")
+	h.UpgradePubKey = "not-hex"
+	engine := gin.New()
+	h.RegisterRoutes(engine)
+
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, httptest.NewRequest("GET", "/install?token=ok", nil))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("non-hex pubkey: status = %d, want 400", w.Code)
+	}
+
+	h.UpgradePubKey = "deadBEEF"
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, httptest.NewRequest("GET", "/install?token=ok", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("hex pubkey: status = %d, want 200", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "-upgrade-pubkey deadBEEF") {
+		t.Fatal("linux script missing upgrade pubkey")
 	}
 }
 
@@ -287,8 +375,8 @@ func TestWindowsInstallScript_WatchdogSelfRelaunch(t *testing.T) {
 	for _, want := range []string{
 		"Get-Process -Name 'watchman-agent'",
 		"Start-Process -FilePath",
-		"-enroll tok123",
-		"-upgrade-pubkey pubkeyhex",
+		`-enroll "tok123"`,
+		`-upgrade-pubkey "pubkeyhex"`,
 		"C:\\ProgramData\\Watchman\\state.json",
 	} {
 		if !strings.Contains(script, want) {
@@ -337,6 +425,33 @@ func TestWindowsInstallScript_WatchdogSelfRelaunch(t *testing.T) {
 	agKill := strings.Index(uninstBlock, `Get-Process -Name "watchman-agent"`)
 	if wdKill == -1 || agKill == -1 || wdKill > agKill {
 		t.Errorf("$Uninstall block must kill watchdog before stopping watchman-agent")
+	}
+
+	if got := strings.Count(script, "$_.ProcessId -ne $PID -and"); got != 2 {
+		t.Errorf("both watchdog kill pipelines must exclude the current process, got %d guards", got)
+	}
+	if !strings.Contains(uninstBlock, "Stop-Process -Force -ErrorAction SilentlyContinue") {
+		t.Errorf("$Uninstall block Stop-Process must use -ErrorAction SilentlyContinue")
+	}
+	if !strings.Contains(script, "-ExecutionTimeLimit (New-TimeSpan -Seconds 0)") {
+		t.Errorf("scheduled task must have no execution time limit")
+	}
+}
+
+func TestWindowsInstallScriptSingleQuotedValues(t *testing.T) {
+	script := windowsInstallScript("https://p.example", "to\u2019k\r\n", "", "")
+	for _, want := range []string{
+		"$WatchmanServer = 'https://p.example'",
+		"$WatchmanGrpc   = 'p.example:9090'",
+		"$WatchmanToken  = 'to''k'",
+		`-enroll "to''k"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("windows script missing %q", want)
+		}
+	}
+	if strings.Contains(script, "\r") || strings.Contains(script, "\u2019") {
+		t.Fatalf("windows script retained CR or a smart single quote")
 	}
 }
 

@@ -282,7 +282,7 @@ func ExtractChangedPaths(body []byte) (paths []string, known bool) {
 // "owner/repo" name: https/ssh/git URLs, with or without a .git suffix,
 // or a bare "owner/repo" string. Anything else yields "".
 func NormalizeRepoURL(raw string) string {
-	s := strings.TrimSpace(raw)
+	s := strings.ToLower(strings.TrimSpace(raw))
 	s = strings.TrimSuffix(s, "/")
 	s = strings.TrimSuffix(s, ".git")
 	if s == "" {
@@ -291,10 +291,10 @@ func NormalizeRepoURL(raw string) string {
 	if idx := strings.Index(s, "github.com"); idx >= 0 {
 		rest := s[idx+len("github.com"):]
 		rest = strings.TrimLeft(rest, "/:")
-		return strings.ToLower(rest)
+		return rest
 	}
 	if strings.Count(s, "/") == 1 && !strings.ContainsAny(s, " :@") {
-		return strings.ToLower(s)
+		return s
 	}
 	return ""
 }

@@ -111,6 +111,8 @@ func TestBuildWindowsDockerMirrorsScript(t *testing.T) {
 		"UTF8Encoding($false)",
 		"WriteAllText",
 		`["https://mirror.example.com"]`,
+		"[string[]](",
+		"Get-Content $cfgPath -Raw -Encoding UTF8",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("script missing %q:\n%s", want, script)

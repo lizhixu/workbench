@@ -107,11 +107,14 @@ func (cp *CertProvider) resolveMaterial(sec settings.PanelSecurityConfig, server
 	if sec.SSLCertID != "" {
 		c, _ = cp.certHub.Get(sec.SSLCertID)
 	}
+	// Prefer a certificate that can actually serve right now (validity window
+	// covering now + private key present) so an expired/renewal-in-progress
+	// record never shadows a good sibling certificate covering the same name.
 	if c == nil && serverName != "" {
-		c, _ = cp.certHub.FindByDomain(serverName)
+		c, _ = cp.certHub.FindUsableByDomain(serverName)
 	}
 	if c == nil && sec.PanelDomain != "" {
-		c, _ = cp.certHub.FindByDomain(sec.PanelDomain)
+		c, _ = cp.certHub.FindUsableByDomain(sec.PanelDomain)
 	}
 	// The arbitrary first-certificate fallback only applies when no domain
 	// is bound. With a domain bound, serving an unrelated certificate would

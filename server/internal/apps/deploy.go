@@ -536,10 +536,11 @@ func (e *Engine) runWithPin(ctx context.Context, app *Application, dep *Deployme
 		composeCmd := fmt.Sprintf("docker compose -f %s -p %s up -d --remove-orphans",
 			shellQuote(composePath), shellQuote("watchman-"+app.ID))
 		if err := e.ensureExternalNetworks(ctx, hub, app.ComposeContent, "compose-net-"+randomToken(4), logBuf); err != nil {
+			note := ""
 			if len(parkedSources) > 0 {
-				e.restoreAdoptedComposeSources(hub, composePath, "watchman-"+app.ID, parkedSources, logBuf)
+				note = e.restoreAdoptedComposeSources(hub, composePath, "watchman-"+app.ID, parkedSources, logBuf)
 			}
-			fail("%v", err)
+			fail("%v%s", err, note)
 			return
 		}
 		logBuf.WriteString("$ " + composeCmd + "\n")

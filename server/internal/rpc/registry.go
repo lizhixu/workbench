@@ -1465,11 +1465,16 @@ func (h *Hub) IsClosed() bool {
 	return h.stream == nil || h.closed
 }
 
-func (h *Hub) bind(stream agentpb.AgentService_ConnectServer) {
+func (h *Hub) bind(stream agentpb.AgentService_ConnectServer) bool {
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return false
+	}
 	h.stream = stream
 	h.mu.Unlock()
 	go h.sendPump(stream)
+	return true
 }
 
 func (h *Hub) unbind() {

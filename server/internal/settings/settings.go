@@ -949,6 +949,13 @@ func verifyCustomPanelPEM(certPEM, keyPEM, domain string) error {
 	if err != nil {
 		return fmt.Errorf("自定义证书解析失败: %v", err)
 	}
+	now := time.Now()
+	if now.Before(leaf.NotBefore) {
+		return fmt.Errorf("自定义证书尚未生效（生效时间 %s）", leaf.NotBefore.Format(time.RFC3339))
+	}
+	if !now.Before(leaf.NotAfter) {
+		return fmt.Errorf("自定义证书已过期（过期时间 %s）", leaf.NotAfter.Format(time.RFC3339))
+	}
 	if err := leaf.VerifyHostname(domain); err != nil {
 		return fmt.Errorf("自定义证书不覆盖域名 %s", domain)
 	}
@@ -958,16 +965,27 @@ func verifyCustomPanelPEM(certPEM, keyPEM, domain string) error {
 // verifyExplicitPanelCert validates the explicit certificate carried by a
 // domain-changing write. Called outside s.mu.
 func (s *Store) verifyExplicitPanelCert(items map[string]json.RawMessage, domain string) error {
-	if id := decodeNonEmptyJSONString(items["security.panel_ssl_cert_id"]); id != "" {
+	mode := explicitPanelSSLMode(items)
+	switch mode {
+	case "custom":
+		certPEM := decodeNonEmptyJSONString(items["security.panel_ssl_cert_pem"])
+		keyPEM := decodeNonEmptyJSONString(items["security.panel_ssl_key_pem"])
+		if certPEM == "" || keyPEM == "" {
+			return fmt.Errorf("证书来源为自定义时需同时提供证书与私钥")
+		}
+		return verifyCustomPanelPEM(certPEM, keyPEM, domain)
+	case "cert_center":
+		id := decodeNonEmptyJSONString(items["security.panel_ssl_cert_id"])
+		if id == "" {
+			return fmt.Errorf("证书来源为证书中心时需提供证书 ID")
+		}
 		if v := s.getPanelCertVerifier(); v != nil {
 			return v(id, domain)
 		}
 		return nil
+	default:
+		return fmt.Errorf("未知的证书来源: %s", mode)
 	}
-	return verifyCustomPanelPEM(
-		decodeNonEmptyJSONString(items["security.panel_ssl_cert_pem"]),
-		decodeNonEmptyJSONString(items["security.panel_ssl_key_pem"]),
-		domain)
 }
 
 func (s *Store) servingStateProvider() func() ServingState {
@@ -1177,6 +1195,31 @@ func itemsHaveExplicitCert(items map[string]json.RawMessage) bool {
 		decodeNonEmptyJSONString(items["security.panel_ssl_key_pem"]) != ""
 }
 
+// explicitPanelSSLMode resolves the certificate source a domain-changing write
+// intends to use. An explicit "custom" / "cert_center" value wins; otherwise
+// it is inferred from the certificate material actually present, so the stored
+// mode can never disagree with the stored cert_id / PEMs.
+func explicitPanelSSLMode(items map[string]json.RawMessage) string {
+	mode := ""
+	if raw, ok := items["security.panel_ssl_mode"]; ok {
+		var v string
+		if json.Unmarshal(raw, &v) == nil {
+			mode = strings.TrimSpace(v)
+		}
+	}
+	if mode == "custom" || mode == "cert_center" {
+		return mode
+	}
+	if decodeNonEmptyJSONString(items["security.panel_ssl_cert_id"]) != "" {
+		return "cert_center"
+	}
+	if decodeNonEmptyJSONString(items["security.panel_ssl_cert_pem"]) != "" ||
+		decodeNonEmptyJSONString(items["security.panel_ssl_key_pem"]) != "" {
+		return "custom"
+	}
+	return "cert_center"
+}
+
 // resetPanelCertOnDomainChange inspects a system-scope write: if it changes
 // security.panel_domain (including unbinding), it reconciles SSL keys in place:
 //   - If the same write supplies an explicit certificate (cert_id or custom PEM),
@@ -1203,17 +1246,16 @@ func (s *Store) resetPanelCertOnDomainChange(normed map[string]json.RawMessage, 
 	}
 
 	if next != "" && itemsHaveExplicitCert(normed) {
-		if decodeNonEmptyJSONString(normed["security.panel_ssl_cert_id"]) != "" {
-			if _, hasMode := normed["security.panel_ssl_mode"]; !hasMode {
-				normed["security.panel_ssl_mode"] = json.RawMessage(`"cert_center"`)
-			}
+		// Honor the explicit mode when supplied; otherwise infer it from the
+		// provided material. The verified mode is written unconditionally so
+		// the stored mode and the stored cert material can never contradict.
+		if explicitPanelSSLMode(normed) == "custom" {
+			normed["security.panel_ssl_mode"] = json.RawMessage(`"custom"`)
+			normed["security.panel_ssl_cert_id"] = json.RawMessage(`""`)
+		} else {
+			normed["security.panel_ssl_mode"] = json.RawMessage(`"cert_center"`)
 			normed["security.panel_ssl_cert_pem"] = json.RawMessage(`""`)
 			normed["security.panel_ssl_key_pem"] = json.RawMessage(`""`)
-		} else {
-			if _, hasMode := normed["security.panel_ssl_mode"]; !hasMode {
-				normed["security.panel_ssl_mode"] = json.RawMessage(`"custom"`)
-			}
-			normed["security.panel_ssl_cert_id"] = json.RawMessage(`""`)
 		}
 		if _, hasForce := normed["security.panel_force_https"]; !hasForce {
 			normed["security.panel_force_https"] = json.RawMessage("false")

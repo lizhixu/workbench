@@ -97,6 +97,7 @@ export const actionLabels: Record<string, string> = {
   docker_op: 'Docker 操作',
   docker_mirrors: '配置镜像加速',
   docker_install: '一键安装 Docker',
+  system_cleanup: '系统清理',
   app_install: '安装应用',
   app_uninstall: '卸载应用',
   // 会话

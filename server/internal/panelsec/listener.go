@@ -42,6 +42,9 @@ type DynamicListener struct {
 	conns     chan net.Conn
 	errs      chan error
 	done      chan struct{}
+	// sniffSem bounds the number of concurrent sniff goroutines so a flood of
+	// half-open connections cannot spawn unbounded goroutines.
+	sniffSem chan struct{}
 }
 
 // NewDynamicListener builds a sniffing dynamic TLS listener.
@@ -58,6 +61,7 @@ func NewDynamicListener(inner net.Listener, tlsConfig *tls.Config, st *settings.
 		conns:        make(chan net.Conn),
 		errs:         make(chan error),
 		done:         make(chan struct{}),
+		sniffSem:     make(chan struct{}, 512),
 	}
 }
 
@@ -87,12 +91,21 @@ func (l *DynamicListener) acceptLoop() {
 			time.Sleep(20 * time.Millisecond)
 			continue
 		}
-		go l.sniff(raw)
+		// Bound concurrent sniffs: acquire a token without blocking the accept
+		// loop; if all workers are busy, drop the connection instead of piling
+		// up goroutines.
+		select {
+		case l.sniffSem <- struct{}{}:
+			go l.sniff(raw)
+		default:
+			_ = raw.Close()
+		}
 	}
 }
 
 // sniff classifies one connection off the Accept path.
 func (l *DynamicListener) sniff(raw net.Conn) {
+	defer func() { <-l.sniffSem }()
 	_ = raw.SetReadDeadline(time.Now().Add(l.sniffTimeout))
 	var b [1]byte
 	n, err := raw.Read(b[:])

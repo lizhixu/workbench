@@ -643,6 +643,20 @@ func (h *Handlers) joinNode(c *gin.Context) {
 	if serverURL == "" && globalCfg.ControlPlane == "headscale" {
 		serverURL = globalCfg.ServerURL
 	}
+	for _, field := range []struct {
+		name  string
+		value string
+	}{
+		{"auth_key", authKey},
+		{"server_url", serverURL},
+		{"advertise_routes", req.AdvertiseRoutes},
+		{"hostname", req.Hostname},
+	} {
+		if containsExecControlChars(field.value) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "参数 " + field.name + " 包含非法控制字符"})
+			return
+		}
+	}
 
 	// Fail fast when the control plane is dead: without this the join
 	// burns the full 90s exec budget on `tailscale up` fetching a
@@ -745,6 +759,7 @@ func (h *Handlers) runJoinTask(task *NetworkTask, hub *rpc.Hub, p joinTaskParams
 		probe = evalCGNATProbe(h.runExecWithTimeout(hub, cgnatProbeCmd, p.shell, 10))
 	}
 	nf := resolveNetfilterMode(p.isWindows, p.netfilterMode, hasRouterRole, probe)
+	h.tasks.SetJoinNetfilter(task, nf.EffectiveMode, nf.Warning)
 	cmd := strings.Join(buildJoinArgs(p.shell, p.authKey, p.serverURL, p.acceptRoutes, p.advertiseRoutes, p.advertiseExitNode, p.hostname, p.reset, nf.EffectiveMode), " ")
 
 	res, err := h.runExecWithTimeout(hub, cmd, p.shell, 90)
@@ -793,7 +808,6 @@ func (h *Handlers) runJoinTask(task *NetworkTask, hub *rpc.Hub, p joinTaskParams
 	_ = h.store.SetNodeStatus(st)
 
 	h.tasks.SetJoinResult(task, ipStr, p.prevIP, p.prevIP != "" && ipStr != "" && p.prevIP != ipStr)
-	h.tasks.SetJoinNetfilter(task, nf.EffectiveMode, nf.Warning)
 	successMsg := "成功加入异地虚拟网络！"
 	successDetail := ""
 	if nf.AutoMitigated {
@@ -918,6 +932,10 @@ func (h *Handlers) pingNode(c *gin.Context) {
 	var req PingRequest
 	if err := c.ShouldBindJSON(&req); err != nil || req.Target == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "必须指定目标虚拟 IP 或节点名"})
+		return
+	}
+	if containsExecControlChars(req.Target) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "目标地址包含非法控制字符"})
 		return
 	}
 	if req.Count <= 0 || req.Count > 10 {
@@ -1067,16 +1085,31 @@ func pingFailureHint(output, execErr string) string {
 	}
 }
 
+func containsExecControlChars(s string) bool {
+	return strings.ContainsAny(s, "\r\n\x00")
+}
+
 // shellQuoteArg quotes a value so it survives being embedded in a shell
 // command string executed by the agent. Quoting follows the target shell:
 // PowerShell single-quoted strings escape an embedded quote by doubling it
 // (”), POSIX shells use '\”. Values without special characters are returned
 // unchanged.
 func shellQuoteArg(shell, s string) string {
+	if shell == "powershell" {
+		s = strings.NewReplacer(
+			"\r", "",
+			"\n", "",
+			"\x00", "",
+			"\u2018", "'",
+			"\u2019", "'",
+			"\u201a", "'",
+			"\u201b", "'",
+		).Replace(s)
+	}
 	if s == "" {
 		return "''"
 	}
-	if !strings.ContainsAny(s, " \t\n'\"$&|;<>()\\`*?[]#!{}~") {
+	if !strings.ContainsAny(s, " \t\r\n'\"$&|;<>()\\`*?[]#!{}~\u2018\u2019\u201a\u201b") {
 		return s
 	}
 	if shell == "powershell" {

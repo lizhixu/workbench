@@ -5,7 +5,9 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,7 +23,11 @@ func newTestStore(t *testing.T) *Store {
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
 	}
+	var s *Store
 	t.Cleanup(func() {
+		if s != nil {
+			s.Wait()
+		}
 		var rerr error
 		for i := 0; i < 10; i++ {
 			if rerr = os.RemoveAll(dir); rerr == nil {
@@ -31,7 +37,7 @@ func newTestStore(t *testing.T) *Store {
 		}
 		t.Logf("cleanup temp dir %s: %v", dir, rerr)
 	})
-	s, err := NewStore(dir, slog.Default())
+	s, err = NewStore(dir, slog.Default())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -66,9 +72,7 @@ func TestAddSampleProbeResults(t *testing.T) {
 	if pts[1].NetProbe != nil {
 		t.Fatalf("sample without probe data should have nil NetProbe, got %v", pts[1].NetProbe)
 	}
-	// AddSample persists asynchronously; let the writer finish so the temp
-	// dir can be cleaned up without racing it.
-	time.Sleep(100 * time.Millisecond)
+	s.Wait()
 }
 
 // Old JSONL records without net_probe still deserialize (NetProbe nil).
@@ -180,5 +184,21 @@ func TestStoreLatest(t *testing.T) {
 	}
 	if pt.Timestamp != now-60 || pt.MonthRx != 200 || pt.MonthTx != 80 {
 		t.Fatalf("Latest = %+v, want ts=%d month_rx=200 month_tx=80", pt, now-60)
+	}
+}
+
+func TestStoreWaitFlushesAsyncWrites(t *testing.T) {
+	s := newTestStore(t)
+	const ts int64 = 1700000000
+	s.AddSample("h1", &agentpb.MetricsSample{Ts: ts})
+	s.Wait()
+
+	path := filepath.Join(s.dataDir, "h1", time.Unix(ts, 0).UTC().Format("2006-01-02")+".jsonl")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read async write: %v", err)
+	}
+	if !strings.Contains(string(data), `"ts":1700000000`) {
+		t.Fatalf("async write missing sample: %s", data)
 	}
 }

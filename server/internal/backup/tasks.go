@@ -189,10 +189,15 @@ func (s *Store) StartRestoreUpload(r io.Reader, actor, passphrase string) (Task,
 	if err != nil {
 		return Task{}, err
 	}
-	f, err := os.CreateTemp(s.backupDir, ".upload-*")
+	createTemp := s.createTemp
+	if createTemp == nil {
+		createTemp = os.CreateTemp
+	}
+	f, err := createTemp(s.backupDir, ".upload-*")
 	if err != nil {
 		s.endTask(nil, nil, err)
 		s.opMu.Unlock()
+		s.emitEvent(BackupNotifyEvent{Kind: "restore_failed", Error: err.Error()})
 		return Task{}, err
 	}
 	name := f.Name()

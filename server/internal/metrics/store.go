@@ -66,6 +66,7 @@ type probeAcc struct {
 // Store handles metric persistence and downsampling.
 type Store struct {
 	mu       sync.RWMutex
+	writeWG  sync.WaitGroup
 	dataDir  string
 	log      *slog.Logger
 	memCache map[string][]Point // host_id -> recent points
@@ -142,8 +143,18 @@ func (s *Store) AddSample(hostID string, m *agentpb.MetricsSample) {
 	s.memCache[hostID] = pts
 	s.mu.Unlock()
 
-	// Append to daily partitioned file asynchronously or inline
-	go s.appendToFile(hostID, pt)
+	// Append to daily partitioned file asynchronously. Wait tracks these
+	// writers so tests and shutdown paths can drain them deterministically.
+	s.writeWG.Add(1)
+	go func() {
+		defer s.writeWG.Done()
+		s.appendToFile(hostID, pt)
+	}()
+}
+
+// Wait blocks until all asynchronous metric writes started by AddSample finish.
+func (s *Store) Wait() {
+	s.writeWG.Wait()
 }
 
 func (s *Store) appendToFile(hostID string, pt Point) {

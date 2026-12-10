@@ -3,6 +3,7 @@ package backup
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,30 @@ import (
 
 	"watchman/server/internal/snapshots"
 )
+
+// A spool file that cannot be created is still a restore failure and must be
+// reported to the notification center, not just returned to the caller.
+func TestRestoreUploadTempFailureEmitsRestoreFailed(t *testing.T) {
+	s, _ := newTestStore(t)
+	s.createTemp = func(string, string) (*os.File, error) {
+		return nil, errors.New("spool unavailable")
+	}
+	events := make(chan BackupNotifyEvent, 1)
+	s.SetOnEvent(func(ev BackupNotifyEvent) { events <- ev })
+
+	if _, err := s.StartRestoreUpload(strings.NewReader("payload"), "tester", ""); err == nil {
+		t.Fatal("expected the temp-file failure to be returned")
+	}
+
+	select {
+	case ev := <-events:
+		if ev.Kind != "restore_failed" || !strings.Contains(ev.Error, "spool unavailable") {
+			t.Fatalf("event = %+v, want restore_failed with the spool error", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("restore_failed event was not emitted")
+	}
+}
 
 func awaitTask(t *testing.T, s *Store) Task {
 	t.Helper()

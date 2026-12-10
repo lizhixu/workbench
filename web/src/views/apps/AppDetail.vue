@@ -3255,10 +3255,10 @@ ${loginBlock}
 // 仓库清单里。仓库地址归一化与后端 NormalizeRepoURL 同款。
 const githubAppStatus = ref<GitHubAppStatus | null>(null)
 function normalizeRepoUrl(raw: string): string {
-  let s = (raw || '').trim().replace(/\/$/, '').replace(/\.git$/, '')
+  const s = (raw || '').trim().toLowerCase().replace(/\/$/, '').replace(/\.git$/, '')
   const idx = s.indexOf('github.com')
-  if (idx >= 0) return s.slice(idx + 'github.com'.length).replace(/^[/:]+/, '').toLowerCase()
-  if ((s.match(/\//g) || []).length === 1 && !/[:@ ]/.test(s)) return s.toLowerCase()
+  if (idx >= 0) return s.slice(idx + 'github.com'.length).replace(/^[/:]+/, '')
+  if ((s.match(/\//g) || []).length === 1 && !/[:@ ]/.test(s)) return s
   return ''
 }
 const appManagedByGitHubApp = computed(() => {
@@ -3925,7 +3925,7 @@ onUnmounted(() => {
                   <NButton size="tiny" type="primary" @click="router.push('/settings?s=git')">
                     前往代码源集成
                   </NButton>
-                  <NButton v-if="canWrite" size="tiny" secondary @click="showEdit = true">
+                  <NButton v-if="canWrite" size="tiny" secondary @click="openEdit()">
                     编辑应用配置
                   </NButton>
                 </NSpace>

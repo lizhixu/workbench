@@ -70,6 +70,30 @@ func clonePerms(src map[string]string) map[string]string {
 	return dst
 }
 
+func cloneRepos(src []InstallationRepo) []InstallationRepo {
+	if src == nil {
+		return nil
+	}
+	return append([]InstallationRepo(nil), src...)
+}
+
+func cloneInstallation(inst Installation) Installation {
+	inst.Permissions = clonePerms(inst.Permissions)
+	inst.Repos = cloneRepos(inst.Repos)
+	return inst
+}
+
+func cloneInstallations(src []Installation) []Installation {
+	if src == nil {
+		return nil
+	}
+	out := make([]Installation, len(src))
+	for i, inst := range src {
+		out[i] = cloneInstallation(inst)
+	}
+	return out
+}
+
 // DegradedRepo is a private repository that lost GitHub App coverage when the
 // installation was uninstalled or the repository was removed from it. Only
 // private repositories are recorded: public ones still clone anonymously, so
@@ -151,10 +175,13 @@ func (s *Store) load() error {
 }
 
 func (s *Store) saveLocked() error {
+	return s.saveStateLocked(fileState{Config: s.config, Installations: s.installations, DegradedRepos: s.degraded})
+}
+
+func (s *Store) saveStateLocked(state fileState) error {
 	if err := os.MkdirAll(s.dir, 0755); err != nil {
 		return err
 	}
-	state := fileState{Config: s.config, Installations: s.installations, DegradedRepos: s.degraded}
 	b, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err
@@ -163,7 +190,20 @@ func (s *Store) saveLocked() error {
 	if err := os.WriteFile(tmp, b, 0600); err != nil {
 		return err
 	}
+	defer os.Remove(tmp)
 	return os.Rename(tmp, s.filePath())
+}
+
+// commitLocked persists the candidate snapshot first and only then swaps it
+// into memory. A failed write leaves the live records exactly as they were,
+// so a webhook 5xx can be redelivered without a half-applied cache.
+func (s *Store) commitLocked(installations []Installation, degraded []DegradedRepo) error {
+	if err := s.saveStateLocked(fileState{Config: s.config, Installations: installations, DegradedRepos: degraded}); err != nil {
+		return err
+	}
+	s.installations = installations
+	s.degraded = degraded
+	return nil
 }
 
 // Configured reports whether a GitHub App has been set up.
@@ -216,8 +256,7 @@ func (s *Store) Installations() []Installation {
 	defer s.mu.RUnlock()
 	out := make([]Installation, len(s.installations))
 	for i, inst := range s.installations {
-		inst.Permissions = clonePerms(inst.Permissions)
-		out[i] = inst
+		out[i] = cloneInstallation(inst)
 	}
 	return out
 }
@@ -282,9 +321,11 @@ func (s *Store) UpsertInstallation(inst Installation) error {
 func (s *Store) PatchInstallationRepos(base Installation, add []InstallationRepo, remove []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	installations := cloneInstallations(s.installations)
+	degraded := append([]DegradedRepo(nil), s.degraded...)
 	idx := -1
-	for i := range s.installations {
-		if s.installations[i].ID == base.ID {
+	for i := range installations {
+		if installations[i].ID == base.ID {
 			idx = i
 			break
 		}
@@ -293,10 +334,10 @@ func (s *Store) PatchInstallationRepos(base Installation, add []InstallationRepo
 		base.Repos = nil
 		base.Permissions = clonePerms(base.Permissions)
 		base.UpdatedAt = time.Now()
-		s.installations = append(s.installations, base)
-		idx = len(s.installations) - 1
+		installations = append(installations, base)
+		idx = len(installations) - 1
 	}
-	repos := s.installations[idx].Repos
+	repos := installations[idx].Repos
 	for _, r := range add {
 		name := strings.ToLower(strings.TrimSpace(r.FullName))
 		if name == "" {
@@ -316,7 +357,7 @@ func (s *Store) PatchInstallationRepos(base Installation, add []InstallationRepo
 		}
 		// A repository re-added to the installation regains coverage: drop
 		// the degradation prompt recorded when it was removed.
-		s.clearDegradedLocked(name)
+		degraded = clearDegraded(degraded, name)
 	}
 	if len(remove) > 0 {
 		drop := make(map[string]struct{}, len(remove))
@@ -325,7 +366,7 @@ func (s *Store) PatchInstallationRepos(base Installation, add []InstallationRepo
 				drop[name] = struct{}{}
 			}
 		}
-		kept := repos[:0]
+		kept := make([]InstallationRepo, 0, len(repos))
 		for _, r := range repos {
 			if _, gone := drop[strings.ToLower(r.FullName)]; !gone {
 				kept = append(kept, r)
@@ -333,9 +374,9 @@ func (s *Store) PatchInstallationRepos(base Installation, add []InstallationRepo
 		}
 		repos = kept
 	}
-	s.installations[idx].Repos = repos
-	s.installations[idx].UpdatedAt = time.Now()
-	return s.saveLocked()
+	installations[idx].Repos = repos
+	installations[idx].UpdatedAt = time.Now()
+	return s.commitLocked(installations, degraded)
 }
 
 // RemoveInstallationAndMarkDegraded drops one installation record and records
@@ -345,9 +386,11 @@ func (s *Store) PatchInstallationRepos(base Installation, add []InstallationRepo
 func (s *Store) RemoveInstallationAndMarkDegraded(id int64, reason string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	installations := cloneInstallations(s.installations)
+	degraded := append([]DegradedRepo(nil), s.degraded...)
 	idx := -1
-	for i := range s.installations {
-		if s.installations[i].ID == id {
+	for i := range installations {
+		if installations[i].ID == id {
 			idx = i
 			break
 		}
@@ -355,10 +398,10 @@ func (s *Store) RemoveInstallationAndMarkDegraded(id int64, reason string) error
 	if idx < 0 {
 		return nil
 	}
-	removed := s.installations[idx]
-	s.installations = append(s.installations[:idx], s.installations[idx+1:]...)
-	s.markDegradedLocked(removed.Repos, reason)
-	return s.saveLocked()
+	removed := installations[idx]
+	installations = append(installations[:idx], installations[idx+1:]...)
+	degraded, _ = markDegraded(installations, degraded, removed.Repos, reason)
+	return s.commitLocked(installations, degraded)
 }
 
 // RemoveInstallation drops one installation record.
@@ -383,10 +426,73 @@ func (s *Store) RemoveInstallation(id int64) error {
 func (s *Store) MarkReposDegraded(repos []InstallationRepo, reason string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.markDegradedLocked(repos, reason) {
+	installations := cloneInstallations(s.installations)
+	degraded, changed := markDegraded(installations, append([]DegradedRepo(nil), s.degraded...), repos, reason)
+	if !changed {
 		return nil
 	}
-	return s.saveLocked()
+	return s.commitLocked(installations, degraded)
+}
+
+// RemoveInstallationReposAndMarkDegraded atomically drops repository names
+// from one installation and records the degraded ones in the same persisted
+// update. The webhook handler uses this instead of a patch followed by a
+// separate mark, which could leave a repo removed from coverage but never
+// surfaced as degraded when the second write failed.
+func (s *Store) RemoveInstallationReposAndMarkDegraded(instID int64, removed []string, degradedNames []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	installations := cloneInstallations(s.installations)
+	degraded := append([]DegradedRepo(nil), s.degraded...)
+	changed := false
+	if len(removed) > 0 {
+		drop := make(map[string]struct{}, len(removed))
+		for _, name := range removed {
+			if name = strings.ToLower(strings.TrimSpace(name)); name != "" {
+				drop[name] = struct{}{}
+			}
+		}
+		for i := range installations {
+			if installations[i].ID != instID {
+				continue
+			}
+			repos := installations[i].Repos
+			kept := make([]InstallationRepo, 0, len(repos))
+			for _, r := range repos {
+				if _, gone := drop[strings.ToLower(r.FullName)]; !gone {
+					kept = append(kept, r)
+				}
+			}
+			installations[i].Repos = kept
+			installations[i].UpdatedAt = time.Now()
+			changed = true
+			break
+		}
+	}
+	for _, name := range degradedNames {
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "" || coveredIn(installations, name) {
+			continue
+		}
+		entry := DegradedRepo{FullName: name, Reason: DegradeReasonRepositoryRemoved, RemovedAt: time.Now()}
+		replaced := false
+		for i := range degraded {
+			if strings.EqualFold(degraded[i].FullName, name) {
+				degraded[i] = entry
+				replaced = true
+				changed = true
+				break
+			}
+		}
+		if !replaced {
+			degraded = append(degraded, entry)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return s.commitLocked(installations, degraded)
 }
 
 // DegradedRepos returns a copy of the degradation list, sorted by name so the
@@ -403,7 +509,11 @@ func (s *Store) DegradedRepos() []DegradedRepo {
 // coveredLocked reports whether an active installation's cached repo list
 // still covers the repository.
 func (s *Store) coveredLocked(name string) bool {
-	for _, inst := range s.installations {
+	return coveredIn(s.installations, name)
+}
+
+func coveredIn(installations []Installation, name string) bool {
+	for _, inst := range installations {
 		if inst.Suspended {
 			continue
 		}
@@ -416,46 +526,46 @@ func (s *Store) coveredLocked(name string) bool {
 	return false
 }
 
-// markDegradedLocked upserts degradation entries for private repos that are
-// no longer covered. Returns whether the list changed.
-func (s *Store) markDegradedLocked(repos []InstallationRepo, reason string) bool {
+// markDegraded upserts degradation entries for private repos that are no
+// longer covered. It mutates only the caller-supplied candidate list and
+// returns whether that list changed.
+func markDegraded(installations []Installation, entries []DegradedRepo, repos []InstallationRepo, reason string) ([]DegradedRepo, bool) {
 	changed := false
 	for _, r := range repos {
 		name := strings.ToLower(strings.TrimSpace(r.FullName))
-		if name == "" || !r.Private || s.coveredLocked(name) {
+		if name == "" || !r.Private || coveredIn(installations, name) {
 			continue
 		}
 		entry := DegradedRepo{FullName: name, Reason: reason, RemovedAt: time.Now()}
 		replaced := false
-		for i := range s.degraded {
-			if strings.EqualFold(s.degraded[i].FullName, name) {
-				s.degraded[i] = entry
+		for i := range entries {
+			if strings.EqualFold(entries[i].FullName, name) {
+				entries[i] = entry
 				replaced = true
 				changed = true
 				break
 			}
 		}
 		if !replaced {
-			s.degraded = append(s.degraded, entry)
+			entries = append(entries, entry)
 			changed = true
 		}
 	}
-	return changed
+	return entries, changed
 }
 
-// clearDegradedLocked drops the entry for one repository.
-func (s *Store) clearDegradedLocked(name string) {
-	kept := s.degraded[:0]
-	for _, d := range s.degraded {
+// clearDegraded drops the entry for one repository from a candidate list.
+func clearDegraded(entries []DegradedRepo, name string) []DegradedRepo {
+	kept := make([]DegradedRepo, 0, len(entries))
+	for _, d := range entries {
 		if !strings.EqualFold(d.FullName, name) {
 			kept = append(kept, d)
 		}
 	}
 	if len(kept) == 0 {
-		s.degraded = nil
-		return
+		return nil
 	}
-	s.degraded = kept
+	return kept
 }
 
 // pruneCoveredDegradedLocked drops entries whose repo is covered again.
@@ -487,7 +597,7 @@ func (s *Store) FindInstallationForRepo(normalizedRepo string) (Installation, bo
 		}
 		for _, r := range inst.Repos {
 			if strings.EqualFold(r.FullName, normalizedRepo) {
-				return inst, true
+				return cloneInstallation(inst), true
 			}
 		}
 	}

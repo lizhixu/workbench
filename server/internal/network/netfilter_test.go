@@ -139,9 +139,36 @@ func TestEvalCGNATProbe(t *testing.T) {
 	if p := evalCGNATProbe(&agentpb.ExecResult{ExitCode: 127}, nil); !p.Failed {
 		t.Errorf("non-zero exit must mark probe failed: %+v", p)
 	}
-	p := evalCGNATProbe(&agentpb.ExecResult{Stdout: []byte("===RESOLV===\nnameserver 100.100.2.136\n")}, nil)
+	p := evalCGNATProbe(&agentpb.ExecResult{Stdout: []byte("===RESOLV===\nnameserver 100.100.2.136\n===ROUTES===\n")}, nil)
 	if p.Failed || !p.Conflict || len(p.Reasons) != 1 {
 		t.Errorf("unexpected probe: %+v", p)
+	}
+	for _, out := range []string{
+		"",
+		"nameserver 100.100.2.136\n===ROUTES===\n",
+		"===RESOLV===\nnameserver 100.100.2.136\n",
+	} {
+		if p := evalCGNATProbe(&agentpb.ExecResult{Stdout: []byte(out)}, nil); !p.Failed {
+			t.Errorf("missing markers in %q must fail: %+v", out, p)
+		}
+	}
+}
+
+func TestCGNATProbeCmdDoesNotSwallowIPFailure(t *testing.T) {
+	if strings.Contains(cgnatProbeCmd, "ip route show 2>/dev/null || true") {
+		t.Fatal("route probe must fail loudly when every ip invocation fails")
+	}
+	for _, want := range []string{
+		"ip -4 route show table main",
+		"ip route show",
+		"/sbin/ip -4 route show table main",
+		"/sbin/ip route show",
+		"===RESOLV===",
+		"===ROUTES===",
+	} {
+		if !strings.Contains(cgnatProbeCmd, want) {
+			t.Errorf("cgnatProbeCmd missing %q", want)
+		}
 	}
 }
 

@@ -138,6 +138,9 @@ type Store struct {
 	// Deferred persistence: markDirty arms a single timer; Flush writes once.
 	flushMu    sync.Mutex
 	flushTimer *time.Timer
+	// flushGen disambiguates timers: a stale timer callback must not clear a
+	// newer timer that was armed after it fired.
+	flushGen   uint64
 	flushDelay time.Duration
 	dirty      bool
 	closed     bool
@@ -307,15 +310,27 @@ func (s *Store) snapshotForPersistLocked() persisted {
 		rules = append(rules, r)
 	}
 	events := make([]*Event, len(s.events))
-	copy(events, s.events)
+	// Value-clone every event so the marshalled snapshot is decoupled from the
+	// live records: a later mutation of s.events (resolve/ack) must not leak
+	// into a snapshot that another goroutine is still serialising.
+	for i, e := range s.events {
+		cp := *e
+		events[i] = &cp
+	}
 	if len(events) > 500 {
 		events = events[len(events)-500:]
+	}
+	// Deep-copy scenarios into a fresh map so the snapshot never shares the
+	// live map with a concurrent UpdateScenarios.
+	scenarios := make(map[string]ScenarioPref, len(s.scenarios))
+	for k, v := range s.scenarios {
+		scenarios[k] = v
 	}
 	return persisted{
 		Rules:     rules,
 		Events:    events,
 		Webhook:   s.webhook,
-		Scenarios: s.scenarios,
+		Scenarios: scenarios,
 	}
 }
 
@@ -375,13 +390,21 @@ func (s *Store) markDirty() {
 		return
 	}
 	if s.flushTimer == nil {
-		s.flushTimer = time.AfterFunc(s.flushDelay, s.flushFromTimer)
+		s.flushGen++
+		gen := s.flushGen
+		s.flushTimer = time.AfterFunc(s.flushDelay, func() { s.flushFromTimer(gen) })
 	}
 	s.flushMu.Unlock()
 }
 
-func (s *Store) flushFromTimer() {
+func (s *Store) flushFromTimer(gen uint64) {
 	s.flushMu.Lock()
+	// A stale timer firing after Flush stopped/replaced it must not clobber a
+	// newer timer (nor flush on its behalf): the live timer owns the write.
+	if s.flushGen != gen {
+		s.flushMu.Unlock()
+		return
+	}
 	s.flushTimer = nil
 	s.flushMu.Unlock()
 	_ = s.Flush()
@@ -416,7 +439,13 @@ func (s *Store) Close() error {
 	s.flushMu.Lock()
 	s.closed = true
 	s.flushMu.Unlock()
-	return s.Flush()
+	err := s.Flush()
+	// Wait for any in-flight persist() to finish writing and renaming
+	// alerts.json before returning, so shutdown never races a background
+	// flush that would otherwise keep writing after the process exits.
+	s.persistMu.Lock()
+	s.persistMu.Unlock()
+	return err
 }
 
 // ---- Rules ----
@@ -470,11 +499,17 @@ func (s *Store) ListEvents(limit int) []*Event {
 	defer s.mu.RUnlock()
 	if limit > 0 && len(s.events) > limit {
 		out := make([]*Event, limit)
-		copy(out, s.events[len(s.events)-limit:])
+		for i, e := range s.events[len(s.events)-limit:] {
+			cp := *e
+			out[i] = &cp
+		}
 		return out
 	}
 	out := make([]*Event, len(s.events))
-	copy(out, s.events)
+	for i, e := range s.events {
+		cp := *e
+		out[i] = &cp
+	}
 	return out
 }
 
@@ -500,7 +535,8 @@ func (s *Store) QueryEvents(limit int, f EventFilter) []*Event {
 		if f.Status == "resolved" && !e.Resolved {
 			continue
 		}
-		out = append(out, e)
+		cp := *e
+		out = append(out, &cp)
 	}
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]

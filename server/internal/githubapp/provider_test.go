@@ -402,3 +402,67 @@ func TestInstallationTokenForRepoNegativeCache(t *testing.T) {
 		t.Fatalf("reset did not clear the negative cache: %d lookups, want 2", got)
 	}
 }
+
+// Repository add/remove webhooks change an installation's effective scope.
+// InvalidateInstallation must drop that installation's token, clear negative
+// answers, and bump gen so an in-flight mint under the old scope is discarded.
+func TestInvalidateInstallation(t *testing.T) {
+	p := newTokenTestProvider(t)
+	p.mu.Lock()
+	p.cache[11] = cachedToken{token: "old", expiresAt: time.Now().Add(time.Hour)}
+	p.cache[22] = cachedToken{token: "other", expiresAt: time.Now().Add(time.Hour)}
+	p.misses["acme/missing"] = time.Now().Add(time.Hour)
+	p.gen = 7
+	p.mu.Unlock()
+
+	p.InvalidateInstallation(11)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, ok := p.cache[11]; ok {
+		t.Error("installation 11 token should have been dropped")
+	}
+	if _, ok := p.cache[22]; !ok {
+		t.Error("unrelated installation 22 token must stay cached")
+	}
+	if len(p.misses) != 0 {
+		t.Errorf("misses = %+v, want cleared", p.misses)
+	}
+	if p.gen != 8 {
+		t.Errorf("gen = %d, want 8", p.gen)
+	}
+}
+
+// A burst of uncovered repositories must never grow the negative cache past
+// maxRepoMisses; the oldest entries are evicted to make room.
+func TestNegativeCacheStaysBounded(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/acme/fresh-miss/installation", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	overrideGitHubAPI(t, srv)
+
+	p := newTokenTestProvider(t)
+	p.mu.Lock()
+	for i := 0; i < maxRepoMisses; i++ {
+		p.misses[fmt.Sprintf("acme/miss-%d", i)] = time.Now().Add(time.Duration(i) * time.Second)
+	}
+	p.mu.Unlock()
+
+	if tok, ok := p.InstallationTokenForRepo("https://github.com/acme/fresh-miss"); ok || tok != "" {
+		t.Fatalf("lookup = %q, %v; want no token", tok, ok)
+	}
+
+	p.mu.Lock()
+	n := len(p.misses)
+	_, kept := p.misses["acme/fresh-miss"]
+	p.mu.Unlock()
+	if n > maxRepoMisses {
+		t.Fatalf("negative cache grew to %d entries, cap is %d", n, maxRepoMisses)
+	}
+	if !kept {
+		t.Error("the fresh miss must be recorded, not evicted with the old entries")
+	}
+}

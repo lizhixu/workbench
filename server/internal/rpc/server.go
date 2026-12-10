@@ -72,7 +72,9 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 
 	// Register the stream with the hub so the server can push messages, and
 	// clean up on exit.
-	hub.bind(stream)
+	if !hub.bind(stream) {
+		return status.Error(codes.Aborted, "agent deleted")
+	}
 	defer hub.unbind()
 	s.registry.notifyConnected(hub.AgentID)
 
@@ -82,7 +84,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 		msg *agentpb.AgentMessage
 		err error
 	}
-	recvCh := make(chan recvItem, 1)
+	recvCh := make(chan recvItem)
 	go func() {
 		for {
 			msg, err := stream.Recv()

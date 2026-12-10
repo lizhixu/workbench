@@ -500,6 +500,20 @@ func webhookRepoNames(in []webhookRepo) []string {
 	return out
 }
 
+func webhookPrivateRepoNames(in []webhookRepo) []string {
+	out := make([]string, 0, len(in))
+	for _, r := range in {
+		if !r.Private {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(r.FullName))
+		if name != "" {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
 func (h *Handlers) webhookInstallation(c *gin.Context, body []byte) {
 	var payload struct {
 		Action       string `json:"action"`
@@ -546,18 +560,22 @@ func (h *Handlers) webhookInstallation(c *gin.Context, body []byte) {
 		// installation_repositories carries the changed repositories in the
 		// payload itself; patch the cache in place instead of paying a full
 		// RefreshRepos round-trip just to learn what the event already says.
-		if err := h.store.PatchInstallationRepos(rec, webhookRepos(payload.RepositoriesAdded), webhookRepoNames(payload.RepositoriesRemoved)); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "保存仓库清单失败: " + err.Error()})
-			return
-		}
 		if payload.Action == "removed" {
 			// The applications behind removed private repos lose their App
 			// credential and push auto-deploy; record them so the panel can
-			// prompt for reinstall or a Vault credential.
-			if err := h.store.MarkReposDegraded(webhookRepos(payload.RepositoriesRemoved), DegradeReasonRepositoryRemoved); err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "记录仓库降级状态失败: " + err.Error()})
+			// prompt for reinstall or a Vault credential. Dropping the repos
+			// and recording the degradation are one persisted update: a 5xx
+			// then lets GitHub redeliver the whole event.
+			if err := h.store.RemoveInstallationReposAndMarkDegraded(inst.ID, webhookRepoNames(payload.RepositoriesRemoved), webhookPrivateRepoNames(payload.RepositoriesRemoved)); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "保存仓库清单失败: " + err.Error()})
 				return
 			}
+		} else if err := h.store.PatchInstallationRepos(rec, webhookRepos(payload.RepositoriesAdded), nil); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "保存仓库清单失败: " + err.Error()})
+			return
+		}
+		if h.provider != nil {
+			h.provider.InvalidateInstallation(inst.ID)
 		}
 	case "suspend", "unsuspend", "created", "new_permissions_accepted":
 		rec.Suspended = payload.Action == "suspend"

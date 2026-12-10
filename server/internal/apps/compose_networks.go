@@ -3,6 +3,7 @@ package apps
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -22,6 +23,14 @@ type composeNetworkDecl struct {
 	// (`external: {name: dnsmng-net}`), hence `any`.
 	External any    `yaml:"external"`
 	Name     string `yaml:"name"`
+}
+
+// Compose interpolates ${VAR} itself; a literal Docker name must never contain
+// one, and it must also be a name `docker network` accepts.
+var externalNetworkNameRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+
+func validExternalNetworkName(name string) bool {
+	return !strings.Contains(name, "$") && externalNetworkNameRE.MatchString(name)
 }
 
 // composeExternalNetworkName reports the Docker network name a declaration
@@ -70,7 +79,7 @@ func externalComposeNetworks(content string) []string {
 	var out []string
 	for key, decl := range cf.Networks {
 		name, ok := composeExternalNetworkName(key, decl)
-		if !ok || seen[name] {
+		if !ok || !validExternalNetworkName(name) || seen[name] {
 			continue
 		}
 		seen[name] = true
@@ -96,9 +105,9 @@ func ensureExternalNetworksScript(nets []string) string {
 	b.WriteString("set -e\n")
 	b.WriteString("docker version --format '{{.Server.Version}}' >/dev/null 2>&1 || { echo 'Docker 不可用' >&2; exit 1; }\n")
 	b.WriteString("for N in " + quoteList(nets) + "; do\n")
-	b.WriteString("  if docker network inspect \"$N\" >/dev/null 2>&1; then continue; fi\n")
-	b.WriteString("  if docker network create \"$N\" >/dev/null 2>&1; then echo \"已创建缺失的外部网络 $N\"; continue; fi\n")
-	b.WriteString("  docker network inspect \"$N\" >/dev/null 2>&1 && continue\n")
+	b.WriteString("  if docker network inspect -- \"$N\" >/dev/null 2>&1; then continue; fi\n")
+	b.WriteString("  if docker network create -- \"$N\" >/dev/null 2>&1; then echo \"已创建缺失的外部网络 $N\"; continue; fi\n")
+	b.WriteString("  docker network inspect -- \"$N\" >/dev/null 2>&1 && continue\n")
 	b.WriteString("  echo \"创建外部网络失败: $N\" >&2; exit 1\n")
 	b.WriteString("done\n")
 	return b.String()

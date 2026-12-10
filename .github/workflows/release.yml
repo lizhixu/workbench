@@ -39,19 +39,6 @@ jobs:
           # 校验会误判为轻量 tag，Release 正文也会退化成自动生成。
           fetch-tags: true
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
       # 发版 tag 必须是「附注 tag + 版本级 changelog」。轻量 tag 的 %(contents)
       # 会静默退化为指向 commit 的 message，直接发出去就会变成「Release 正文 =
       # 最近一条提交」，该版本其余变更全部丢失（历史事故，见 AGENTS.md B.6.5）。
@@ -68,8 +55,8 @@ jobs:
         run: |
           set -euo pipefail
           TAG="$INPUT_TAG"
-          if ! printf '%s' "$TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.[1-9][0-9]*)?$'; then
-            echo "::error::版本 $TAG 非法：手动触发仅接受 v1.2.3 或 v1.2.3-beta.N"
+          if ! printf '%s' "$TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.[1-9][0-9]*)?$'; then
+            echo "::error::版本 $TAG 非法：手动触发仅接受 v1.2.3 或 v1.2.3-(alpha|beta|rc).N"
             exit 1
           fi
           if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
@@ -78,6 +65,19 @@ jobs:
           fi
           bash scripts/verify-tag.sh "$TAG"
           git checkout --detach "refs/tags/${TAG}^{commit}"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
 
       - name: Resolve version metadata
         id: meta

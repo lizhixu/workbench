@@ -161,6 +161,8 @@ func TestDockerInstallScriptWaitsForDpkgLock(t *testing.T) {
 	for _, want := range []string{
 		// apt waits instead of dying on the lock.
 		"DPkg::Lock::Timeout=120",
+		// Even a non-English host must emit the exact lock message we grep.
+		"LC_ALL=C apt-get",
 		// Lock errors are recognised, not just echoed.
 		"Could not get lock",
 		// No remaining path is worth trying while the lock is held.
@@ -179,10 +181,25 @@ func TestDockerInstallScriptWaitsForDpkgLock(t *testing.T) {
 	if lockBranch < 0 || nextMirror < 0 || lockBranch > nextMirror {
 		t.Error("dpkg-lock branch must precede the next-mirror retry inside the mirror loop")
 	}
-	// Downloads retry transient resets rather than failing the whole path on
-	// one curl 35.
-	if !strings.Contains(dockerInstallScript, "--retry 2") {
-		t.Error("fetch must retry transient connection resets")
+}
+
+// Downloads retry transient resets rather than failing the whole path on one
+// curl 35. The loop lives in POSIX sh because BusyBox wget has no retry flag.
+func TestDockerInstallScriptFetchRetryLoop(t *testing.T) {
+	for _, want := range []string{
+		`while [ "$_i" -le 3 ]`,
+		"curl -fsSL --connect-timeout 8 --max-time 30",
+		"wget -q -T 30",
+		"sleep 1",
+	} {
+		if !strings.Contains(dockerInstallScript, want) {
+			t.Errorf("fetch retry loop missing %q", want)
+		}
+	}
+	for _, unwanted := range []string{"--retry 2", "-t 2"} {
+		if strings.Contains(dockerInstallScript, unwanted) {
+			t.Errorf("fetch still uses unsupported retry flag %q", unwanted)
+		}
 	}
 }
 
@@ -208,7 +225,7 @@ func TestDockerInstallScriptPrivateAptLog(t *testing.T) {
 func TestDockerInstallScriptOfficialDetectsDpkgLock(t *testing.T) {
 	fn := dockerInstallScript[strings.Index(dockerInstallScript, "install_from_official() {"):]
 	fn = fn[:strings.Index(fn, "\n}\n")]
-	for _, want := range []string{`>"$OFFICIAL_LOG" 2>&1`, `grep -qi 'Could not get lock' "$OFFICIAL_LOG"`, "apt_lock_hint", "return 2"} {
+	for _, want := range []string{`LC_ALL=C sh /tmp/watchman-get-docker.sh`, `>"$OFFICIAL_LOG" 2>&1`, `grep -qi 'Could not get lock' "$OFFICIAL_LOG"`, "apt_lock_hint", "return 2"} {
 		if !strings.Contains(fn, want) {
 			t.Errorf("install_from_official missing %q", want)
 		}

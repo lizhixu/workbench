@@ -100,7 +100,8 @@ func (s *TaskStore) Start(hostID string, kind TaskKind) (*NetworkTask, bool) {
 	defer s.mu.Unlock()
 	if id, ok := s.active[hostID]; ok {
 		if t, exists := s.tasks[id]; exists {
-			return t, false
+			cp := *t
+			return &cp, false
 		}
 		// Stale guard entry (task record already evicted): drop it.
 		delete(s.active, hostID)

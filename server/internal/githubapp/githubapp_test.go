@@ -101,9 +101,11 @@ func TestNormalizeRepoURL(t *testing.T) {
 	cases := map[string]string{
 		"https://github.com/Acme/Web.git":   "acme/web",
 		"https://github.com/acme/web":       "acme/web",
+		"https://GitHub.com/Acme/Web.GIT":   "acme/web",
 		"git@github.com:acme/web.git":       "acme/web",
 		"ssh://git@github.com/acme/web.git": "acme/web",
 		"acme/web":                          "acme/web",
+		"ACME/WEB":                          "acme/web",
 		"https://gitlab.com/acme/web":       "",
 		"not-a-repo":                        "",
 		"https://github.com/acme":           "acme",

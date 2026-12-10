@@ -833,14 +833,17 @@ onMounted(loadData)
             <div
               v-if="opStatus[row.host_id]"
               class="op-progress"
-              :class="`is-${opStatus[row.host_id].phase}`"
+              :class="[`is-${opStatus[row.host_id].phase}`, { 'is-warning': opStatus[row.host_id].phase === 'done' && !!opStatus[row.host_id].message }]"
               :title="opStatus[row.host_id].message || ''"
             >
               <template v-if="opStatus[row.host_id].phase === 'queued'">排队中…</template>
               <template v-else-if="opStatus[row.host_id].phase === 'installing'">安装中…</template>
               <template v-else-if="opStatus[row.host_id].phase === 'joining'">加入中…</template>
               <template v-else-if="opStatus[row.host_id].phase === 'leaving'">离开中…</template>
-              <template v-else-if="opStatus[row.host_id].phase === 'done'">已完成</template>
+              <template v-else-if="opStatus[row.host_id].phase === 'done'">
+                <template v-if="opStatus[row.host_id].message">已完成（告警）：{{ opStatus[row.host_id].message }}</template>
+                <template v-else>已完成</template>
+              </template>
               <template v-else>失败：{{ opStatus[row.host_id].message || '执行出错' }}</template>
             </div>
           </div>
@@ -1668,6 +1671,10 @@ onMounted(loadData)
 
           &.is-done {
             color: #059669;
+
+            &.is-warning {
+              color: #d97706;
+            }
           }
 
           &.is-failed {

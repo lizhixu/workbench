@@ -155,17 +155,26 @@ log() { echo "[watchman] $*"; }
 
 # fetch URL OUTFILE — curl first, wget fallback (minimal images often lack curl).
 # Transient TLS resets (curl 35 "Recv failure: Connection reset by peer") are
-# common on filtered links; retry a couple of times before declaring the URL
-# unreachable, otherwise a single reset costs us the whole mirror/official path.
+# common on filtered links; retry in a plain POSIX loop (BusyBox wget has no
+# -t flag), otherwise a single reset costs us the whole mirror/official path.
 fetch() {
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 8 --max-time 30 --retry 2 --retry-delay 1 "$1" -o "$2"
-    elif command -v wget >/dev/null 2>&1; then
-        wget -q -T 30 -t 2 -O "$2" "$1"
-    else
-        log "neither curl nor wget is available"
-        return 1
-    fi
+    _url="$1"; _out="$2"; _i=1
+    while [ "$_i" -le 3 ]; do
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsSL --connect-timeout 8 --max-time 30 "$_url" -o "$_out" && return 0
+        elif command -v wget >/dev/null 2>&1; then
+            wget -q -T 30 -O "$_out" "$_url" && return 0
+        else
+            log "neither curl nor wget is available"
+            return 1
+        fi
+        if [ "$_i" -lt 3 ]; then
+            log "download attempt $_i failed, retrying: $_url"
+            sleep 1
+        fi
+        _i=$((_i + 1))
+    done
+    return 1
 }
 
 # Another apt/dpkg process (unattended-upgrades, a manual upgrade, a distro
@@ -205,7 +214,7 @@ trap 'rm -f "$APT_LOCK_FILE" "$OFFICIAL_LOG"' EXIT
 # failing instantly turned one busy host into "all three mirrors failed".
 apt_try() {
     _log="$1"; shift
-    apt-get -o DPkg::Lock::Timeout=120 "$@" >"$_log" 2>&1
+    LC_ALL=C apt-get -o DPkg::Lock::Timeout=120 "$@" >"$_log" 2>&1
 }
 
 # Start the daemon and enable it at boot; best effort on both init systems.
@@ -414,7 +423,7 @@ install_from_official() {
         log "cannot download https://get.docker.com (DNS blocked or unreachable)"
         return 1
     fi
-    sh /tmp/watchman-get-docker.sh >"$OFFICIAL_LOG" 2>&1
+    LC_ALL=C sh /tmp/watchman-get-docker.sh >"$OFFICIAL_LOG" 2>&1
     _rc=$?
     cat "$OFFICIAL_LOG" 2>/dev/null || true
     rm -f /tmp/watchman-get-docker.sh

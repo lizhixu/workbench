@@ -119,6 +119,7 @@ const webhook = ref<WebhookConfig>({ url: '', secret: '', enabled: false, min_se
 // Scenarios
 const scenarios = ref<ScenarioItem[]>([])
 const scenarioPrefs = ref<Record<string, ScenarioPref>>({})
+const loadingScenarios = ref(false)
 const savingScenarios = ref(false)
 
 const categoryMeta: Record<EventCategory, { label: string; tagType: 'default' | 'info' | 'success' | 'warning' | 'error' }> = {
@@ -673,24 +674,31 @@ async function loadWebhook() {
       url: loaded.url || '',
       secret: loaded.secret || '',
       enabled: !!loaded.enabled,
-      min_severity: loaded.min_severity || '',
+      min_severity: loaded.min_severity === 'info' ? '' : (loaded.min_severity || ''),
     }
   } catch (e: any) {
     message.error(e.message)
   }
 }
 
+function syncScenarios(list: ScenarioItem[]) {
+  scenarios.value = list
+  const prefs: Record<string, ScenarioPref> = {}
+  for (const item of list) {
+    prefs[item.key] = { in_app: item.in_app, webhook: item.webhook }
+  }
+  scenarioPrefs.value = prefs
+}
+
 async function loadScenarios() {
+  loadingScenarios.value = true
   try {
     const list = await listScenarios()
-    scenarios.value = list
-    const prefs: Record<string, ScenarioPref> = {}
-    for (const item of list) {
-      prefs[item.key] = { in_app: item.in_app, webhook: item.webhook }
-    }
-    scenarioPrefs.value = prefs
+    syncScenarios(list)
   } catch (e: any) {
     message.error(e.message)
+  } finally {
+    loadingScenarios.value = false
   }
 }
 
@@ -707,6 +715,7 @@ const groupedScenarios = computed(() => {
 })
 
 async function saveScenarios() {
+  if (scenarios.value.length === 0) return
   savingScenarios.value = true
   try {
     // 提交全部场景：与默认相同的项由服务端删除覆盖值，只持久化差异项；
@@ -717,7 +726,7 @@ async function saveScenarios() {
       if (p) diff[s.key] = { in_app: p.in_app, webhook: p.webhook }
     }
     const res = await updateScenarios(diff, true)
-    scenarios.value = res.data || []
+    syncScenarios(res.data || [])
     message.success('消息订阅配置已保存')
   } catch (e: any) {
     message.error(e.message || '保存失败')
@@ -727,15 +736,10 @@ async function saveScenarios() {
 }
 
 async function resetScenariosDefault() {
-  const defaults: Record<string, ScenarioPref> = {}
-  for (const s of scenarios.value) {
-    defaults[s.key] = { in_app: s.default_in_app, webhook: s.default_webhook }
-  }
   savingScenarios.value = true
   try {
     const res = await updateScenarios({}, true)
-    scenarios.value = res.data || []
-    scenarioPrefs.value = defaults
+    syncScenarios(res.data || [])
     message.success('已恢复默认消息订阅设置')
   } catch (e: any) {
     message.error(e.message || '恢复默认失败')
@@ -1181,7 +1185,7 @@ onMounted(() => {
                 :row-key="(e: AlertEvent) => e.id"
                 :checked-row-keys="[...selectedEventIds]"
                 :row-class-name="eventRowClassName"
-                :scroll-x="1000"
+                :scroll-x="1180"
                 @update:checked-row-keys="onEventChecked"
               >
                 <template #empty>
@@ -1230,12 +1234,18 @@ onMounted(() => {
                 <NButton size="small" quaternary :disabled="savingScenarios" @click="resetScenariosDefault">
                   恢复默认
                 </NButton>
-                <NButton size="small" type="primary" :loading="savingScenarios" @click="saveScenarios">
+                <NButton size="small" type="primary" :loading="savingScenarios" :disabled="scenarios.length === 0 || savingScenarios" @click="saveScenarios">
                   保存订阅
                 </NButton>
               </NSpace>
             </div>
-            <div class="scenario-groups">
+            <NSpin v-if="loadingScenarios && scenarios.length === 0" style="padding: 40px 0" />
+            <NEmpty v-else-if="scenarios.length === 0" description="通知订阅列表未加载，请刷新重试" style="padding: 40px 0">
+              <template #extra>
+                <NButton size="small" @click="loadScenarios">重新加载</NButton>
+              </template>
+            </NEmpty>
+            <div v-else class="scenario-groups">
               <NCard
                 v-for="grp in groupedScenarios"
                 :key="grp.category"
@@ -1292,10 +1302,11 @@ onMounted(() => {
               <p class="webhook-intro">
                 配置企业微信、钉钉、飞书或自建系统 Webhook 地址，当告警触发时系统会自动格式化推送消息并发送 HTTP POST 请求。
               </p>
-              <NForm label-placement="top" style="margin-top: 16px">
+              <NForm label-placement="top" autocomplete="off" style="margin-top: 16px">
                 <NFormItem label="Webhook URL" required>
                   <NInput
                     v-model:value="webhook.url"
+                    :input-props="{ autocomplete: 'off' }"
                     placeholder="例如：https://oapi.dingtalk.com/robot/send?access_token=..."
                   />
                   <template #feedback v-if="detectedWebhookPlatform">
@@ -1313,6 +1324,7 @@ onMounted(() => {
                     placeholder="请输入密钥，例如钉钉机器人的 SEC 开头加签密钥"
                     type="password"
                     show-password-on="click"
+                    :input-props="{ autocomplete: 'new-password' }"
                   />
                 </NFormItem>
                 <NFormItem label="最低推送级别（低于该级别的事件仅在站内记录，不推 Webhook）">

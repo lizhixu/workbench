@@ -111,13 +111,7 @@ func (p *TokenProvider) InstallationTokenForRepo(repoURL string) (string, bool) 
 		return "", false
 	}
 	if !found || inst.Suspended() {
-		if len(p.misses) >= maxRepoMisses {
-			for name, until := range p.misses {
-				if time.Now().After(until) {
-					delete(p.misses, name)
-				}
-			}
-		}
+		p.pruneMissesLocked()
 		p.misses[norm] = time.Now().Add(repoMissTTL)
 		p.mu.Unlock()
 		return "", false
@@ -139,6 +133,41 @@ func (p *TokenProvider) ResetCache() {
 	p.cache = map[int64]cachedToken{}
 	p.misses = map[string]time.Time{}
 	p.gen++
+}
+
+// InvalidateInstallation drops the cached token for one installation and the
+// negative repo cache, and bumps gen so an in-flight mint started against the
+// old repository scope is neither cached nor handed back. Webhooks use this
+// when repositories are added to or removed from an installation.
+func (p *TokenProvider) InvalidateInstallation(installationID int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.cache, installationID)
+	p.misses = map[string]time.Time{}
+	p.gen++
+}
+
+// pruneMissesLocked expires stale negative entries, then evicts oldest
+// insertions until there is room for one more. Without the hard cap a burst
+// of uncovered repositories could grow the map without bound.
+func (p *TokenProvider) pruneMissesLocked() {
+	now := time.Now()
+	for name, until := range p.misses {
+		if now.After(until) {
+			delete(p.misses, name)
+		}
+	}
+	for len(p.misses) >= maxRepoMisses {
+		oldestName := ""
+		var oldest time.Time
+		for name := range p.misses {
+			until := p.misses[name]
+			if oldestName == "" || until.Before(oldest) {
+				oldestName, oldest = name, until
+			}
+		}
+		delete(p.misses, oldestName)
+	}
 }
 
 // tokenFor returns a usable token for one installation, minting it when the

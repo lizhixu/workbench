@@ -128,8 +128,21 @@ func (h *AutoHealer) checkOne(hub *rpc.Hub, app *Application) {
 		h.failures[app.ID] = 0 // reset counter before restarting
 		h.log.Warn("triggering auto-healing restart for app", "app", app.ID, "container", app.ContainerName)
 		go func(targetHub *rpc.Hub, targetApp *Application) {
-			_, restartErr := execOnAgent(nil, targetHub, "heal-rst-"+randomToken(4),
+			res, restartErr := execOnAgent(nil, targetHub, "heal-rst-"+randomToken(4),
 				fmt.Sprintf("docker restart %s", shellQuote(targetApp.ContainerName)), 60, 0, nil)
+			if restartErr == nil && res.GetExitCode() != 0 {
+				detail := strings.TrimSpace(string(res.GetStderr()))
+				if detail == "" {
+					detail = strings.TrimSpace(string(res.GetStdout()))
+				}
+				if len(detail) > 200 {
+					detail = detail[:200] + "…"
+				}
+				if detail == "" {
+					detail = "no output"
+				}
+				restartErr = fmt.Errorf("docker restart exited with code %d: %s", res.GetExitCode(), detail)
+			}
 			if restartErr != nil {
 				h.log.Error("auto-healing restart failed", "app", targetApp.ID, "err", restartErr)
 			} else {

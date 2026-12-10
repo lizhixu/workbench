@@ -74,11 +74,17 @@ const bindCert = reactive({ cert_pem: '', key_pem: '' })
 const bindingDomain = ref(false)
 const certCover = ref<CertCover | null>(null)
 let coverTimer: number | null = null
+let coverSeq = 0
 
 const CF_HTTPS_ONLY_PORTS = new Set([2053, 2083, 2087, 2096, 8443])
 function isCFHTTPSOnlyPort(port?: string | number): boolean {
   const n = Number(String(port ?? '').trim())
   return Number.isInteger(n) && CF_HTTPS_ONLY_PORTS.has(n)
+}
+
+function isIPLiteral(host: string): boolean {
+  const h = host.trim().replace(/^\[|\]$/g, '')
+  return /^(\d{1,3}\.){3}\d{1,3}$/.test(h) || h.includes(':')
 }
 
 function stopCoverProbe() {
@@ -90,6 +96,7 @@ function stopCoverProbe() {
 
 watch(domainInput, (val) => {
   stopCoverProbe()
+  const seq = ++coverSeq
   const v = val.trim()
   if (certStatus.value?.panel_domain || !v || v.includes('://') || v.includes(':') || /\s/.test(v) || !v.includes('.')) {
     certCover.value = null
@@ -97,9 +104,14 @@ watch(domainInput, (val) => {
   }
   coverTimer = window.setTimeout(async () => {
     try {
-      certCover.value = await getCertCover(v)
+      const res = await getCertCover(v)
+      if (seq === coverSeq && domainInput.value.trim() === v) {
+        certCover.value = res
+      }
     } catch {
-      certCover.value = null
+      if (seq === coverSeq) {
+        certCover.value = null
+      }
     }
   }, 350)
 })
@@ -267,9 +279,10 @@ async function switchPanelPort(follow: boolean) {
           : 'http'
       const targetHost = cfHTTPSPort && boundDomain ? boundDomain : window.location.hostname
       const targetURL = `${scheme}://${targetHost}${live && !((scheme === 'http' && live === '80') || (scheme === 'https' && live === '443')) ? ':' + live : ''}`
+      const ipHintHost = isIPLiteral(window.location.hostname) ? window.location.hostname : '<服务器IP>'
       const extraHint =
         cfHTTPSPort && noFormalCert
-          ? `提示：${next} 为 Cloudflare 仅 HTTPS 端口。若域名已启用 CF 代理且处于 Full (Strict) 模式，需先用服务器 IP（http://${window.location.hostname}:${live}）访问并配置正式证书，或将 CF SSL 暂设为 Full（面板已提供临时自签 TLS 兜底）。`
+          ? `提示：${next} 为 Cloudflare 仅 HTTPS 端口。若域名已启用 CF 代理且处于 Full (Strict) 模式，需先用服务器 IP（http://${ipHintHost}:${live}）访问并配置正式证书，或将 CF SSL 暂设为 Full（面板已提供临时自签 TLS 兜底）。`
           : undefined
       showPortMovedDialog(live, targetURL, follow, extraHint)
     } catch (e: any) {
@@ -846,12 +859,13 @@ onUnmounted(() => {
           </NAlert>
           <NCollapse v-if="!certStatus?.panel_domain" class="upload-cert-collapse" style="margin-top: 8px">
             <NCollapseItem title="绑定时同时上传证书（可选，如 Cloudflare 源站证书）" name="bind-cert">
-              <NForm class="upload-cert-form" label-placement="top" :show-feedback="false">
+              <NForm class="upload-cert-form" label-placement="top" autocomplete="off" :show-feedback="false">
                 <NFormItem label="证书内容 (PEM)">
                   <NInput
                     v-model:value="bindCert.cert_pem"
                     type="textarea"
                     :rows="5"
+                    :input-props="{ autocomplete: 'off' }"
                     placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"
                   />
                 </NFormItem>
@@ -860,6 +874,7 @@ onUnmounted(() => {
                     v-model:value="bindCert.key_pem"
                     type="textarea"
                     :rows="4"
+                    :input-props="{ autocomplete: 'off' }"
                     placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"
                   />
                 </NFormItem>
@@ -1103,12 +1118,13 @@ onUnmounted(() => {
           <!-- 上传已有证书 -->
           <NCollapse class="upload-cert-collapse" style="margin-top: 8px">
             <NCollapseItem title="上传已有证书（自动进入证书中心）" name="upload">
-              <NForm class="upload-cert-form" label-placement="top" :show-feedback="false">
+              <NForm class="upload-cert-form" label-placement="top" autocomplete="off" :show-feedback="false">
                 <NFormItem label="证书内容 (PEM)">
                   <NInput
                     v-model:value="customCert.cert_pem"
                     type="textarea"
                     :rows="6"
+                    :input-props="{ autocomplete: 'off' }"
                     placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"
                   />
                 </NFormItem>
@@ -1117,6 +1133,7 @@ onUnmounted(() => {
                     v-model:value="customCert.key_pem"
                     type="textarea"
                     :rows="5"
+                    :input-props="{ autocomplete: 'off' }"
                     placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"
                   />
                 </NFormItem>

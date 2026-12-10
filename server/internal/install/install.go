@@ -17,12 +17,16 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"watchman/internal/binval"
 	"watchman/internal/version"
@@ -30,6 +34,12 @@ import (
 	"watchman/server/internal/rpc"
 
 	"github.com/gin-gonic/gin"
+)
+
+var (
+	installTokenPattern     = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	installHexPubKeyPattern = regexp.MustCompile(`^[0-9a-fA-F]+$`)
+	hostLabelPattern        = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
 )
 
 // Handler returns an http.HandlerFunc group for install endpoints.
@@ -88,7 +98,14 @@ func extractGrpcHost(serverURL string) string {
 	if h, _, err := net.SplitHostPort(u); err == nil {
 		host = h
 	}
-	return net.JoinHostPort(host, "9090")
+	return net.JoinHostPort(unbracketHost(host), "9090")
+}
+
+func unbracketHost(host string) string {
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		return host[1 : len(host)-1]
+	}
+	return host
 }
 
 // resolveGRPCHost picks the gRPC address baked into install scripts: the
@@ -102,9 +119,90 @@ func resolveGRPCHost(serverURL, override string) string {
 			}
 			return o
 		}
-		return net.JoinHostPort(o, "9090")
+		return net.JoinHostPort(unbracketHost(o), "9090")
 	}
 	return extractGrpcHost(serverURL)
+}
+
+func hasUnsafeInstallValue(s string) bool {
+	if strings.IndexFunc(s, unicode.IsSpace) >= 0 {
+		return true
+	}
+	return strings.ContainsAny(s, "\x00\r\n'\"`$|;&<>\\\u2018\u2019\u201a\u201b")
+}
+
+func validateInstallPort(port string) error {
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("invalid port")
+	}
+	return nil
+}
+
+func validateInstallHost(host string) error {
+	host = strings.TrimSuffix(host, ".")
+	if host == "" || len(host) > 253 {
+		return fmt.Errorf("invalid host")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return nil
+	}
+	for _, label := range strings.Split(host, ".") {
+		if !hostLabelPattern.MatchString(label) {
+			return fmt.Errorf("invalid host")
+		}
+	}
+	return nil
+}
+
+func validateInstallServerURL(raw string) error {
+	if raw == "" || hasUnsafeInstallValue(raw) {
+		return fmt.Errorf("invalid server URL")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Opaque != "" {
+		return fmt.Errorf("invalid server URL")
+	}
+	if u.User != nil {
+		return fmt.Errorf("invalid server URL")
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("invalid server URL")
+	}
+	if port := u.Port(); port != "" {
+		if err := validateInstallPort(port); err != nil {
+			return fmt.Errorf("invalid server URL")
+		}
+	}
+	return nil
+}
+
+func validateInstallGRPCHost(raw string) error {
+	if raw == "" || hasUnsafeInstallValue(raw) {
+		return fmt.Errorf("invalid gRPC host")
+	}
+	if strings.HasSuffix(raw, ":") {
+		return fmt.Errorf("invalid gRPC host")
+	}
+	host, port := "", ""
+	if h, p, err := net.SplitHostPort(raw); err == nil {
+		host, port = h, p
+	} else if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
+		host = raw[1 : len(raw)-1]
+	} else if strings.Contains(raw, ":") {
+		return fmt.Errorf("invalid gRPC host")
+	} else {
+		host = raw
+	}
+	if port != "" {
+		if err := validateInstallPort(port); err != nil {
+			return fmt.Errorf("invalid gRPC host")
+		}
+	}
+	if err := validateInstallHost(host); err != nil {
+		return fmt.Errorf("invalid gRPC host")
+	}
+	return nil
 }
 
 // installScript returns a shell script that installs the agent on the target host.
@@ -131,11 +229,33 @@ func (h *Handler) installScript(c *gin.Context) {
 		c.String(http.StatusBadRequest, "missing token: generate one from the console (POST /api/v1/hosts/enroll) and retry with ?token=<token>")
 		return
 	}
+	if !installTokenPattern.MatchString(token) {
+		c.String(http.StatusBadRequest, "invalid token: only letters, digits, dot, underscore and hyphen are allowed")
+		return
+	}
+	if err := validateInstallServerURL(serverURL); err != nil {
+		c.String(http.StatusBadRequest, "invalid server URL")
+		return
+	}
+	if h.UpgradePubKey != "" && !installHexPubKeyPattern.MatchString(h.UpgradePubKey) {
+		c.String(http.StatusBadRequest, "invalid upgrade public key: hex characters only")
+		return
+	}
 
 	var script string
 	grpcOverride := ""
 	if h.GRPCHostOverride != nil {
 		grpcOverride = h.GRPCHostOverride()
+	}
+	if grpcOverride != "" {
+		if err := validateInstallGRPCHost(grpcOverride); err != nil {
+			c.String(http.StatusBadRequest, "invalid gRPC host")
+			return
+		}
+	}
+	if err := validateInstallGRPCHost(resolveGRPCHost(serverURL, grpcOverride)); err != nil {
+		c.String(http.StatusBadRequest, "invalid gRPC host")
+		return
 	}
 	switch osType {
 	case "linux":
@@ -638,10 +758,6 @@ echo "The agent will auto-register with the control server and appear in the hos
 // verifies self-upgrade signatures; empty disables.
 func windowsInstallScript(serverURL, token, upgradePubKey, grpcHostOverride string) string {
 	grpcHost := resolveGRPCHost(serverURL, grpcHostOverride)
-	pubkeyArg := ""
-	if upgradePubKey != "" {
-		pubkeyArg = " -upgrade-pubkey " + upgradePubKey
-	}
 	// Watchdog PowerShell written alongside the agent binary. The scheduled
 	// task launches this wrapper instead of the agent directly: the agent
 	// self-upgrade finishes with os.Exit(0), and the Task Scheduler treats a
@@ -653,12 +769,29 @@ func windowsInstallScript(serverURL, token, upgradePubKey, grpcHostOverride stri
 	// Once the agent has registered (state.json exists) the watchdog stops
 	// passing -enroll: the one-time token must not be replayed on every
 	// relaunch.
-	psq := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
+	psq := func(s string) string {
+		s = strings.NewReplacer(
+			"\r", "",
+			"\n", "",
+			"\x00", "",
+			"\u2018", "'",
+			"\u2019", "'",
+			"\u201a", "'",
+			"\u201b", "'",
+		).Replace(s)
+		return strings.ReplaceAll(s, "'", "''")
+	}
+	enrollArgs := `-server "` + grpcHost + `" -enroll "` + token + `" -state "C:\ProgramData\Watchman\state.json"`
+	runArgs := `-server "` + grpcHost + `" -state "C:\ProgramData\Watchman\state.json"`
+	if upgradePubKey != "" {
+		enrollArgs += ` -upgrade-pubkey "` + upgradePubKey + `"`
+		runArgs += ` -upgrade-pubkey "` + upgradePubKey + `"`
+	}
 	watchdogBody := "$ErrorActionPreference = 'SilentlyContinue'\n" +
 		"$bin = 'C:\\Program Files\\Watchman\\watchman-agent.exe'\n" +
 		"$state = 'C:\\ProgramData\\Watchman\\state.json'\n" +
-		"$enrollArgs = '-server " + psq(grpcHost) + " -enroll " + psq(token) + " -state C:\\ProgramData\\Watchman\\state.json" + psq(pubkeyArg) + "'\n" +
-		"$runArgs = '-server " + psq(grpcHost) + " -state C:\\ProgramData\\Watchman\\state.json" + psq(pubkeyArg) + "'\n" +
+		"$enrollArgs = '" + psq(enrollArgs) + "'\n" +
+		"$runArgs = '" + psq(runArgs) + "'\n" +
 		"while ($true) {\n" +
 		"    $proc = Get-Process -Name 'watchman-agent' -ErrorAction SilentlyContinue\n" +
 		"    if (-not $proc) {\n" +
@@ -679,9 +812,9 @@ param([switch]$Uninstall)
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-$WatchmanServer = "%[1]s"
-$WatchmanGrpc   = "%[5]s"
-$WatchmanToken  = "%[6]s"
+$WatchmanServer = '%[1]s'
+$WatchmanGrpc   = '%[5]s'
+$WatchmanToken  = '%[6]s'
 $WatchmanBin    = "C:\Program Files\Watchman\watchman-agent.exe"
 $WatchmanDir    = "C:\Program Files\Watchman"
 $WatchmanState  = "C:\ProgramData\Watchman\state.json"
@@ -692,8 +825,8 @@ if ($Uninstall) {
     # kill below is the backstop for a watchdog whose task is already gone.
     Stop-ScheduledTask -TaskName "WatchmanAgent" -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName "WatchmanAgent" -Confirm:$false -ErrorAction SilentlyContinue
-    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*watchman-agent-watchdog*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    Get-Process -Name "watchman-agent" -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*watchman-agent-watchdog*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Get-Process -Name "watchman-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 2
     Remove-Item -Path $WatchmanBin -Force -ErrorAction SilentlyContinue
     Remove-Item -Path $WatchmanDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -709,7 +842,7 @@ New-Item -ItemType Directory -Force -Path (Split-Path $WatchmanState) | Out-Null
 # Stop any running task, watchdog, and agent process before overwriting the
 # binary (Windows locks a running .exe in place).
 Stop-ScheduledTask -TaskName "WatchmanAgent" -ErrorAction SilentlyContinue
-Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*watchman-agent-watchdog*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*watchman-agent-watchdog*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Get-Process -Name "watchman-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 2
 
@@ -731,7 +864,7 @@ icacls $watchdog /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' | O
 Write-Host ">>> Registering watchdog as scheduled task..."
 $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ('-NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $watchdog + '"')
 $trigger = New-ScheduledTaskTrigger -AtStartup
-$settings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -DontStopIfGoingOnBatteries -AllowStartIfOnBatteries -MultipleInstances IgnoreNew
+$settings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -DontStopIfGoingOnBatteries -AllowStartIfOnBatteries -MultipleInstances IgnoreNew
 $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
 
 Register-ScheduledTask -TaskName "WatchmanAgent" -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
@@ -760,7 +893,7 @@ Write-Host "✅ Watchman Agent installed successfully!"
 Write-Host "   Server: $WatchmanServer"
 Write-Host "   gRPC:   $WatchmanGrpc"
 Write-Host "   Token:  $tokenPreview"
-`, serverURL, token, serverURL, token, grpcHost, token)
+`, psq(serverURL), psq(token), psq(serverURL), psq(token), psq(grpcHost), psq(token))
 	// Inject the watchdog wrapper body after Sprintf: the PowerShell here-string
 	// must not be parsed by fmt (its $ signs and braces would corrupt the format).
 	return strings.ReplaceAll(script, "WATCHDOG_BODY_PLACEHOLDER", watchdogBody)

@@ -26,6 +26,11 @@ func TestTaskStoreSingleFlight(t *testing.T) {
 	if second.ID != first.ID {
 		t.Fatalf("conflict must return the running task, got %s want %s", second.ID, first.ID)
 	}
+	second.Warning = "mutated conflict copy"
+	got, _ := s.Get(first.ID)
+	if got.Warning != "" {
+		t.Fatalf("conflict result must be a copy, live task was mutated: %+v", got)
+	}
 
 	// A different host is unaffected.
 	if _, ok := s.Start("host-2", TaskKindInstall); !ok {

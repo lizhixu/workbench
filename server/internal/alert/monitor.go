@@ -1092,20 +1092,26 @@ func (m *Monitor) resolveCertEvent(ruleID, certID string) {
 }
 
 func (m *Monitor) notify(e *Event) {
+	if e == nil {
+		return
+	}
 	cfg := m.store.GetWebhook()
 	if !cfg.Enabled || cfg.URL == "" {
 		return
 	}
-	if e != nil && cfg.MinSeverity != "" && !SeverityAtLeast(e.Severity, cfg.MinSeverity) {
+	if cfg.MinSeverity != "" && !SeverityAtLeast(e.Severity, cfg.MinSeverity) {
 		return
 	}
+	// Value-clone the event onto the queue: callers may keep mutating the live
+	// record (resolve/ack/AI interpretation) while a worker serialises it.
+	evCopy := *e
 	m.whOnce.Do(func() {
 		for i := 0; i < webhookWorkers; i++ {
 			go m.webhookWorker()
 		}
 	})
 	select {
-	case m.whQueue <- webhookJob{cfg: cfg, ev: e}:
+	case m.whQueue <- webhookJob{cfg: cfg, ev: &evCopy}:
 	default:
 		m.log.Warn("webhook queue full, notification dropped", "host", MaskWebhookURL(cfg.URL), "event_type", e.EventType, "rule", e.RuleName)
 	}

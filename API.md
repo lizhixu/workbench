@@ -348,7 +348,7 @@ Body `{domains: [{domain, cert_id?, https?, force_https?}], mode: local|gateway,
 | GET | `/system/backups/:name/download` | 下载备份归档 |
 | DELETE | `/system/backups/:name` | 删除控制端备份 |
 | POST | `/system/backups/:name/restore` | 从指定备份恢复 |
-| GET | `/system/health` | 自检：DB / AI / Agent 连接数等 |
+| GET | `/system/health` | 控制端自检与核心服务状态。返回 `ok`、`agents`、`online_agents`、`version`、`agent_latest_version`、`os`、`arch`、`started_at`、`uptime_seconds` 与 `services[]`（`key`/`name`/`category`/`status`/`endpoint`/`detail`，纯内存非阻塞组装，不含密钥） |
 | GET | `/system/check-update?force=&beta=` | 查询官方 Release 最新版本、更新日志与升级包（带通道与缓存） |
 | POST | `/system/online-upgrade` | 控制端一键在线自升级（下载官方包、校验 SHA-256、原子替换、维护握手平滑重启） |
 | POST | `/system/upgrade` | 离线上传 watchman-server 单二进制升级（multipart `file`，可带 `sha256`） |
@@ -408,7 +408,7 @@ Body `{domains: [{domain, cert_id?, https?, force_https?}], mode: local|gateway,
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/system/panel-cert` | 面板证书状态（`ssl_enabled` / `panel_domain` / `strict_domain`（仅 `panel_domain != "" && active` 为 true）/ `ip_access_grace` / `fallback_tls` / `active` / `source` / `subject` / `issuer` / `dns_names` / `days_left` / `panel_http_port`） |
+| GET | `/system/panel-cert` | 面板证书状态（`ssl_enabled` / `panel_domain` / `strict_domain`（`panel_domain != "" && ssl_enabled` 为 true）/ `ip_access_grace`（仅 `panel_domain != "" && !ssl_enabled` 时为 true）/ `fallback_tls` / `active` / `source` / `subject` / `issuer` / `dns_names` / `days_left` / `panel_http_port`） |
 | POST | `/system/panel-cert/issue` | 启动异步签发 `{mode: domain\|ip, ip?, challenge?}`。202 返回 job |
 | GET | `/system/panel-cert/issue/:job_id` | 签发任务进度 `{status: running\|awaiting_dns\|done\|error, cert_id?, error?, pending_id?, dns_records?}` |
 | POST | `/system/panel-cert/issue/:job_id/confirm` | 手动 DNS-01 任务：管理员添加 TXT 解析后通知 CA 开始验证（异步 202；成功自动绑定面板并启用 HTTPS） |

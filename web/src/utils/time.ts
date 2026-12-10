@@ -1,7 +1,7 @@
 // Panel timezone-aware time formatting.
 //
 // The panel (control server) can be configured with an IANA timezone
-// (server.timezone, system scope, set by an admin in 系统设置 → 系统状态).
+// (server.timezone, system scope, set by an admin in 系统设置 → 通用设置).
 // When set, every absolute time rendered in the web UI uses that zone so all
 // operators see the same wall clock regardless of where their browser runs;
 // when unset, formatting falls back to the browser's local timezone (the

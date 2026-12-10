@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, onUnmounted, ref } from 'vue'
+import { computed, h, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   NButton,
@@ -7,27 +7,19 @@ import {
   NDataTable,
   NDescriptions,
   NDescriptionsItem,
-  NForm,
-  NFormItem,
   NIcon,
-  NSelect,
   NSpace,
   NTag,
   useMessage,
   type DataTableColumns,
 } from 'naive-ui'
-import { PulseOutline, RefreshOutline, ServerOutline, TimeOutline } from '@vicons/ionicons5'
+import { PulseOutline, RefreshOutline, ServerOutline } from '@vicons/ionicons5'
 import { health } from '../../api/hosts'
 import type { HealthResponse, SystemServiceStatus } from '../../api/types'
-import {
-  SETTING_KEYS,
-  getSystemSettings,
-  saveSystemSettings,
-} from '../../api/settings'
 import { useAuthStore } from '../../stores/auth'
-import { fmtDateTime, setPanelTimezone } from '../../utils/time'
+import { fmtDateTime } from '../../utils/time'
 
-// 系统设置 → 系统状态：控制端总览、核心服务运行状态与面板时区
+// 系统设置 → 系统状态：控制端总览与核心服务运行状态
 defineOptions({ name: 'SystemStatus' })
 
 const router = useRouter()
@@ -162,86 +154,7 @@ const serviceColumns = computed<DataTableColumns<SystemServiceStatus>>(() => [
   },
 ])
 
-// ---- 面板时区（system 作用域，仅管理员可改）-------------------------------
-// 控制端进程本地时间与面板全部时间展示的基准。纯下拉选择，不接受自由输入
-// （服务端仍以 LoadLocation 校验兜底）；留空 = 跟随服务器系统时区。
-const TIMEZONE_GROUPS: { label: string; zones: string[] }[] = [
-  { label: '常用', zones: ['Asia/Shanghai', 'UTC'] },
-  { label: '亚洲', zones: ['Asia/Hong_Kong', 'Asia/Taipei', 'Asia/Singapore', 'Asia/Tokyo', 'Asia/Seoul', 'Asia/Bangkok', 'Asia/Jakarta', 'Asia/Manila', 'Asia/Kolkata', 'Asia/Dubai'] },
-  { label: '欧洲', zones: ['Europe/London', 'Europe/Berlin', 'Europe/Moscow'] },
-  { label: '美洲', zones: ['America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles', 'America/Toronto', 'America/Vancouver', 'America/Mexico_City', 'America/Sao_Paulo'] },
-  { label: '大洋洲 / 非洲', zones: ['Australia/Perth', 'Australia/Sydney', 'Pacific/Auckland', 'Africa/Cairo', 'Africa/Johannesburg'] },
-]
-const ALL_TIMEZONES = TIMEZONE_GROUPS.flatMap((g) => g.zones)
-
-const tzVisible = ref(false) // 非管理员读不到 system 设置，整卡隐藏
-const tzValue = ref('')
-const tzSaving = ref(false)
-const nowText = ref('')
-
-const tzOptions = computed(() => {
-  const opts: any[] = [
-    { label: '跟随服务器系统时区', value: '' },
-    ...TIMEZONE_GROUPS.map((g) => ({
-      type: 'group',
-      label: g.label,
-      key: g.label,
-      children: g.zones.map((z) => ({ label: z, value: z })),
-    })),
-  ]
-  // 历史值或手改 settings.json 的时区不在列表内时单独置顶，保证可见、可改回。
-  if (tzValue.value && !ALL_TIMEZONES.includes(tzValue.value)) {
-    opts.splice(1, 0, {
-      type: 'group',
-      label: '当前值',
-      key: '__current__',
-      children: [{ label: tzValue.value, value: tzValue.value }],
-    })
-  }
-  return opts
-})
-
-async function loadTimezone() {
-  try {
-    const res = await getSystemSettings()
-    tzValue.value = (res.data[SETTING_KEYS.timezone] as string) || ''
-    tzVisible.value = true
-  } catch {
-    tzVisible.value = false
-  }
-}
-
-async function saveTimezone() {
-  tzSaving.value = true
-  try {
-    await saveSystemSettings({ [SETTING_KEYS.timezone]: tzValue.value })
-    // 立即在本机界面生效，无需等下一次设置加载。
-    setPanelTimezone(tzValue.value)
-    tickClock()
-    message.success('面板时区已保存，即时生效')
-  } catch (e: any) {
-    message.error(e?.message || '保存失败')
-    await loadTimezone()
-  } finally {
-    tzSaving.value = false
-  }
-}
-
-let clockTimer: ReturnType<typeof setInterval> | null = null
-function tickClock() {
-  nowText.value = fmtDateTime(new Date())
-}
-
-onMounted(() => {
-  loadHealth()
-  loadTimezone()
-  tickClock()
-  clockTimer = setInterval(tickClock, 1000)
-})
-
-onUnmounted(() => {
-  if (clockTimer) clearInterval(clockTimer)
-})
+onMounted(loadHealth)
 </script>
 
 <template>
@@ -310,38 +223,6 @@ onUnmounted(() => {
         :scroll-x="760"
         :row-key="(r: SystemServiceStatus) => r.key"
       />
-    </NCard>
-
-    <NCard v-if="tzVisible" :bordered="false" size="small">
-      <template #header>
-        <span style="font-size: 16px; font-weight: 700">
-          <NIcon style="vertical-align: middle; margin-right: 6px"><TimeOutline /></NIcon>
-          面板时区
-        </span>
-      </template>
-      <NForm label-placement="left" label-width="120px">
-        <NFormItem label="时区">
-          <NSpace vertical :size="4">
-            <NSelect
-              v-model:value="tzValue"
-              :options="tzOptions"
-              clearable
-              placeholder="跟随服务器系统时区"
-              style="width: 320px"
-            />
-            <p class="muted tip-hint">
-              面板全部时间（告警、审计、会话、监控图表与服务端日志）按此时区显示；所有登录用户一致。
-              保存即时生效，无需重启；Agent 的月流量计费周期仍按各主机本地时间。
-            </p>
-          </NSpace>
-        </NFormItem>
-        <NFormItem label="当前面板时间">
-          <span class="mono-font">{{ nowText }}</span>
-        </NFormItem>
-        <NFormItem label=" ">
-          <NButton type="primary" :loading="tzSaving" @click="saveTimezone">保存</NButton>
-        </NFormItem>
-      </NForm>
     </NCard>
   </NSpace>
 </template>

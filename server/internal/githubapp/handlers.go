@@ -457,6 +457,48 @@ func (h *Handlers) webhookPush(c *gin.Context, body []byte) {
 	c.JSON(http.StatusOK, gin.H{"ok": true, "triggered": triggered, "skipped": skipped})
 }
 
+// webhookRepo is the repository object embedded in installation and
+// installation_repositories payloads. Only the metadata the create page shows
+// is kept.
+type webhookRepo struct {
+	FullName      string     `json:"full_name"`
+	Private       bool       `json:"private"`
+	Description   string     `json:"description"`
+	DefaultBranch string     `json:"default_branch"`
+	Language      string     `json:"language"`
+	PushedAt      *time.Time `json:"pushed_at"`
+}
+
+func webhookRepos(in []webhookRepo) []InstallationRepo {
+	out := make([]InstallationRepo, 0, len(in))
+	for _, r := range in {
+		branch := r.DefaultBranch
+		if branch == "" {
+			branch = "main"
+		}
+		repo := InstallationRepo{
+			FullName:      strings.ToLower(strings.TrimSpace(r.FullName)),
+			Private:       r.Private,
+			Description:   r.Description,
+			DefaultBranch: branch,
+			Language:      r.Language,
+		}
+		if r.PushedAt != nil {
+			repo.PushedAt = *r.PushedAt
+		}
+		out = append(out, repo)
+	}
+	return out
+}
+
+func webhookRepoNames(in []webhookRepo) []string {
+	out := make([]string, 0, len(in))
+	for _, r := range in {
+		out = append(out, r.FullName)
+	}
+	return out
+}
+
 func (h *Handlers) webhookInstallation(c *gin.Context, body []byte) {
 	var payload struct {
 		Action       string `json:"action"`
@@ -469,12 +511,23 @@ func (h *Handlers) webhookInstallation(c *gin.Context, body []byte) {
 			TargetType  string            `json:"target_type"`
 			Permissions map[string]string `json:"permissions,omitempty"`
 		} `json:"installation"`
+		RepositoriesAdded   []webhookRepo `json:"repositories_added"`
+		RepositoriesRemoved []webhookRepo `json:"repositories_removed"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil || payload.Installation == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "安装事件解析失败"})
 		return
 	}
 	inst := payload.Installation
+	rec := Installation{
+		ID:          inst.ID,
+		TargetType:  inst.TargetType,
+		Permissions: clonePerms(inst.Permissions),
+	}
+	if inst.Account != nil {
+		rec.AccountLogin = inst.Account.Login
+		rec.AccountType = inst.Account.Type
+	}
 	switch payload.Action {
 	case "deleted":
 		if err := h.store.RemoveInstallation(inst.ID); err != nil {
@@ -486,17 +539,16 @@ func (h *Handlers) webhookInstallation(c *gin.Context, body []byte) {
 		if h.provider != nil {
 			h.provider.ResetCache()
 		}
+	case "added", "removed":
+		// installation_repositories carries the changed repositories in the
+		// payload itself; patch the cache in place instead of paying a full
+		// RefreshRepos round-trip just to learn what the event already says.
+		if err := h.store.PatchInstallationRepos(rec, webhookRepos(payload.RepositoriesAdded), webhookRepoNames(payload.RepositoriesRemoved)); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "保存仓库清单失败: " + err.Error()})
+			return
+		}
 	case "suspend", "unsuspend", "created", "new_permissions_accepted":
-		rec := Installation{
-			ID:          inst.ID,
-			TargetType:  inst.TargetType,
-			Permissions: clonePerms(inst.Permissions),
-			Suspended:   payload.Action == "suspend",
-		}
-		if inst.Account != nil {
-			rec.AccountLogin = inst.Account.Login
-			rec.AccountType = inst.Account.Type
-		}
+		rec.Suspended = payload.Action == "suspend"
 		if err := h.store.UpsertInstallation(rec); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "保存安装记录失败: " + err.Error()})
 			return

@@ -248,6 +248,68 @@ func (s *Store) UpsertInstallation(inst Installation) error {
 	return s.saveLocked()
 }
 
+// PatchInstallationRepos applies one installation_repositories webhook delta
+// to the cached repo list: added repos are merged (replacing an existing entry
+// with the same name), removed names are dropped. When the installation is not
+// cached yet it is created from base first, so a missed "created" event cannot
+// swallow the delta. Removal is allowed to produce an empty list, unlike
+// UpsertInstallation which treats an empty list as "no new information".
+func (s *Store) PatchInstallationRepos(base Installation, add []InstallationRepo, remove []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := -1
+	for i := range s.installations {
+		if s.installations[i].ID == base.ID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		base.Repos = nil
+		base.Permissions = clonePerms(base.Permissions)
+		base.UpdatedAt = time.Now()
+		s.installations = append(s.installations, base)
+		idx = len(s.installations) - 1
+	}
+	repos := s.installations[idx].Repos
+	for _, r := range add {
+		name := strings.ToLower(strings.TrimSpace(r.FullName))
+		if name == "" {
+			continue
+		}
+		r.FullName = name
+		replaced := false
+		for i := range repos {
+			if strings.EqualFold(repos[i].FullName, name) {
+				repos[i] = r
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			repos = append(repos, r)
+		}
+	}
+	if len(remove) > 0 {
+		drop := make(map[string]struct{}, len(remove))
+		for _, name := range remove {
+			if name = strings.ToLower(strings.TrimSpace(name)); name != "" {
+				drop[name] = struct{}{}
+			}
+		}
+		kept := repos[:0]
+		for _, r := range repos {
+			if _, gone := drop[strings.ToLower(r.FullName)]; !gone {
+				kept = append(kept, r)
+			}
+		}
+		repos = kept
+	}
+	s.installations[idx].Repos = repos
+	s.installations[idx].UpdatedAt = time.Now()
+	return s.saveLocked()
+}
+
 // RemoveInstallation drops one installation record.
 func (s *Store) RemoveInstallation(id int64) error {
 	s.mu.Lock()

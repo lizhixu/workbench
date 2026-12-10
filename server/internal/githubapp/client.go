@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -255,6 +256,24 @@ func (c *Client) ListInstallationRepos(ctx context.Context, instToken string) ([
 		}
 	}
 	return repos, nil
+}
+
+// GetRepoInstallation resolves which installation covers one repository, using
+// the App JWT. found is false when GitHub answers 404: the App is not installed
+// on the repository (or has no access to it). Callers cache that negative
+// answer instead of asking again on every lookup.
+func (c *Client) GetRepoInstallation(ctx context.Context, jwt, owner, repo string) (InstallationInfo, bool, error) {
+	var info InstallationInfo
+	path := fmt.Sprintf("/repos/%s/%s/installation", url.PathEscape(owner), url.PathEscape(repo))
+	err := c.do(ctx, http.MethodGet, path, jwt, nil, &info)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			return InstallationInfo{}, false, nil
+		}
+		return InstallationInfo{}, false, err
+	}
+	return info, true, nil
 }
 
 // ListRepoBranches returns branch names for one repository, using an

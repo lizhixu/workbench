@@ -23,6 +23,14 @@ type tokenCall struct {
 	err  error
 }
 
+// repoMissTTL bounds how long an "App not installed on this repo" answer is
+// trusted. Installation changes are also delivered by webhooks, so the TTL
+// only guards against repeatedly paying for a lookup that will not change.
+const repoMissTTL = 5 * time.Minute
+
+// maxRepoMisses caps the negative cache; expired entries are pruned first.
+const maxRepoMisses = 1024
+
 // TokenProvider resolves a git-fetch credential for a repository from the
 // GitHub App installations. It sits between the app's explicit Vault
 // credential and the legacy provider token in the deploy credential chain:
@@ -37,6 +45,7 @@ type TokenProvider struct {
 	cache  map[int64]cachedToken
 	gen    uint64
 	flight map[int64]*tokenCall
+	misses map[string]time.Time // normalized repo -> negative-cache expiry
 }
 
 func NewTokenProvider(store *Store, client *Client) *TokenProvider {
@@ -45,6 +54,7 @@ func NewTokenProvider(store *Store, client *Client) *TokenProvider {
 		client: client,
 		cache:  map[int64]cachedToken{},
 		flight: map[int64]*tokenCall{},
+		misses: map[string]time.Time{},
 	}
 }
 
@@ -64,15 +74,57 @@ func (p *TokenProvider) InstallationTokenForRepo(repoURL string) (string, bool) 
 		}
 		return "", false
 	}
-	// Cache miss: the repo may have been added to an installation after the
-	// last sync. Refresh every installation's repo list once, then retry
-	// regardless of whether the refresh fully succeeded — a partial refresh
-	// still persists what it fetched (see RefreshRepos).
-	p.RefreshRepos()
-	if inst, ok := p.store.FindInstallationForRepo(norm); ok {
-		if tok, err := p.tokenFor(inst.ID); err == nil {
-			return tok, true
+	// Cache miss: ask GitHub which installation covers this one repository.
+	// One App-JWT call replaces the former full RefreshRepos (list every
+	// installation, mint a token for each, list all their repos) that ran on
+	// every miss — including repos the App does not cover at all.
+	parts := strings.SplitN(norm, "/", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", false
+	}
+	p.mu.Lock()
+	if until, ok := p.misses[norm]; ok && time.Now().Before(until) {
+		p.mu.Unlock()
+		return "", false
+	}
+	gen := p.gen
+	cfg, ok := p.store.GetConfig()
+	p.mu.Unlock()
+	if !ok {
+		return "", false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	jwt, err := MintJWT(cfg.AppID, cfg.PrivateKeyPEM)
+	if err != nil {
+		return "", false
+	}
+	inst, found, err := p.client.GetRepoInstallation(ctx, jwt, parts[0], parts[1])
+	if err != nil {
+		return "", false
+	}
+	p.mu.Lock()
+	// A config change/disconnect while the lookup was in flight invalidates
+	// the answer; the next lookup re-reads the current identity.
+	if p.gen != gen {
+		p.mu.Unlock()
+		return "", false
+	}
+	if !found || inst.Suspended() {
+		if len(p.misses) >= maxRepoMisses {
+			for name, until := range p.misses {
+				if time.Now().After(until) {
+					delete(p.misses, name)
+				}
+			}
 		}
+		p.misses[norm] = time.Now().Add(repoMissTTL)
+		p.mu.Unlock()
+		return "", false
+	}
+	p.mu.Unlock()
+	if tok, err := p.tokenFor(inst.ID); err == nil {
+		return tok, true
 	}
 	return "", false
 }
@@ -85,6 +137,7 @@ func (p *TokenProvider) ResetCache() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.cache = map[int64]cachedToken{}
+	p.misses = map[string]time.Time{}
 	p.gen++
 }
 

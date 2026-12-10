@@ -332,3 +332,73 @@ func TestTokenForDiscardsStaleMintAfterReset(t *testing.T) {
 		t.Fatalf("cache hit minted again: %d calls", got)
 	}
 }
+
+// An uncached repository resolves through the targeted repository-installation
+// lookup: no full RefreshRepos (which would list every installation and repo)
+// runs on a token lookup.
+func TestInstallationTokenForRepoUsesTargetedLookup(t *testing.T) {
+	var listCalls, repoCalls int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/app/installations", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&listCalls, 1)
+		http.Error(w, "full refresh must not run", http.StatusInternalServerError)
+	})
+	mux.HandleFunc("/repos/acme/web/installation", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&repoCalls, 1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":          11,
+			"account":     map[string]any{"login": "acme", "type": "Organization"},
+			"target_type": "selected",
+		})
+	})
+	mux.HandleFunc("/app/installations/11/access_tokens", func(w http.ResponseWriter, r *http.Request) {
+		tokenJSON(w, "tok-11")
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	overrideGitHubAPI(t, srv)
+
+	p := newTokenTestProvider(t)
+	tok, ok := p.InstallationTokenForRepo("https://github.com/Acme/Web.git")
+	if !ok || tok != "tok-11" {
+		t.Fatalf("lookup = %q, %v; want tok-11", tok, ok)
+	}
+	if got := atomic.LoadInt32(&repoCalls); got != 1 {
+		t.Fatalf("targeted lookup called %d times, want 1", got)
+	}
+	if got := atomic.LoadInt32(&listCalls); got != 0 {
+		t.Fatalf("full RefreshRepos ran %d times, want 0", got)
+	}
+}
+
+// A repo the App does not cover is negative-cached: repeated lookups inside
+// the TTL do not hit GitHub again, and ResetCache clears the negative answer
+// because a config change may bring new coverage.
+func TestInstallationTokenForRepoNegativeCache(t *testing.T) {
+	var repoCalls int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/acme/missing/installation", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&repoCalls, 1)
+		http.NotFound(w, r)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	overrideGitHubAPI(t, srv)
+
+	p := newTokenTestProvider(t)
+	for i := 0; i < 2; i++ {
+		if tok, ok := p.InstallationTokenForRepo("https://github.com/acme/missing"); ok || tok != "" {
+			t.Fatalf("lookup %d = %q, %v; want no token", i, tok, ok)
+		}
+	}
+	if got := atomic.LoadInt32(&repoCalls); got != 1 {
+		t.Fatalf("negative cache miss: %d GitHub lookups, want 1", got)
+	}
+	p.ResetCache()
+	if _, ok := p.InstallationTokenForRepo("https://github.com/acme/missing"); ok {
+		t.Fatal("lookup after reset should still miss")
+	}
+	if got := atomic.LoadInt32(&repoCalls); got != 2 {
+		t.Fatalf("reset did not clear the negative cache: %d lookups, want 2", got)
+	}
+}

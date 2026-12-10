@@ -29,8 +29,8 @@ type Handlers struct {
 	trigger  PushTrigger
 
 	mu        sync.Mutex
-	states    map[string]time.Time // manifest CSRF states -> expiry
-	delivered map[string]time.Time // GitHub delivery IDs -> seen time
+	states    map[string]time.Time     // manifest CSRF states -> expiry
+	delivered map[string]deliveryState // GitHub delivery IDs -> processing state
 }
 
 func NewHandlers(store *Store, client *Client, provider *TokenProvider, settingsStore *settings.Store, trigger PushTrigger) *Handlers {
@@ -41,7 +41,7 @@ func NewHandlers(store *Store, client *Client, provider *TokenProvider, settings
 		settings:  settingsStore,
 		trigger:   trigger,
 		states:    map[string]time.Time{},
-		delivered: map[string]time.Time{},
+		delivered: map[string]deliveryState{},
 	}
 }
 
@@ -336,6 +336,14 @@ func (h *Handlers) syncInstallations(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"installations": h.store.Installations()})
 }
 
+// deliveryState tracks one GitHub delivery ID. done is set only after the
+// delivery was handled with a non-5xx status; in-flight entries are dropped
+// on 5xx/panic so GitHub's redelivery is processed instead of discarded.
+type deliveryState struct {
+	at   time.Time
+	done bool
+}
+
 func (h *Handlers) webhook(c *gin.Context) {
 	cfg, ok := h.store.GetConfig()
 	if !ok {
@@ -351,24 +359,43 @@ func (h *Handlers) webhook(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "签名校验失败"})
 		return
 	}
-	// Delivery de-duplication: GitHub redelivers on failures, and a
-	// redelivery must not start a second deployment.
+	// Delivery de-duplication: a delivery that was handled (non-5xx) must not
+	// start a second deployment, but one that failed with 5xx (or panicked)
+	// is forgotten so GitHub's redelivery gets processed. A concurrent copy
+	// of an in-flight delivery is rejected with 409.
 	if delivery := c.GetHeader("X-GitHub-Delivery"); delivery != "" {
 		h.mu.Lock()
-		if _, dup := h.delivered[delivery]; dup {
+		if st, seen := h.delivered[delivery]; seen {
 			h.mu.Unlock()
-			c.JSON(http.StatusOK, gin.H{"ok": true, "duplicate": true})
+			if st.done {
+				c.JSON(http.StatusOK, gin.H{"ok": true, "duplicate": true})
+			} else {
+				c.JSON(http.StatusConflict, gin.H{"error": "delivery 正在处理中"})
+			}
 			return
 		}
-		h.delivered[delivery] = time.Now()
+		h.delivered[delivery] = deliveryState{at: time.Now()}
 		if len(h.delivered) > 5000 {
-			for id, at := range h.delivered {
-				if time.Since(at) > time.Hour {
+			for id, st := range h.delivered {
+				if time.Since(st.at) > time.Hour {
 					delete(h.delivered, id)
 				}
 			}
 		}
 		h.mu.Unlock()
+		defer func() {
+			rec := recover()
+			h.mu.Lock()
+			if rec != nil || c.Writer.Status() >= http.StatusInternalServerError {
+				delete(h.delivered, delivery)
+			} else {
+				h.delivered[delivery] = deliveryState{at: time.Now(), done: true}
+			}
+			h.mu.Unlock()
+			if rec != nil {
+				panic(rec)
+			}
+		}()
 	}
 	switch c.GetHeader("X-GitHub-Event") {
 	case "ping":

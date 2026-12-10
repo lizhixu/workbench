@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -92,5 +93,73 @@ func TestWebhookRejectsBadSignature(t *testing.T) {
 	h.webhook(c)
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// webhookRequestWith sends a signed delivery through an existing handler so
+// repeated deliveries share the same de-duplication state.
+func webhookRequestWith(t *testing.T, h *Handlers, event, delivery, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/github-app/webhook", strings.NewReader(body))
+	req.Header.Set("X-Hub-Signature-256", "sha256="+hmacHex("secret", []byte(body)))
+	req.Header.Set("X-GitHub-Event", event)
+	req.Header.Set("X-GitHub-Delivery", delivery)
+	c.Request = req
+	h.webhook(c)
+	return w
+}
+
+const branchPushBody = `{"ref":"refs/heads/main","repository":{"full_name":"Acme/Web"},"installation":{"id":11}}`
+
+// A delivery that failed with 5xx must be processed again on redelivery.
+func TestWebhookRedeliveryAfter5xx(t *testing.T) {
+	h := NewHandlers(webhookStore(t), NewClient(), nil, nil, nil)
+	w := webhookRequestWith(t, h, "push", "d-retry", branchPushBody)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 without trigger, got %d: %s", w.Code, w.Body.String())
+	}
+	trigger := &fakePushTrigger{results: []TriggerResult{{AppID: "a1", DeploymentID: "dep-r"}}}
+	h.trigger = trigger
+	w = webhookRequestWith(t, h, "push", "d-retry", branchPushBody)
+	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "duplicate") {
+		t.Fatalf("redelivery after 5xx should be processed, got %d: %s", w.Code, w.Body.String())
+	}
+	if len(trigger.calls) != 1 {
+		t.Fatalf("trigger should run once on redelivery, got %d calls", len(trigger.calls))
+	}
+}
+
+// A successfully handled delivery must not deploy twice.
+func TestWebhookDuplicateAfterSuccess(t *testing.T) {
+	trigger := &fakePushTrigger{results: []TriggerResult{{AppID: "a1", DeploymentID: "dep-d"}}}
+	h := NewHandlers(webhookStore(t), NewClient(), nil, nil, trigger)
+	if w := webhookRequestWith(t, h, "push", "d-dup", branchPushBody); w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	w := webhookRequestWith(t, h, "push", "d-dup", branchPushBody)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "duplicate") {
+		t.Fatalf("second delivery should be a duplicate, got %d: %s", w.Code, w.Body.String())
+	}
+	if len(trigger.calls) != 1 {
+		t.Fatalf("trigger should run exactly once, got %d calls", len(trigger.calls))
+	}
+}
+
+// A copy of an in-flight delivery is rejected with 409.
+func TestWebhookInFlightConflict(t *testing.T) {
+	trigger := &fakePushTrigger{}
+	h := NewHandlers(webhookStore(t), NewClient(), nil, nil, trigger)
+	h.mu.Lock()
+	h.delivered["d-busy"] = deliveryState{at: time.Now()}
+	h.mu.Unlock()
+	w := webhookRequestWith(t, h, "push", "d-busy", branchPushBody)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for in-flight delivery, got %d: %s", w.Code, w.Body.String())
+	}
+	if len(trigger.calls) != 0 {
+		t.Fatalf("trigger must not run for in-flight copy, got %d calls", len(trigger.calls))
 	}
 }

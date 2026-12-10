@@ -664,10 +664,10 @@ func (e *Engine) runWithPin(ctx context.Context, app *Application, dep *Deployme
 	}
 	res, err := execOnAgent(ctx, hub, "git-env-"+randomToken(4), fetchScript, 1800, deployStallSec, nil)
 	if err != nil {
-		fail("代码拉取失败: %v", err)
+		fail("代码拉取失败: %s", string(redact([]byte(err.Error()), authToken)))
 		return
 	}
-	logBuf.WriteResult(res, redact(res.GetStdout(), authToken), res.GetStderr())
+	logBuf.WriteResult(res, redact(res.GetStdout(), authToken), redact(res.GetStderr(), authToken))
 	if res.GetExitCode() != 0 {
 		fail("代码拉取失败 (exit %d)", res.GetExitCode())
 		return
@@ -2207,12 +2207,19 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// redact strips the access token from text logged back to the server.
+// redact strips the access token from text logged back to the server. It
+// covers both the plain token and the base64 Basic-auth form gitAuthArgs
+// hands to git ("git:<token>"), which git can echo on stderr under
+// GIT_TRACE/GIT_CURL_VERBOSE or in header-related errors.
 func redact(raw []byte, token string) []byte {
 	if token == "" {
 		return raw
 	}
-	return []byte(strings.ReplaceAll(string(raw), token, "$GIT_TOKEN"))
+	s := string(raw)
+	b64 := base64.StdEncoding.EncodeToString([]byte("git:" + token))
+	s = strings.ReplaceAll(s, b64, "$GIT_TOKEN")
+	s = strings.ReplaceAll(s, token, "$GIT_TOKEN")
+	return []byte(s)
 }
 
 // resolveVaultRef replaces "{{ vault:<id>:<key> }}" placeholders. Unknown

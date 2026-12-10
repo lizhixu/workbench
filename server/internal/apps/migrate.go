@@ -1038,9 +1038,9 @@ func (e *Engine) deployOnTargetHost(ctx context.Context, hub *rpc.Hub, app *Appl
 	}
 	res, err := execOnAgent(ctx, hub, "mig-git-"+randomToken(4), fetchScript, 1800, deployStallSec, nil)
 	if err != nil {
-		return fmt.Errorf("代码拉取失败: %v", err)
+		return fmt.Errorf("代码拉取失败: %s", string(redact([]byte(err.Error()), authToken)))
 	}
-	logBuf.WriteResult(res, redact(res.GetStdout(), authToken), res.GetStderr())
+	logBuf.WriteResult(res, redact(res.GetStdout(), authToken), redact(res.GetStderr(), authToken))
 	if res.GetExitCode() != 0 {
 		return fmt.Errorf("代码拉取失败 (exit %d)", res.GetExitCode())
 	}

@@ -81,6 +81,9 @@ func (h *handlers) buildSystemServices() []SystemServiceStatus {
 		}
 		if domain := strings.TrimSpace(sec.PanelDomain); domain != "" {
 			httpDetail += " · 域名 " + domain
+			if len(sec.ExtraDomains) > 0 {
+				httpDetail += fmt.Sprintf(" (+%d 个附加域名)", len(sec.ExtraDomains))
+			}
 		}
 		if sec.SSLEnabled && h.panelCertProvider != nil && h.panelCertProvider.CertState() == panelsec.CertStateInvalid {
 			httpStatus = "degraded"

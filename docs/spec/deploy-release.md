@@ -131,6 +131,7 @@
 | --- | --- | --- | --- |
 | `server.timezone` | `system` | `""` | 面板时区（IANA 名称，如 `Asia/Shanghai`；空 = 跟随服务器系统时区，`time.LoadLocation` 校验）。语义见 §3.12「面板时区」。 |
 | `security.panel_domain` | `system` | `""` | 面板绑定域名（主机名格式，如 `panel.example.com`），同时是**面板对外地址的唯一配置来源**（推导规则见「面板对外地址统一解析」）；绑定后自动启用严格域名限制；面板只监听主端口，访问须带主端口（如 `https://域名:18789`）；**变更该值会在同一次原子写入中清除面板 SSL / 强制 HTTPS / 证书绑定（`ssl_mode` 复位 `cert_center`、`ssl_cert_id` 与 custom PEM 清空）**，同值（含仅大小写差异）重写不清除 |
+| `security.panel_extra_domains` | `system` | `""` | 面板附加域名（逗号分隔，最多 20 个纯域名，用于 Cloudflare 优选/别名访问与 SNI 证书匹配）；需先绑定主域名，对外地址仍锚定主域名；解绑主域名或执行 `-reset-panel-domain` 时一并清空 |
 | `security.panel_ssl_enabled` | `system` | `false` | 面板 SSL / HTTPS 总开关（通过端口级协议动态嗅探实现零停机热重载） |
 | `security.panel_ssl_mode` | `system` | `"cert_center"` | 证书来源模式（`cert_center` 从证书中心选取 / `custom` 自定义 PEM 证书与私钥） |
 | `security.panel_ssl_cert_id` | `system` | `""` | 证书中心证书 ID（`cert_center` 模式下选取） |

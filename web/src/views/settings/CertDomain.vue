@@ -15,10 +15,12 @@ import {
   NPopconfirm,
   NRadio,
   NRadioGroup,
+  NSelect,
   NSpace,
   NSpin,
   NSwitch,
   NTag,
+  NTooltip,
   useDialog,
   useMessage,
 } from 'naive-ui'
@@ -36,8 +38,10 @@ import {
   getPanelCertJob,
   importCert,
   issuePanelCert,
+  listACMEAccounts,
   confirmPanelCertIssue,
   cancelPanelCertIssue,
+  type ACMEAccount,
   type CertCover,
   type ChallengeMode,
   type PanelCertJob,
@@ -72,6 +76,97 @@ const uploading = ref(false)
 // 绑定域名时可同时上传证书（如 Cloudflare 源站证书），避免 8443 等仅 HTTPS 端口死锁。
 const bindCert = reactive({ cert_pem: '', key_pem: '' })
 const bindingDomain = ref(false)
+
+// 附加域名（CF 优选 / 别名）
+const extraDomainInput = ref('')
+const bindExtraDomainsInput = ref('')
+const savingExtraDomains = ref(false)
+
+function parseExtraDomainInput(raw: string, primary: string): { items: string[]; error?: string } {
+  const trimmed = raw.trim()
+  if (!trimmed) return { items: [] }
+  const items = trimmed
+    .split(/[,;\s]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+  for (const d of items) {
+    if (!isValidExtraHostname(d)) {
+      return { items: [], error: `附加域名格式无效（需纯域名且不可为 IP/端口）：${d}` }
+    }
+    if (primary && d === primary) {
+      return { items: [], error: `${d} 已是主域名，无需重复添加` }
+    }
+  }
+  const deduped = Array.from(new Set(items))
+  if (deduped.length > 20) {
+    return { items: [], error: '附加域名最多支持 20 个' }
+  }
+  return { items: deduped }
+}
+
+function coverageOf(domain: string) {
+  return certStatus.value?.domain_certs?.find((c) => c.domain.toLowerCase() === domain.toLowerCase())
+}
+
+function isValidExtraHostname(d: string): boolean {
+  if (!d || d.includes('://') || d.includes(':') || /\s/.test(d) || !d.includes('.')) return false
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(d)) return false
+  return /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(d)
+}
+
+async function saveExtraDomainList(nextList: string[], okMsg: string) {
+  savingExtraDomains.value = true
+  try {
+    await saveSystemSettings({
+      [SETTING_KEYS.panelExtraDomains]: nextList.join(','),
+    })
+    await refreshStatus()
+    message.success(okMsg)
+  } catch (e: any) {
+    message.error(e?.message || '保存附加域名失败')
+  } finally {
+    savingExtraDomains.value = false
+  }
+}
+
+async function addExtraDomains() {
+  const raw = extraDomainInput.value.trim()
+  if (!raw) {
+    message.warning('请输入至少一个附加域名')
+    return
+  }
+  const primary = (certStatus.value?.panel_domain || '').trim().toLowerCase()
+  const items = raw
+    .split(/[,;\s]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+  for (const d of items) {
+    if (!isValidExtraHostname(d)) {
+      message.warning(`附加域名格式无效（需纯域名且不可为 IP/端口）：${d}`)
+      return
+    }
+    if (d === primary) {
+      message.warning(`${d} 已是主域名，无需重复添加`)
+      return
+    }
+  }
+  const cur = certStatus.value?.panel_extra_domains || []
+  const merged = Array.from(new Set([...cur, ...items]))
+  if (merged.length > 20) {
+    message.warning('附加域名最多支持 20 个')
+    return
+  }
+  await saveExtraDomainList(merged, '附加域名已保存，立即生效')
+  extraDomainInput.value = ''
+}
+
+async function removeExtraDomain(domain: string) {
+  const cur = certStatus.value?.panel_extra_domains || []
+  await saveExtraDomainList(
+    cur.filter((d) => d !== domain),
+    `已移除附加域名 ${domain}`,
+  )
+}
 const certCover = ref<CertCover | null>(null)
 let coverTimer: number | null = null
 let coverSeq = 0
@@ -142,6 +237,7 @@ async function refreshStatus(showError = false) {
 }
 
 async function loadData() {
+  void loadAccounts()
   loading.value = true
   stopJobPoll()
   job.value = null
@@ -362,16 +458,19 @@ function showMoveDialog(
   })
 }
 
-async function doBind(v: string, sslWasReset: boolean) {
+async function doBind(v: string, sslWasReset: boolean, extraDomains: string[] = []) {
   const hasCertPEM = bindCert.cert_pem.trim() !== ''
   const hasKeyPEM = bindCert.key_pem.trim() !== ''
   bindingDomain.value = true
   try {
-    let payload: Record<string, any> = { [SETTING_KEYS.panelDomain]: v }
+    let payload: Record<string, any> = {
+      [SETTING_KEYS.panelDomain]: v,
+      ...(extraDomains.length > 0 ? { [SETTING_KEYS.panelExtraDomains]: extraDomains.join(',') } : {}),
+    }
     if (hasCertPEM && hasKeyPEM) {
       const crt = await importCert(bindCert.cert_pem.trim(), bindCert.key_pem.trim())
       payload = {
-        [SETTING_KEYS.panelDomain]: v,
+        ...payload,
         [SETTING_KEYS.panelSSLMode]: 'cert_center',
         [SETTING_KEYS.panelSSLCertID]: crt.id,
         [SETTING_KEYS.panelSSLEnabled]: true,
@@ -380,6 +479,7 @@ async function doBind(v: string, sslWasReset: boolean) {
     const res = await saveSystemSettings(payload)
     bindCert.cert_pem = ''
     bindCert.key_pem = ''
+    bindExtraDomainsInput.value = ''
     const savedSSLEnabled = Boolean(res.data?.[SETTING_KEYS.panelSSLEnabled])
     const current = window.location.hostname.toLowerCase()
     if (savedSSLEnabled) {
@@ -408,9 +508,15 @@ async function doBind(v: string, sslWasReset: boolean) {
 function bindDomain() {
   const v = domainInput.value.trim()
   if (!v) {
-    message.warning('请先填写要绑定的域名')
+    message.warning('请先填写要绑定的主域名')
     return
   }
+  const extraParsed = parseExtraDomainInput(bindExtraDomainsInput.value, v.toLowerCase())
+  if (extraParsed.error) {
+    message.warning(extraParsed.error)
+    return
+  }
+  const extraDomains = extraParsed.items
   const hasCertPEM = bindCert.cert_pem.trim() !== ''
   const hasKeyPEM = bindCert.key_pem.trim() !== ''
   if (hasCertPEM !== hasKeyPEM) {
@@ -421,12 +527,13 @@ function bindDomain() {
   const changing = current !== '' && current.toLowerCase() !== v.toLowerCase()
   const sslActive = !!(certStatus.value?.ssl_enabled || certStatus.value?.force_https)
   const willHaveCert = Boolean((hasCertPEM && hasKeyPEM) || (certCover.value?.covered && certCover.value?.usable))
+  const allDomainLabel = extraDomains.length > 0 ? `${v}（及附加域名 ${extraDomains.join('、')}）` : v
   const children = [
     h(
       'p',
       willHaveCert
-        ? `绑定后将自动关联可用证书并启用 HTTPS，面板只能通过 ${v} 访问（IP / 其他域名返回 403）。`
-        : `绑定后将禁止未授权域名访问；在正式证书签发/上传完成前，系统会保留直连 IP 访问并提供临时自签 TLS 兜底（防止 8443 等仅 HTTPS 端口锁死），正式证书生效后自动封锁直连 IP。`,
+        ? `绑定后将自动关联可用证书并启用 HTTPS，面板只能通过 ${allDomainLabel} 访问（IP / 其他域名返回 403）。`
+        : `绑定后将禁止未授权域名访问（允许 ${allDomainLabel}）；在正式证书签发/上传完成前，系统会保留直连 IP 访问并提供临时自签 TLS 兜底（防止 8443 等仅 HTTPS 端口锁死），正式证书生效后自动封锁直连 IP。`,
     ),
     // IP 证书在绑定后失去唯一入口，恒提示建议删除（不挂在 SSL 分支下）。
     h('p', { style: 'margin-top:8px' }, [
@@ -463,7 +570,7 @@ function bindDomain() {
     content: () => h('div', { style: 'line-height:1.8' }, children),
     positiveText: changing ? '确认更换' : '确认绑定',
     negativeText: '取消',
-    onPositiveClick: () => doBind(v, sslActive),
+    onPositiveClick: () => doBind(v, sslActive, extraDomains),
   })
 }
 
@@ -627,6 +734,49 @@ function pollJob(jobId: string) {
 
 const panelChallenge = ref<ChallengeMode>('')
 
+// ACME 账户选择（空 = 自动：默认账户，IP 申请遇 GTS 时自动切换至 Let's Encrypt 等）
+const acmeAccounts = ref<ACMEAccount[]>([])
+const selectedAccountId = ref<string | null>(null)
+
+function isGTSAccount(a: ACMEAccount): boolean {
+  return /(^|\.)pki\.goog(:|\/|$)/i.test(a.directory_url.replace(/^https?:\/\//i, ''))
+}
+
+async function loadAccounts() {
+  try {
+    acmeAccounts.value = await listACMEAccounts()
+    if (selectedAccountId.value && !acmeAccounts.value.some((a) => a.id === selectedAccountId.value)) {
+      selectedAccountId.value = null
+    }
+  } catch {
+    acmeAccounts.value = []
+  }
+}
+
+const accountOptions = computed(() => {
+  const ipMode = !certStatus.value?.panel_domain
+  return acmeAccounts.value.map((a) => {
+    let label = a.name
+    if (a.is_default) label += '（默认）'
+    if (ipMode && isGTSAccount(a)) label += '（不支持普通 IP）'
+    return { label, value: a.id }
+  })
+})
+
+const accountHint = computed(() => {
+  const def = acmeAccounts.value.find((a) => a.is_default) || acmeAccounts.value[0]
+  const picked = acmeAccounts.value.find((a) => a.id === selectedAccountId.value)
+  if (picked) return `将使用 ACME 账户「${picked.name}」签发。`
+  if (!def) return '尚未配置 ACME 账户。'
+  if (!certStatus.value?.panel_domain && isGTSAccount(def)) {
+    const alt = acmeAccounts.value.find((a) => !isGTSAccount(a))
+    return alt
+      ? `默认账户「${def.name}」为 Google Trust Services，不支持普通公网 IP 证书，IP 申请将自动改用「${alt.name}」。`
+      : `默认账户「${def.name}」为 Google Trust Services，不支持普通公网 IP 证书，请先在证书中心添加 Let's Encrypt 账户。`
+  }
+  return `将使用默认 ACME 账户「${def.name}」签发。`
+})
+
 const confirming = ref(false)
 const cancelling = ref(false)
 
@@ -682,7 +832,12 @@ async function startIssue(mode: 'domain' | 'ip') {
     return
   }
   try {
-    const r = await issuePanelCert(mode, ip, mode === 'domain' ? panelChallenge.value || undefined : undefined)
+    const r = await issuePanelCert(
+      mode,
+      ip,
+      mode === 'domain' ? panelChallenge.value || undefined : undefined,
+      selectedAccountId.value || undefined,
+    )
     job.value = r.data
     if (r.data.status === 'awaiting_dns') {
       message.info('签发任务已创建，请添加 TXT 解析记录后再确认验证')
@@ -826,8 +981,50 @@ onUnmounted(() => {
           >
             已绑定域名但尚未启用正式证书：在下方完成证书签发或上传（如 Cloudflare 源站证书）前，直连 IP 仍可访问，且面板已开启临时自签 TLS 兜底以兼容 Cloudflare Full 模式。
           </NAlert>
-          <NForm v-else-if="!certStatus?.panel_domain" label-placement="top" :show-feedback="false">
-            <NFormItem label="绑定域名后，正式证书生效即只允许通过该域名访问">
+          <div v-if="certStatus?.panel_domain" class="extra-domains-box">
+            <div class="extra-domains-title">附加域名（CF 优选 / 别名）</div>
+            <div v-if="(certStatus.panel_extra_domains?.length || 0) > 0" class="extra-domains-tags">
+              <NTooltip
+                v-for="ed in certStatus.panel_extra_domains"
+                :key="ed"
+                trigger="hover"
+              >
+                <template #trigger>
+                  <NTag
+                    size="small"
+                    :type="coverageOf(ed)?.covered ? 'success' : 'warning'"
+                    closable
+                    :disabled="savingExtraDomains"
+                    @close="removeExtraDomain(ed)"
+                  >
+                    {{ ed }} · {{ coverageOf(ed)?.covered ? '已覆盖' : '未覆盖（自签兜底）' }}
+                  </NTag>
+                </template>
+                <template v-if="coverageOf(ed)?.covered">
+                  证书已覆盖（{{ coverageOf(ed)?.issuer || '正式证书' }}，剩余 {{ coverageOf(ed)?.days_left }} 天）
+                </template>
+                <template v-else>
+                  当前无正式证书覆盖该域名；访问时会使用临时自签证书兜底，可重新一键签发多域名证书或在证书中心为其签发独立证书（按 SNI 自动匹配）。
+                </template>
+              </NTooltip>
+            </div>
+            <NSpace style="width: 100%; margin-top: 6px" align="center">
+              <NInput
+                v-model:value="extraDomainInput"
+                size="small"
+                placeholder="附加域名，如 cf.example.com（多个用逗号分隔）"
+                clearable
+                style="width: 320px"
+                @keyup.enter="addExtraDomains"
+              />
+              <NButton size="small" :loading="savingExtraDomains" @click="addExtraDomains">添加</NButton>
+            </NSpace>
+            <p class="muted tip-hint" style="margin: 6px 0 0">
+              用于 Cloudflare 优选等备用域名访问面板；Agent 安装命令、Webhook 等对外回调仍以主域名为准。多域名 TLS 证书按 SNI 自动匹配。
+            </p>
+          </div>
+          <NForm v-else-if="!certStatus?.panel_domain" class="bind-domain-form" label-placement="top" :show-feedback="false">
+            <NFormItem label="主域名（绑定后正式证书生效即只允许通过已绑定域名访问）">
               <NSpace style="width: 100%">
                 <NInput
                   v-model:value="domainInput"
@@ -837,6 +1034,14 @@ onUnmounted(() => {
                 />
                 <NButton type="primary" :loading="bindingDomain" @click="bindDomain">绑定域名</NButton>
               </NSpace>
+            </NFormItem>
+            <NFormItem label="附加域名（可选，CF 优选 / 别名，多个用逗号分隔）">
+              <NInput
+                v-model:value="bindExtraDomainsInput"
+                placeholder="例如：cf.example.com, backup.example.com"
+                clearable
+                @keyup.enter="bindDomain"
+              />
             </NFormItem>
           </NForm>
           <NAlert
@@ -953,8 +1158,16 @@ onUnmounted(() => {
           <!-- 一键签发 -->
           <div class="issue-block">
             <NAlert type="info" :show-icon="true" size="small" style="margin-bottom: 12px">
-              默认 ACME 账户签发；invalidContact 报错请检查账户邮箱是否为有效公网域名邮箱。
+              {{ accountHint }} invalidContact 报错请检查账户邮箱是否为有效公网域名邮箱。
             </NAlert>
+            <NSelect
+              v-model:value="selectedAccountId"
+              :options="accountOptions"
+              clearable
+              size="small"
+              placeholder="ACME 账户：自动选择"
+              style="width: 260px; margin-bottom: 12px"
+            />
             <template v-if="certStatus?.panel_domain">
               <NSpace align="center" style="width: 100%">
                 <NButton
@@ -975,8 +1188,11 @@ onUnmounted(() => {
                 </NRadioGroup>
               </NSpace>
               <p class="muted tip-hint" style="margin: 8px 0 0">
-                签发成功后自动绑定并启用 HTTPS。自动模式优先 HTTP-01（需 :80 可被 CA 访问），失败回退 DNS-01
-                （需启用 dns-mng）；「手动解析」需自行添加 TXT 记录。
+                签发成功后自动绑定并启用 HTTPS。
+                <template v-if="(certStatus?.panel_extra_domains?.length || 0) > 0">
+                  当前配置了附加域名，将合并签发覆盖全部 {{ certStatus?.panel_domains?.length || 1 }} 个域名的多 SAN 证书（也可在证书中心为各域名单独签发，访问时按 SNI 自动匹配）。
+                </template>
+                自动模式优先 HTTP-01（需 :80 可被 CA 访问），失败回退 DNS-01（需启用 dns-mng）；「手动解析」需自行添加 TXT 记录。
               </p>
             </template>
             <template v-else>
@@ -1067,7 +1283,7 @@ onUnmounted(() => {
               size="small"
               style="margin-top: 12px"
             >
-              签发失败：{{ job.error }}
+              {{ job.error }}
               <template v-if="job.terminal">该订单已失败，不可重试，请重新发起。</template>
               <NButton
                 v-if="job.challenge === 'dns-01-manual' && !job.terminal"
@@ -1199,12 +1415,13 @@ onUnmounted(() => {
   }
 }
 
-.upload-cert-form {
+.upload-cert-form,
+.bind-domain-form {
   :deep(.n-form-item) {
     margin-bottom: 14px;
   }
 
-  /* 最后一项是提交按钮，与上方私钥框留出与其他项一致的间距 */
+  /* 最后一项是提交按钮或末行输入，去掉尾部多余间距 */
   :deep(.n-form-item:last-child) {
     margin-top: 2px;
     margin-bottom: 0;
@@ -1299,5 +1516,24 @@ onUnmounted(() => {
 .monospace-text {
   font-family: monospace;
   font-size: 12px;
+}
+
+.extra-domains-box {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--n-border-color, rgba(128, 128, 128, 0.2));
+
+  .extra-domains-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-color-2);
+    margin-bottom: 6px;
+  }
+
+  .extra-domains-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
 }
 </style>

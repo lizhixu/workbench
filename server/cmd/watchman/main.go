@@ -133,7 +133,8 @@ func main() {
 			os.Exit(1)
 		}
 		if err := st.SetMany(settings.ScopeSystem, "", map[string]json.RawMessage{
-			"security.panel_domain": json.RawMessage(`""`),
+			"security.panel_domain":        json.RawMessage(`""`),
+			"security.panel_extra_domains": json.RawMessage(`""`),
 		}); err != nil {
 			log.Error("reset panel domain", "err", err)
 			os.Exit(1)

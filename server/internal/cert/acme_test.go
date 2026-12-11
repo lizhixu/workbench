@@ -5,6 +5,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -228,5 +229,170 @@ func TestSatisfyAuthorizationWildcardMessage(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "no usable challenge") {
 		t.Errorf("error = %q, want the Chinese wildcard wording, not the generic English one", err)
+	}
+}
+
+func TestDirectoryParsesMetaProfiles(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"newNonce": "https://ca.example/new-nonce",
+			"newAccount": "https://ca.example/new-acct",
+			"newOrder": "https://ca.example/new-order",
+			"meta": {
+				"termsOfService": "https://ca.example/tos",
+				"profiles": {
+					"classic": "https://ca.example/profiles/classic",
+					"shortlived": "https://ca.example/profiles/shortlived"
+				}
+			}
+		}`)
+	}))
+	defer srv.Close()
+
+	c := &acmeClient{directoryURL: srv.URL, http: srv.Client()}
+	dir, err := c.directory()
+	if err != nil {
+		t.Fatalf("directory() = %v, want nil", err)
+	}
+	if _, ok := dir["meta"]; ok {
+		t.Fatalf("meta should be skipped in dir map, got %q", dir["meta"])
+	}
+	if !c.supportsProfile("shortlived") || !c.supportsProfile("classic") || c.supportsProfile("unknown") {
+		t.Fatalf("unexpected profiles parsed: %+v", c.profiles)
+	}
+}
+
+func TestCreateOrderIPProfileNegotiation(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name         string
+		dirMeta      string
+		orderHandler func(t *testing.T, calls int, payload map[string]any, w http.ResponseWriter, baseURL string)
+		wantCalls    int
+		wantProfiles []string // "" means absent
+	}{
+		{
+			name:    "advertises shortlived sends profile in single call",
+			dirMeta: `,"meta":{"profiles":{"shortlived":"https://ca.example/shortlived"}}`,
+			orderHandler: func(t *testing.T, calls int, payload map[string]any, w http.ResponseWriter, baseURL string) {
+				w.Header().Set("Location", baseURL+"/order/1")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprintf(w, `{"status":"pending","authorizations":[%q],"finalize":%q}`, baseURL+"/authz/1", baseURL+"/finalize/1")
+			},
+			wantCalls:    1,
+			wantProfiles: []string{"shortlived"},
+		},
+		{
+			name:    "omits shortlived in meta omits profile in single call",
+			dirMeta: `,"meta":{"profiles":{"classic":"https://ca.example/classic"}}`,
+			orderHandler: func(t *testing.T, calls int, payload map[string]any, w http.ResponseWriter, baseURL string) {
+				w.Header().Set("Location", baseURL+"/order/1")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprintf(w, `{"status":"pending","authorizations":[%q],"finalize":%q}`, baseURL+"/authz/1", baseURL+"/finalize/1")
+			},
+			wantCalls:    1,
+			wantProfiles: []string{""},
+		},
+		{
+			name:    "no meta omits profile in single call",
+			dirMeta: ``,
+			orderHandler: func(t *testing.T, calls int, payload map[string]any, w http.ResponseWriter, baseURL string) {
+				w.Header().Set("Location", baseURL+"/order/1")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprintf(w, `{"status":"pending","authorizations":[%q],"finalize":%q}`, baseURL+"/authz/1", baseURL+"/finalize/1")
+			},
+			wantCalls:    1,
+			wantProfiles: []string{""},
+		},
+		{
+			name:    "invalidProfile falls back to order without profile",
+			dirMeta: `,"meta":{"profiles":{"shortlived":"https://ca.example/shortlived"}}`,
+			orderHandler: func(t *testing.T, calls int, payload map[string]any, w http.ResponseWriter, baseURL string) {
+				if calls == 1 {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, `{"type":"urn:ietf:params:acme:error:invalidProfile","detail":"The requested profile \"shortlived\" is not supported."}`)
+					return
+				}
+				w.Header().Set("Location", baseURL+"/order/2")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprintf(w, `{"status":"pending","authorizations":[%q],"finalize":%q}`, baseURL+"/authz/2", baseURL+"/finalize/2")
+			},
+			wantCalls:    2,
+			wantProfiles: []string{"shortlived", ""},
+		},
+		{
+			name:    "default profile rejects IP falls back to shortlived",
+			dirMeta: ``,
+			orderHandler: func(t *testing.T, calls int, payload map[string]any, w http.ResponseWriter, baseURL string) {
+				if calls == 1 {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, `{"type":"urn:ietf:params:acme:error:rejectedIdentifier","detail":"Default profile does not permit IP address identifiers."}`)
+					return
+				}
+				w.Header().Set("Location", baseURL+"/order/2")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprintf(w, `{"status":"pending","authorizations":[%q],"finalize":%q}`, baseURL+"/authz/2", baseURL+"/finalize/2")
+			},
+			wantCalls:    2,
+			wantProfiles: []string{"", "shortlived"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			var gotProfiles []string
+			var baseURL string
+			mux := http.NewServeMux()
+			mux.HandleFunc("/directory", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"newNonce":%q,"newAccount":%q,"newOrder":%q%s}`,
+					baseURL+"/new-nonce", baseURL+"/new-acct", baseURL+"/new-order", tc.dirMeta)
+			})
+			mux.HandleFunc("/new-nonce", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Replay-Nonce", "nonce-1")
+				w.WriteHeader(http.StatusOK)
+			})
+			mux.HandleFunc("/new-order", func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				payload := decodeJWSPayload(t, r)
+				prof, _ := payload["profile"].(string)
+				gotProfiles = append(gotProfiles, prof)
+				w.Header().Set("Replay-Nonce", "nonce-2")
+				tc.orderHandler(t, calls, payload, w, baseURL)
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+			baseURL = srv.URL
+
+			c := &acmeClient{
+				directoryURL: baseURL + "/directory",
+				http:         srv.Client(),
+				kid:          baseURL + "/acct/1",
+			}
+			orderURL, order, err := c.createOrder(key, []string{"1.2.3.4"})
+			if err != nil {
+				t.Fatalf("createOrder() err = %v", err)
+			}
+			if orderURL == "" || order == nil {
+				t.Fatalf("expected non-nil order and URL")
+			}
+			if calls != tc.wantCalls {
+				t.Fatalf("newOrder calls = %d, want %d", calls, tc.wantCalls)
+			}
+			if len(gotProfiles) != len(tc.wantProfiles) {
+				t.Fatalf("profiles = %v, want %v", gotProfiles, tc.wantProfiles)
+			}
+			for i := range tc.wantProfiles {
+				if gotProfiles[i] != tc.wantProfiles[i] {
+					t.Errorf("call %d profile = %q, want %q", i+1, gotProfiles[i], tc.wantProfiles[i])
+				}
+			}
+		})
 	}
 }

@@ -576,6 +576,79 @@ func (h *Hub) DeleteAccount(id string) error {
 	return h.saveAccountsLocked()
 }
 
+// hasIPIdentifier reports whether any identifier is an IP literal.
+func hasIPIdentifier(identifiers []string) bool {
+	for _, d := range identifiers {
+		if identifierType(d) == "ip" {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveAccountForIdentifiers picks the ACME account for an order. An explicit
+// accountID is honoured as-is. Without one the default account is used, except
+// that an IP order never lands on Google Trust Services: GTS only issues IP
+// certificates for the requester's own RIR address blocks, so a regular public
+// IP request would always be rejected. In that case the best non-GTS account
+// (production Let's Encrypt, then ZeroSSL, then any other) is used and a note
+// describing the switch is returned for the issuance log.
+func (h *Hub) resolveAccountForIdentifiers(accountID string, identifiers []string) (*ACMEAccount, string, error) {
+	if accountID != "" {
+		got, ok := h.GetAccount(accountID)
+		if !ok {
+			return nil, "", fmt.Errorf("ACME 机构账户 %s 不存在", accountID)
+		}
+		return got, "", nil
+	}
+	def, err := h.GetDefaultAccount()
+	if err != nil {
+		return nil, "", err
+	}
+	if !hasIPIdentifier(identifiers) || !IsGoogleTrustServices(def.DirectoryURL) {
+		return def, "", nil
+	}
+	h.mu.RLock()
+	cands := make([]*ACMEAccount, 0, len(h.accounts))
+	for _, a := range h.accounts {
+		if !IsGoogleTrustServices(a.DirectoryURL) {
+			cp := *a
+			cands = append(cands, &cp)
+		}
+	}
+	h.mu.RUnlock()
+	sort.Slice(cands, func(i, j int) bool { return cands[i].CreatedAt.Before(cands[j].CreatedAt) })
+	lower := func(a *ACMEAccount) string { return strings.ToLower(a.DirectoryURL) }
+	pick := func(match func(a *ACMEAccount) bool) *ACMEAccount {
+		for _, a := range cands {
+			if match(a) {
+				return a
+			}
+		}
+		return nil
+	}
+	alt := pick(func(a *ACMEAccount) bool {
+		return a.ProviderID == "letsencrypt" || strings.Contains(lower(a), "acme-v02.api.letsencrypt.org")
+	})
+	if alt == nil {
+		alt = pick(func(a *ACMEAccount) bool {
+			return a.ProviderID == "zerossl" || strings.Contains(lower(a), "zerossl.com")
+		})
+	}
+	if alt == nil {
+		alt = pick(func(a *ACMEAccount) bool {
+			return !strings.Contains(lower(a), "staging") && !strings.Contains(lower(a), "test-api")
+		})
+	}
+	if alt == nil && len(cands) > 0 {
+		alt = cands[0]
+	}
+	if alt == nil {
+		return nil, "", fmt.Errorf("当前默认 ACME 账户 %q 为 Google Trust Services（GTS 仅支持自有 RIR IP 段，不支持普通公网 IP 免费证书），请先在「证书中心 → ACME 账户」添加 Let's Encrypt 账户后再申请 IP 证书", def.Name)
+	}
+	return alt, fmt.Sprintf("默认 ACME 账户 %q (Google Trust Services) 不支持普通公网 IP 证书，已自动切换至 %q", def.Name, alt.Name), nil
+}
+
 // GetDefaultAccount returns the default ACME account or the first available.
 func (h *Hub) GetDefaultAccount() (*ACMEAccount, error) {
 	h.mu.RLock()
@@ -1181,21 +1254,17 @@ func (h *Hub) IssueWithChallenge(identifiers []string, accountID string, ch Chal
 	}
 
 	var acc *ACMEAccount
-	if accountID != "" {
-		got, ok := h.GetAccount(accountID)
-		if !ok {
-			return nil, fmt.Errorf("ACME 机构账户 %s 不存在", accountID)
-		}
-		acc = got
-	} else {
-		got, err := h.GetDefaultAccount()
-		if err != nil {
-			return nil, err
-		}
-		acc = got
+	var accNote string
+	var accErr error
+	acc, accNote, accErr = h.resolveAccountForIdentifiers(accountID, clean)
+	if accErr != nil {
+		return nil, accErr
 	}
 
 	clog := newCertLogger("issue_"+randomHex(4), h.log)
+	if accNote != "" {
+		clog.Logf("准备账户", "%s", accNote)
+	}
 	h.acmeMu.Lock()
 	defer h.acmeMu.Unlock()
 	var fwd *HTTP01ForwardSpec
@@ -1416,19 +1485,9 @@ func (h *Hub) startIssueTask(identifiers []string, accountID string, ch Challeng
 		return nil, nil, fmt.Errorf("至少需要一个域名或 IP")
 	}
 
-	var acc *ACMEAccount
-	if accountID != "" {
-		got, ok := h.GetAccount(accountID)
-		if !ok {
-			return nil, nil, fmt.Errorf("ACME 机构账户 %s 不存在", accountID)
-		}
-		acc = got
-	} else {
-		got, err := h.GetDefaultAccount()
-		if err != nil {
-			return nil, nil, err
-		}
-		acc = got
+	acc, accNote, accErr := h.resolveAccountForIdentifiers(accountID, clean)
+	if accErr != nil {
+		return nil, nil, accErr
 	}
 
 	// 提前预生成证书 ID 与任务 ID，并在协程启动前立即落一条「签发中」占位
@@ -1477,6 +1536,9 @@ func (h *Hub) startIssueTask(identifiers []string, accountID string, ch Challeng
 	}
 
 	clog := newCertLogger(task.ID, h.log)
+	if accNote != "" {
+		clog.Logf("准备账户", "%s", accNote)
+	}
 	h.RegisterLiveLog(task.ID, clog)
 	if placeholder {
 		// 同时让证书 ID 也能实时消费（日志弹窗可直接用证书 ID 或任务 ID 查看）
@@ -1609,19 +1671,9 @@ func (h *Hub) StartReissueTaskWithForward(id string, identifiers []string, accou
 		return nil, nil, fmt.Errorf("面板已绑定域名，IP 证书不再适用；如不再需要可在证书中心删除该证书，或解绑面板域名后重新申请")
 	}
 
-	var acc *ACMEAccount
-	if accountID != "" {
-		got, ok := h.GetAccount(accountID)
-		if !ok {
-			return nil, nil, fmt.Errorf("ACME 机构账户 %s 不存在", accountID)
-		}
-		acc = got
-	} else {
-		got, err := h.GetDefaultAccount()
-		if err != nil {
-			return nil, nil, err
-		}
-		acc = got
+	acc, accNote, accErr := h.resolveAccountForIdentifiers(accountID, clean)
+	if accErr != nil {
+		return nil, nil, accErr
 	}
 
 	h.mu.Lock()
@@ -1668,6 +1720,9 @@ func (h *Hub) StartReissueTaskWithForward(id string, identifiers []string, accou
 	task.CertID = id
 
 	clog := newCertLogger(task.ID, h.log)
+	if accNote != "" {
+		clog.Logf("准备账户", "%s", accNote)
+	}
 	h.RegisterLiveLog(task.ID, clog)
 	h.RegisterLiveLog(id, clog)
 

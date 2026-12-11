@@ -147,7 +147,7 @@ func (g *Guard) DomainMiddleware() gin.HandlerFunc {
 		}
 
 		wantDomain := strings.TrimSpace(strings.ToLower(sec.PanelDomain))
-		if !strings.EqualFold(host, wantDomain) {
+		if !sec.MatchesDomain(host) {
 			// Anti-lockout grace mode: when a domain is bound without an active
 			// formal HTTPS certificate (e.g. on Cloudflare 8443 before cert
 			// issuance/upload completes), keep literal IP access open while

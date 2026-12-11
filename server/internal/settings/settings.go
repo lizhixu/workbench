@@ -190,6 +190,13 @@ var Definitions = []Definition{
 	{Key: "security.panel_domain", Scope: ScopeSystem, Kind: KindString, Title: "面板绑定域名", Default: "",
 		MaxLen: 253, Validate: validateDomainName},
 
+	// 面板附加域名（system 域，管理员专属）：主域名之外允许访问面板的别名域名
+	// （如 Cloudflare 优选 / SaaS 自定义主机名），逗号分隔、最多 20 个。
+	// 对外地址（Agent 安装命令、回调等）始终以主域名为准；附加域名只放行访问
+	// 与 TLS 证书匹配。必须先绑定主域名；解绑主域名时一并清空。
+	{Key: "security.panel_extra_domains", Scope: ScopeSystem, Kind: KindString, Title: "面板附加域名（CF 优选/别名）", Default: "",
+		MaxLen: 2048, Validate: validateExtraDomains},
+
 	// 面板 SSL / HTTPS（system 域，管理员专属）：
 	{Key: "security.panel_ssl_enabled", Scope: ScopeSystem, Kind: KindBool, Title: "面板 SSL / HTTPS", Default: false},
 	{Key: "security.panel_ssl_mode", Scope: ScopeSystem, Kind: KindEnum, Title: "证书来源", Default: "cert_center",
@@ -285,6 +292,53 @@ func validateDomainName(v any) error {
 			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
 				return errors.New("域名只允许包含字母、数字与连字符 '-'")
 			}
+		}
+	}
+	return nil
+}
+
+// maxExtraPanelDomains bounds security.panel_extra_domains.
+const maxExtraPanelDomains = 20
+
+// ParseDomainList splits a comma / semicolon / whitespace separated host list,
+// lowercases and trims every entry and drops duplicates (order preserved).
+func ParseDomainList(raw string) []string {
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
+	seen := make(map[string]struct{}, len(fields))
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		d := strings.ToLower(strings.TrimSpace(f))
+		if d == "" {
+			continue
+		}
+		if _, dup := seen[d]; dup {
+			continue
+		}
+		seen[d] = struct{}{}
+		out = append(out, d)
+	}
+	return out
+}
+
+// validateExtraDomains accepts an empty value or up to maxExtraPanelDomains
+// valid multi-label hostnames (no IP literals, scheme or port).
+func validateExtraDomains(v any) error {
+	s, _ := v.(string)
+	list := ParseDomainList(s)
+	if len(list) > maxExtraPanelDomains {
+		return fmt.Errorf("附加域名最多 %d 个", maxExtraPanelDomains)
+	}
+	for _, d := range list {
+		if net.ParseIP(d) != nil {
+			return fmt.Errorf("附加域名不能是 IP 地址: %s", d)
+		}
+		if !strings.Contains(d, ".") {
+			return fmt.Errorf("附加域名必须是完整域名（如 cf.example.com）: %s", d)
+		}
+		if err := validateDomainName(d); err != nil {
+			return fmt.Errorf("附加域名 %s 无效: %w", d, err)
 		}
 	}
 	return nil
@@ -449,13 +503,53 @@ type AppearancePrefs struct {
 // configured source for the panel's outbound base URL; without it the address
 // comes from the inbound request (see BaseURL in baseurl.go).
 type PanelSecurityConfig struct {
-	PanelDomain string `json:"panel_domain"`
-	SSLEnabled  bool   `json:"ssl_enabled"`
-	SSLMode     string `json:"ssl_mode"`
-	SSLCertID   string `json:"ssl_cert_id"`
-	SSLCertPEM  string `json:"ssl_cert_pem"`
-	SSLKeyPEM   string `json:"ssl_key_pem"`
-	ForceHTTPS  bool   `json:"force_https"`
+	PanelDomain  string   `json:"panel_domain"`
+	ExtraDomains []string `json:"panel_extra_domains"`
+	SSLEnabled   bool     `json:"ssl_enabled"`
+	SSLMode      string   `json:"ssl_mode"`
+	SSLCertID    string   `json:"ssl_cert_id"`
+	SSLCertPEM   string   `json:"ssl_cert_pem"`
+	SSLKeyPEM    string   `json:"ssl_key_pem"`
+	ForceHTTPS   bool     `json:"force_https"`
+}
+
+// AllDomains lists every host the panel answers for: the primary domain first,
+// then the extra domains (lowercased, deduplicated). Empty when no primary
+// domain is bound (the panel is then reachable by IP).
+func (p PanelSecurityConfig) AllDomains() []string {
+	primary := strings.ToLower(strings.TrimSpace(p.PanelDomain))
+	if primary == "" {
+		return []string{}
+	}
+	out := []string{primary}
+	seen := map[string]struct{}{primary: {}}
+	for _, d := range p.ExtraDomains {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if d == "" {
+			continue
+		}
+		if _, dup := seen[d]; dup {
+			continue
+		}
+		seen[d] = struct{}{}
+		out = append(out, d)
+	}
+	return out
+}
+
+// MatchesDomain reports whether host (no port, case-insensitive) is the
+// primary or one of the extra panel domains.
+func (p PanelSecurityConfig) MatchesDomain(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return false
+	}
+	for _, d := range p.AllDomains() {
+		if d == host {
+			return true
+		}
+	}
+	return false
 }
 
 // document is the on-disk shape of settings.json.
@@ -1068,6 +1162,11 @@ func (s *Store) setManyLocked(scope Scope, username string, items map[string]jso
 		}
 		normed[key] = n
 	}
+	if scope == ScopeSystem {
+		if err := s.reconcileExtraDomains(normed); err != nil {
+			return nil, err
+		}
+	}
 	// Changing the panel domain invalidates any certificate bound to the old
 	// domain: serving it on the new hostname breaks TLS, and force-HTTPS then
 	// locks the admin out of the panel. Clear the binding and HTTPS in the same
@@ -1174,6 +1273,55 @@ func (s *Store) setManyLocked(scope Scope, username string, items map[string]jso
 			portCommit()
 		}
 	}, nil
+}
+
+// reconcileExtraDomains keeps security.panel_extra_domains consistent with the
+// primary domain of the same write (or the stored one): extras require a bound
+// primary domain, never repeat it, and are cleared when it is unbound. It only
+// touches the extra-domain key, never the SSL binding. Caller holds s.mu.
+func (s *Store) reconcileExtraDomains(normed map[string]json.RawMessage) error {
+	const keyDomain, keyExtra = "security.panel_domain", "security.panel_extra_domains"
+	rawExtraNew, hasExtra := normed[keyExtra]
+	rawDomNew, hasDomain := normed[keyDomain]
+	if !hasExtra && !hasDomain {
+		return nil
+	}
+	var domain string
+	if hasDomain {
+		_ = json.Unmarshal(rawDomNew, &domain)
+	} else if raw, ok := s.system[keyDomain]; ok {
+		_ = json.Unmarshal(raw, &domain)
+	}
+	domain = strings.ToLower(strings.TrimSpace(domain))
+
+	var src string
+	if hasExtra {
+		_ = json.Unmarshal(rawExtraNew, &src)
+	} else if raw, ok := s.system[keyExtra]; ok {
+		_ = json.Unmarshal(raw, &src)
+	}
+	list := ParseDomainList(src)
+
+	if domain == "" {
+		if hasExtra && len(list) > 0 {
+			return errors.New("请先绑定主面板域名，再添加附加域名")
+		}
+		if hasExtra || len(list) > 0 {
+			normed[keyExtra] = json.RawMessage(`""`)
+		}
+		return nil
+	}
+	out := make([]string, 0, len(list))
+	for _, d := range list {
+		if d != domain {
+			out = append(out, d)
+		}
+	}
+	if hasExtra || len(out) != len(list) {
+		encoded, _ := json.Marshal(strings.Join(out, ","))
+		normed[keyExtra] = encoded
+	}
+	return nil
 }
 
 func decodeNonEmptyJSONString(raw json.RawMessage) string {
@@ -1325,6 +1473,17 @@ func (s *Store) Appearance(username string) AppearancePrefs {
 func (s *Store) PanelSecurity() PanelSecurityConfig {
 	var p PanelSecurityConfig
 	s.decode(ScopeSystem, "", "security.panel_domain", &p.PanelDomain)
+	var extra string
+	s.decode(ScopeSystem, "", "security.panel_extra_domains", &extra)
+	primary := strings.ToLower(strings.TrimSpace(p.PanelDomain))
+	p.ExtraDomains = []string{}
+	if primary != "" {
+		for _, d := range ParseDomainList(extra) {
+			if d != primary {
+				p.ExtraDomains = append(p.ExtraDomains, d)
+			}
+		}
+	}
 	s.decode(ScopeSystem, "", "security.panel_ssl_enabled", &p.SSLEnabled)
 	s.decode(ScopeSystem, "", "security.panel_ssl_mode", &p.SSLMode)
 	s.decode(ScopeSystem, "", "security.panel_ssl_cert_id", &p.SSLCertID)

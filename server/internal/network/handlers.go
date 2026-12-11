@@ -455,7 +455,19 @@ func (h *Handlers) checkNode(c *gin.Context) {
 func buildInstallCommand(shell string) string {
 	switch shell {
 	case "powershell":
-		return `$msi = "$env:TEMP\tailscale-setup.msi"; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object System.Net.WebClient).DownloadFile('https://pkgs.tailscale.com/stable/tailscale-setup-latest.msi', $msi); Start-Process msiexec.exe -Wait -ArgumentList "/i ` + "`\"$msi`\"" + ` /qn /norestart"; Start-Sleep -Seconds 3; Start-Service Tailscale`
+		// pkgs.tailscale.com has no `tailscale-setup-latest.msi` (404); the
+		// stable JSON metadata is the supported way to find the current MSI
+		// per architecture. Stop on errors so a failed download cannot fall
+		// through to msiexec/Start-Service with an empty or stale path.
+		return `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; ` +
+			`$meta = Invoke-RestMethod -UseBasicParsing -Uri 'https://pkgs.tailscale.com/stable/?mode=json'; ` +
+			`$rawArch = $env:PROCESSOR_ARCHITEW6432; if ([string]::IsNullOrWhiteSpace($rawArch)) { $rawArch = $env:PROCESSOR_ARCHITECTURE }; ` +
+			`if ($rawArch -match 'arm64') { $arch = 'arm64' } elseif ($rawArch -match '64') { $arch = 'amd64' } elseif ($rawArch -match 'x86|86') { $arch = 'x86' } elseif ([Environment]::Is64BitOperatingSystem) { $arch = 'amd64' } else { $arch = 'x86' }; ` +
+			`$pkg = $meta.MSIs.$arch; if ([string]::IsNullOrWhiteSpace($pkg)) { throw "Tailscale has no MSI for architecture '$arch'" }; ` +
+			`$msi = Join-Path $env:TEMP $pkg; try { Invoke-WebRequest -UseBasicParsing -Uri "https://pkgs.tailscale.com/stable/$pkg" -OutFile $msi; ` +
+			`$p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i ` + "`\"$msi`\"" + ` /qn /norestart"; ` +
+			`if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "msiexec failed with exit code $($p.ExitCode)" } } finally { Remove-Item -LiteralPath $msi -Force -ErrorAction SilentlyContinue }; ` +
+			`Start-Sleep -Seconds 3; $svc = Get-Service -Name 'Tailscale' -ErrorAction Stop; if ($svc.Status -ne 'Running') { Start-Service -Name 'Tailscale' -ErrorAction Stop }`
 	case "sh":
 		// Alpine/BusyBox: tailscale lives in the community repo (same precheck
 		// as tailscale's own installer.sh), and the OpenRC service is started
@@ -466,6 +478,18 @@ func buildInstallCommand(shell string) string {
 	default:
 		return `curl -fsSL https://tailscale.com/install.sh | sh && systemctl enable --now tailscaled`
 	}
+}
+
+// wrapWindowsTailscalePath makes a freshly installed Tailscale CLI visible to
+// the already-running watchman-agent process. The MSI updates the machine PATH
+// but Windows processes keep the environment block they started with, so every
+// `tailscale` command after install failed with "not found" until the agent was
+// restarted. Prepending the install dir is a no-op when it does not exist.
+func wrapWindowsTailscalePath(shell, cmd string) string {
+	if shell != "powershell" || !strings.HasPrefix(cmd, "tailscale ") {
+		return cmd
+	}
+	return `$tsDir = Join-Path $env:ProgramFiles 'Tailscale'; if (Test-Path $tsDir) { $env:Path = "$tsDir;$env:Path" }; ` + cmd
 }
 
 // installNode starts an async Tailscale installation on the host.
@@ -1149,6 +1173,7 @@ func (h *Handlers) runExec(hub *rpc.Hub, hostID, cmd string, timeoutSec int) (*a
 }
 
 func (h *Handlers) runExecWithTimeout(hub *rpc.Hub, cmd, shell string, timeoutSec int) (*agentpb.ExecResult, error) {
+	cmd = wrapWindowsTailscalePath(shell, cmd)
 	execID := randomToken(8)
 	resultCh := make(chan *agentpb.ExecResult, 1)
 

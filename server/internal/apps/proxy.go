@@ -90,10 +90,11 @@ type ProxyHandler struct {
 	// running on the panel host itself can dial 127.0.0.1:<port> directly
 	// instead of hairpinning through the public IP / security group.
 	primaryPort func() string
-	// panelDomain resolves the panel's bound domain. The panel answers ACME
-	// http-01 for that name itself, so a merge expansion must count it as a
-	// live identifier instead of dropping it as unbound.
-	panelDomain func() string
+	// panelDomain / panelDomains resolve the panel's bound domains (primary +
+	// optional extra/alias domains). The panel answers ACME http-01 for them
+	// itself, so merge expansion / renewal keeps them as live identifiers.
+	panelDomain  func() string
+	panelDomains func() []string
 	// reconciledMu / reconciledHosts track hosts whose reverse proxy has been
 	// reconciled at least once since startup (used by ReconcileHostOnce).
 	reconciledMu    sync.Mutex
@@ -135,6 +136,30 @@ func (h *ProxyHandler) SetRequestBaseURLProvider(fn func(*gin.Context) string) {
 // merge expansion keeps the identifier the panel itself serves.
 func (h *ProxyHandler) SetPanelDomainProvider(fn func() string) {
 	h.panelDomain = fn
+}
+
+// SetPanelDomainsProvider injects all bound panel domains (primary + extras),
+// taking precedence over SetPanelDomainProvider when set.
+func (h *ProxyHandler) SetPanelDomainsProvider(fn func() []string) {
+	h.panelDomains = fn
+}
+
+func (h *ProxyHandler) panelDomainSet() map[string]bool {
+	set := make(map[string]bool)
+	if h.panelDomains != nil {
+		for _, d := range h.panelDomains() {
+			if k := strings.ToLower(strings.TrimSpace(d)); k != "" {
+				set[k] = true
+			}
+		}
+		return set
+	}
+	if h.panelDomain != nil {
+		if k := strings.ToLower(strings.TrimSpace(h.panelDomain())); k != "" {
+			set[k] = true
+		}
+	}
+	return set
 }
 
 // SetLogger overrides the structured logger (defaults to slog.Default()).
@@ -299,10 +324,7 @@ func (h *ProxyHandler) LiveCertDomains(domains []string) []string {
 	if h.store == nil {
 		return domains
 	}
-	panelDomain := ""
-	if h.panelDomain != nil {
-		panelDomain = strings.ToLower(strings.TrimSpace(h.panelDomain()))
-	}
+	panelSet := h.panelDomainSet()
 	live := make(map[string]bool)
 	for _, ds := range h.ServingHostsForDomains(domains) {
 		for _, d := range ds {
@@ -315,9 +337,9 @@ func (h *ProxyHandler) LiveCertDomains(domains []string) []string {
 		if key == "" {
 			continue
 		}
-		// The panel answers http-01 for its own bound domain locally (no
-		// nginx:alpine needed), so it counts as served even unattached.
-		if net.ParseIP(key) != nil || strings.HasPrefix(key, "*.") || key == panelDomain || live[key] {
+		// The panel answers http-01 for its own bound domains locally (no
+		// nginx:alpine needed), so they count as served even unattached.
+		if net.ParseIP(key) != nil || strings.HasPrefix(key, "*.") || panelSet[key] || live[key] {
 			out = append(out, d)
 		}
 	}
@@ -2327,21 +2349,36 @@ func (h *ProxyHandler) hostServesProxy(hostID string) bool {
 // panel host serves no proxied applications, its :80 is free for the temporary
 // ACME listener and we must not spin up nginx:alpine unnecessarily.
 func (h *ProxyHandler) ServingHostsForDomainsWithPanel(domains []string, panelDomain string) map[string][]string {
+	var panelDomains []string
+	if d := strings.TrimSpace(panelDomain); d != "" {
+		panelDomains = []string{d}
+	}
+	return h.ServingHostsForDomainsWithPanels(domains, panelDomains)
+}
+
+// ServingHostsForDomainsWithPanels generalizes ServingHostsForDomainsWithPanel
+// to cover the primary domain and any configured extra/alias panel domains.
+func (h *ProxyHandler) ServingHostsForDomainsWithPanels(domains []string, panelDomains []string) map[string][]string {
 	out := h.ServingHostsForDomains(domains)
 	hostID, publicIP, ok := h.PanelHost()
 	if !ok || !h.hostServesProxy(hostID) {
 		return out
 	}
 
-	domain := strings.ToLower(strings.TrimSpace(panelDomain))
+	panelSet := make(map[string]bool, len(panelDomains))
+	for _, d := range panelDomains {
+		if k := strings.ToLower(strings.TrimSpace(d)); k != "" {
+			panelSet[k] = true
+		}
+	}
 	var panelTargets []string
 	for _, d := range domains {
 		norm := strings.ToLower(strings.TrimSpace(d))
 		if norm == "" || strings.HasPrefix(norm, "*.") {
 			continue
 		}
-		if domain != "" {
-			if norm == domain {
+		if len(panelSet) > 0 {
+			if panelSet[norm] {
 				panelTargets = append(panelTargets, norm)
 			}
 			continue

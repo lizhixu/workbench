@@ -16,13 +16,17 @@ import (
 
 // IssueJob tracks one async panel certificate issuance.
 type IssueJob struct {
-	ID        string `json:"id"`
-	Mode      string `json:"mode"`                // "domain" | "ip"
-	Target    string `json:"target"`              // domain name or IP literal
-	Challenge string `json:"challenge,omitempty"` // "" (auto) | "http-01" | "dns-01" | "dns-01-manual"
-	Status    string `json:"status"`              // "running" | "awaiting_dns" | "done" | "error"
-	CertID    string `json:"cert_id,omitempty"`
-	Error     string `json:"error,omitempty"`
+	ID        string   `json:"id"`
+	Mode      string   `json:"mode"`                // "domain" | "ip"
+	Target    string   `json:"target"`              // domain name (comma-joined when multi-domain) or IP literal
+	Targets   []string `json:"targets,omitempty"`   // full SAN list requested for domain mode
+	Challenge string   `json:"challenge,omitempty"` // "" (auto) | "http-01" | "dns-01" | "dns-01-manual"
+	Status    string   `json:"status"`              // "running" | "awaiting_dns" | "done" | "error"
+	CertID    string   `json:"cert_id,omitempty"`
+	Error     string   `json:"error,omitempty"`
+	// AccountID is the ACME account explicitly chosen for this job (empty =
+	// automatic: default account, switched away from GTS for IP orders).
+	AccountID string `json:"account_id,omitempty"`
 	// PendingID and DNSRecords are set for manual DNS-01 ("dns-01-manual"):
 	// the administrator provisions the TXT records, then confirms via
 	// ConfirmIssue.
@@ -76,6 +80,12 @@ func panelJobID() string {
 // running job for the same target is reused instead of starting a second
 // one (ACME rate limits are strict).
 func (p *PanelCertIssuer) StartIssue(mode, ip, challenge string) (*IssueJob, error) {
+	return p.StartIssueWithAccount(mode, ip, challenge, "")
+}
+
+// StartIssueWithAccount is StartIssue with an optional explicit ACME account
+// (empty = automatic selection by the cert hub).
+func (p *PanelCertIssuer) StartIssueWithAccount(mode, ip, challenge, accountID string) (*IssueJob, error) {
 	if p.settings == nil {
 		return nil, fmt.Errorf("settings store not available")
 	}
@@ -84,12 +94,15 @@ func (p *PanelCertIssuer) StartIssue(mode, ip, challenge string) (*IssueJob, err
 		return nil, fmt.Errorf("未知的验证方式: %q", challenge)
 	}
 	var target string
+	var targets []string
 	switch mode {
 	case "domain":
-		target = strings.TrimSpace(p.settings.PanelSecurity().PanelDomain)
-		if target == "" {
+		sec := p.settings.PanelSecurity()
+		targets = sec.AllDomains()
+		if len(targets) == 0 {
 			return nil, fmt.Errorf("尚未绑定面板域名，请先绑定域名")
 		}
+		target = strings.Join(targets, ", ")
 	case "ip":
 		// A bound panel domain 403s every direct IP request, so a new IP
 		// certificate could never be served — refuse instead of minting an
@@ -162,7 +175,7 @@ func (p *PanelCertIssuer) StartIssue(mode, ip, challenge string) (*IssueJob, err
 		if mode != "domain" {
 			return nil, fmt.Errorf("DNS-01 手动验证仅支持域名，IP 证书请使用 HTTP-01")
 		}
-		order, err := p.certHub.StartManualDNSOrder([]string{target}, "")
+		order, err := p.certHub.StartManualDNSOrder(targets, accountID)
 		if err != nil {
 			return nil, err
 		}
@@ -186,7 +199,7 @@ func (p *PanelCertIssuer) StartIssue(mode, ip, challenge string) (*IssueJob, err
 			delete(p.jobs, id)
 		}
 	}
-	job := &IssueJob{ID: panelJobID(), Mode: mode, Target: target, Challenge: string(ch), Status: "running", CreatedAt: time.Now()}
+	job := &IssueJob{ID: panelJobID(), Mode: mode, Target: target, Targets: targets, Challenge: string(ch), AccountID: accountID, Status: "running", CreatedAt: time.Now()}
 	if manualOrder != nil {
 		job.Status = "awaiting_dns"
 		job.PendingID = manualOrder.ID
@@ -199,7 +212,7 @@ func (p *PanelCertIssuer) StartIssue(mode, ip, challenge string) (*IssueJob, err
 	p.jobs[job.ID] = job
 	cp := *job
 	p.mu.Unlock()
-	go p.run(job.ID, mode, target, ch)
+	go p.run(job.ID, mode, target, targets, accountID, ch)
 	return &cp, nil
 }
 
@@ -244,6 +257,9 @@ func (p *PanelCertIssuer) runManualConfirm(id, pendingID string) {
 	mode, target := "", ""
 	if j, ok := p.jobs[id]; ok {
 		mode, target = j.Mode, j.Target
+		if len(j.Targets) > 0 {
+			target = j.Targets[0]
+		}
 	}
 	p.mu.Unlock()
 	c, err := p.certHub.ConfirmManualDNSOrder(pendingID)
@@ -329,16 +345,21 @@ func (p *PanelCertIssuer) finishError(id, certID, errMsg string, terminal bool) 
 	}
 }
 
-func (p *PanelCertIssuer) run(id, mode, target string, ch cert.ChallengePreference) {
+func (p *PanelCertIssuer) run(id, mode, target string, targets []string, accountID string, ch cert.ChallengePreference) {
 	p.log.Info("panel certificate issuance started", "job", id, "target", target, "challenge", string(ch))
-	c, err := p.certHub.IssueWithChallenge([]string{target}, "", ch)
+	issueTargets := targets
+	if len(issueTargets) == 0 {
+		issueTargets = []string{target}
+	}
+	primaryTarget := issueTargets[0]
+	c, err := p.certHub.IssueWithChallenge(issueTargets, accountID, ch)
 	if err != nil {
 		p.log.Warn("panel certificate issuance failed", "job", id, "target", target, "err", err)
 		p.finish(id, "", "签发失败: "+err.Error())
 		return
 	}
 	// Bind the new certificate to the panel and enable HTTPS.
-	if err := p.bindPanelCertificate(c.ID, mode, target); err != nil {
+	if err := p.bindPanelCertificate(c.ID, mode, primaryTarget); err != nil {
 		p.log.Warn("panel certificate issued but panel config update failed", "job", id, "cert", c.ID, "err", err)
 		p.finish(id, c.ID, "证书签发成功，但写入面板配置失败: "+err.Error())
 		return

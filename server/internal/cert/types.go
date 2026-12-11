@@ -133,6 +133,19 @@ func RequiresContact(directoryURL string) bool {
 	return false
 }
 
+// IsGoogleTrustServices reports whether directoryURL points at Google Trust
+// Services (pki.goog). GTS only issues IP address certificates to owners of
+// their own RIR address blocks, so it cannot serve a regular public IP
+// certificate request.
+func IsGoogleTrustServices(directoryURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(directoryURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "pki.goog" || strings.HasSuffix(host, ".pki.goog")
+}
+
 // ValidateAccountContact enforces the CA's contact policy before any request
 // leaves the server, so the operator sees an actionable message instead of
 // the raw CA error ("Accounts must have at least one contact."). The address

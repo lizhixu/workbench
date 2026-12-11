@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"math/big"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -58,15 +59,12 @@ type CertProvider struct {
 	certHub  *cert.Hub
 	log      *slog.Logger
 
-	mu              sync.RWMutex
-	cacheKey        string
-	cachedCert      *tls.Certificate
-	cachedNotBefore time.Time
-	cachedNotAfter  time.Time
-	fallbackCert    *tls.Certificate
-	selfSignedKey   string
-	selfSignedCert  *tls.Certificate
-	selfSignedExp   time.Time
+	mu             sync.RWMutex
+	certCache      map[string]*cachedCertEntry
+	fallbackCert   *tls.Certificate
+	selfSignedKey  string
+	selfSignedCert *tls.Certificate
+	selfSignedExp  time.Time
 
 	activeKey string
 	activeVal bool
@@ -89,13 +87,48 @@ func NewCertProvider(st *settings.Store, hub *cert.Hub, fallback *tls.Certificat
 		fallbackCert:     fallback,
 		log:              log,
 		selfSignedLogged: map[string]bool{},
+		certCache:        map[string]*cachedCertEntry{},
 	}
 }
 
+// maxCertCacheEntries bounds the parsed-certificate cache: the panel serves its
+// primary certificate plus one per extra domain, so a handful of entries is
+// enough; the cache is simply reset when it ever grows beyond this.
+const maxCertCacheEntries = 64
+
+// cachedCertEntry is one parsed panel certificate keyed by its material.
+type cachedCertEntry struct {
+	cert      *tls.Certificate
+	notBefore time.Time
+	notAfter  time.Time
+}
+
+// certCoversHost reports whether any SAN on the certificate covers host.
+func certCoversHost(c *cert.Certificate, host string) bool {
+	if c == nil {
+		return false
+	}
+	for _, san := range c.Domains {
+		if cert.DomainCovers(san, host) {
+			return true
+		}
+	}
+	return false
+}
+
 func (cp *CertProvider) resolveMaterial(sec settings.PanelSecurityConfig, serverName string) (key, certPEM, keyPEM string, err error) {
+	sni := strings.ToLower(strings.TrimSpace(serverName))
+	panelSNI := sni != "" && sec.MatchesDomain(sni)
 	if sec.SSLMode == "custom" {
 		if sec.SSLCertPEM == "" || sec.SSLKeyPEM == "" {
 			return "", "", "", errors.New("custom certificate or private key is empty")
+		}
+		// An extra domain the custom certificate does not cover may have its
+		// own certificate in the certificate center.
+		if panelSNI && cp.certHub != nil && !customPEMCovers(sec.SSLCertPEM, sni) {
+			if c, ok := cp.certHub.FindUsableByDomain(sni); ok && c != nil && c.CertPEM != "" && c.KeyPEM != "" {
+				return "cert_center:" + c.ID + ":" + c.CertPEM + ":" + c.KeyPEM, c.CertPEM, c.KeyPEM, nil
+			}
 		}
 		return "custom:" + sec.SSLCertPEM + ":" + sec.SSLKeyPEM, sec.SSLCertPEM, sec.SSLKeyPEM, nil
 	}
@@ -106,6 +139,22 @@ func (cp *CertProvider) resolveMaterial(sec settings.PanelSecurityConfig, server
 	var c *cert.Certificate
 	if sec.SSLCertID != "" {
 		c, _ = cp.certHub.Get(sec.SSLCertID)
+	}
+	if panelSNI {
+		// SNI-aware pick for the primary and extra panel domains: the bound
+		// certificate when it covers the requested name, otherwise any usable
+		// certificate-center certificate covering it. An extra domain that no
+		// certificate covers must not be answered with a mismatched one.
+		if c != nil && c.CertPEM != "" && c.KeyPEM != "" &&
+			cert.CertUnusableReason(c, time.Now()) == "" && certCoversHost(c, sni) {
+			return "cert_center:" + c.ID + ":" + c.CertPEM + ":" + c.KeyPEM, c.CertPEM, c.KeyPEM, nil
+		}
+		if bySNI, ok := cp.certHub.FindUsableByDomain(sni); ok && bySNI != nil && bySNI.CertPEM != "" && bySNI.KeyPEM != "" {
+			return "cert_center:" + bySNI.ID + ":" + bySNI.CertPEM + ":" + bySNI.KeyPEM, bySNI.CertPEM, bySNI.KeyPEM, nil
+		}
+		if sni != strings.ToLower(strings.TrimSpace(sec.PanelDomain)) {
+			return "", "", "", fmt.Errorf("no certificate covers extra panel domain %q", sni)
+		}
 	}
 	// Prefer a certificate that can actually serve right now (validity window
 	// covering now + private key present) so an expired/renewal-in-progress
@@ -133,9 +182,8 @@ func (cp *CertProvider) resolveMaterial(sec settings.PanelSecurityConfig, server
 
 func (cp *CertProvider) loadAndCacheCert(key, certPEM, keyPEM string) (*tls.Certificate, time.Time, time.Time, error) {
 	cp.mu.RLock()
-	if cp.cacheKey == key && cp.cachedCert != nil {
-		c := cp.cachedCert
-		nb, na := cp.cachedNotBefore, cp.cachedNotAfter
+	if e, ok := cp.certCache[key]; ok && e.cert != nil {
+		c, nb, na := e.cert, e.notBefore, e.notAfter
 		cp.mu.RUnlock()
 		return c, nb, na, nil
 	}
@@ -154,10 +202,10 @@ func (cp *CertProvider) loadAndCacheCert(key, certPEM, keyPEM string) (*tls.Cert
 	}
 
 	cp.mu.Lock()
-	cp.cacheKey = key
-	cp.cachedCert = &parsed
-	cp.cachedNotBefore = nb
-	cp.cachedNotAfter = na
+	if len(cp.certCache) >= maxCertCacheEntries {
+		cp.certCache = map[string]*cachedCertEntry{}
+	}
+	cp.certCache[key] = &cachedCertEntry{cert: &parsed, notBefore: nb, notAfter: na}
 	cp.mu.Unlock()
 
 	return &parsed, nb, na, nil
@@ -249,14 +297,34 @@ func (cp *CertProvider) cachedSelfSigned(host string) *tls.Certificate {
 	return nil
 }
 
-// getOrGenerateSelfSigned returns the single in-process self-signed fallback
-// for the bound panel domain ("localhost" when unbound). The client SNI is
-// never used, so rotating SNI cannot force regeneration.
-func (cp *CertProvider) getOrGenerateSelfSigned(panelDomain string) (*tls.Certificate, error) {
-	host := strings.ToLower(strings.TrimSpace(panelDomain))
-	if host == "" {
-		host = "localhost"
+// selfSignedHosts normalizes the panel domains a self-signed fallback must
+// cover ("localhost" when none is bound) and derives the cache key.
+func selfSignedHosts(domains []string) (hosts []string, key string) {
+	seen := map[string]struct{}{}
+	for _, d := range domains {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if d == "" {
+			continue
+		}
+		if _, dup := seen[d]; dup {
+			continue
+		}
+		seen[d] = struct{}{}
+		hosts = append(hosts, d)
 	}
+	if len(hosts) == 0 {
+		hosts = []string{"localhost"}
+	}
+	sorted := append([]string(nil), hosts...)
+	sort.Strings(sorted)
+	return hosts, strings.Join(sorted, ",")
+}
+
+// getOrGenerateSelfSigned returns the single in-process self-signed fallback
+// covering every bound panel domain ("localhost" when unbound). The client SNI
+// is never used, so rotating SNI cannot force regeneration.
+func (cp *CertProvider) getOrGenerateSelfSigned(domains []string) (*tls.Certificate, error) {
+	hosts, host := selfSignedHosts(domains)
 	if c := cp.cachedSelfSigned(host); c != nil {
 		return c, nil
 	}
@@ -279,17 +347,19 @@ func (cp *CertProvider) getOrGenerateSelfSigned(panelDomain string) (*tls.Certif
 	exp := now.Add(30 * 24 * time.Hour)
 	tmpl := x509.Certificate{
 		SerialNumber:          serial,
-		Subject:               pkix.Name{CommonName: host},
+		Subject:               pkix.Name{CommonName: hosts[0]},
 		NotBefore:             now.Add(-5 * time.Minute),
 		NotAfter:              exp,
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		tmpl.IPAddresses = []net.IP{ip}
-	} else {
-		tmpl.DNSNames = []string{host}
+	for _, h := range hosts {
+		if ip := net.ParseIP(h); ip != nil {
+			tmpl.IPAddresses = append(tmpl.IPAddresses, ip)
+		} else {
+			tmpl.DNSNames = append(tmpl.DNSNames, h)
+		}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
 	if err != nil {
@@ -310,21 +380,22 @@ func (cp *CertProvider) getOrGenerateSelfSigned(panelDomain string) (*tls.Certif
 	return c, nil
 }
 
-func (cp *CertProvider) fallbackOrSelfSigned(panelDomain string) (*tls.Certificate, error) {
+func (cp *CertProvider) fallbackOrSelfSigned(domains []string) (*tls.Certificate, error) {
 	if cp.fallbackCert != nil {
 		return cp.fallbackCert, nil
 	}
-	return cp.getOrGenerateSelfSigned(panelDomain)
+	return cp.getOrGenerateSelfSigned(domains)
 }
 
 // GetCertificate implements the tls.Config.GetCertificate callback.
 func (cp *CertProvider) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	if cp.settings == nil {
-		return cp.fallbackOrSelfSigned("")
+		return cp.fallbackOrSelfSigned(nil)
 	}
 	sec := cp.settings.PanelSecurity()
+	domains := sec.AllDomains()
 	if !sec.SSLEnabled {
-		return cp.fallbackOrSelfSigned(sec.PanelDomain)
+		return cp.fallbackOrSelfSigned(domains)
 	}
 	serverName := ""
 	if hello != nil {
@@ -332,12 +403,12 @@ func (cp *CertProvider) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certifi
 	}
 	key, certPEM, keyPEM, err := cp.resolveMaterial(sec, serverName)
 	if err != nil {
-		return cp.fallbackOrSelfSigned(sec.PanelDomain)
+		return cp.fallbackOrSelfSigned(domains)
 	}
 	parsed, _, _, err := cp.loadAndCacheCert(key, certPEM, keyPEM)
 	if err != nil {
 		cp.log.Error("failed to parse panel TLS certificate", "err", err)
-		return cp.fallbackOrSelfSigned(sec.PanelDomain)
+		return cp.fallbackOrSelfSigned(domains)
 	}
 	return parsed, nil
 }
@@ -412,4 +483,93 @@ func (cp *CertProvider) InspectActiveCert() (*CertSummary, error) {
 		DaysRemaining: remaining,
 		Valid:         valid,
 	}, nil
+}
+
+// customPEMCovers reports whether certPEM parses as a currently valid leaf
+// certificate covering host.
+func customPEMCovers(certPEM, host string) bool {
+	leaf, ok := parseValidLeaf(certPEM)
+	return ok && leaf.VerifyHostname(host) == nil
+}
+
+func parseValidLeaf(certPEM string) (*x509.Certificate, bool) {
+	block, _ := pem.Decode([]byte(certPEM))
+	if block == nil {
+		return nil, false
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, false
+	}
+	now := time.Now()
+	if !now.After(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
+		return nil, false
+	}
+	return leaf, true
+}
+
+// DomainCertCoverage summarizes formal HTTPS certificate coverage for one
+// configured panel domain (primary or extra).
+type DomainCertCoverage struct {
+	Domain   string `json:"domain"`
+	Primary  bool   `json:"primary"`
+	Covered  bool   `json:"covered"`
+	CertID   string `json:"cert_id,omitempty"`
+	Issuer   string `json:"issuer,omitempty"`
+	DaysLeft int    `json:"days_left"`
+}
+
+// InspectDomainCoverage checks every configured panel domain (primary first,
+// then extra domains) and reports whether an active formal certificate covers
+// it (custom PEM, primary cert_center cert, or SNI-matched cert_center cert).
+func (cp *CertProvider) InspectDomainCoverage() []DomainCertCoverage {
+	if cp == nil || cp.settings == nil {
+		return []DomainCertCoverage{}
+	}
+	sec := cp.settings.PanelSecurity()
+	domains := sec.AllDomains()
+	out := make([]DomainCertCoverage, 0, len(domains))
+	if len(domains) == 0 {
+		return out
+	}
+
+	now := time.Now()
+	var customLeaf *x509.Certificate
+	if sec.SSLEnabled && sec.SSLMode == "custom" {
+		if leaf, ok := parseValidLeaf(sec.SSLCertPEM); ok && sec.SSLCertPEM != "" && sec.SSLKeyPEM != "" {
+			customLeaf = leaf
+		}
+	}
+	var primaryCert *cert.Certificate
+	if sec.SSLEnabled && sec.SSLMode != "custom" && cp.certHub != nil && sec.SSLCertID != "" {
+		if c, ok := cp.certHub.Get(sec.SSLCertID); ok && c != nil &&
+			c.CertPEM != "" && c.KeyPEM != "" && cert.CertUnusableReason(c, now) == "" {
+			primaryCert = c
+		}
+	}
+
+	for i, d := range domains {
+		item := DomainCertCoverage{Domain: d, Primary: i == 0}
+		if sec.SSLEnabled {
+			if customLeaf != nil && customLeaf.VerifyHostname(d) == nil {
+				item.Covered = true
+				item.Issuer = customLeaf.Issuer.CommonName
+				item.DaysLeft = int(time.Until(customLeaf.NotAfter).Hours() / 24)
+			} else if primaryCert != nil && certCoversHost(primaryCert, d) {
+				item.Covered = true
+				item.CertID = primaryCert.ID
+				item.Issuer = primaryCert.Issuer
+				item.DaysLeft = int(time.Until(primaryCert.NotAfter).Hours() / 24)
+			} else if cp.certHub != nil {
+				if c, ok := cp.certHub.FindUsableByDomain(d); ok && c != nil {
+					item.Covered = true
+					item.CertID = c.ID
+					item.Issuer = c.Issuer
+					item.DaysLeft = int(time.Until(c.NotAfter).Hours() / 24)
+				}
+			}
+		}
+		out = append(out, item)
+	}
+	return out
 }

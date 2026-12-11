@@ -597,10 +597,11 @@ func TestBuildInstallCommandAlpine(t *testing.T) {
 	}
 }
 
-// TestBuildInstallCommandOtherShells: powershell/bash paths are unchanged.
+// TestBuildInstallCommandOtherShells: the non-Windows paths are unchanged and
+// PowerShell no longer points at the nonexistent `tailscale-setup-latest.msi`.
 func TestBuildInstallCommandOtherShells(t *testing.T) {
-	if cmd := buildInstallCommand("powershell"); !strings.Contains(cmd, "tailscale-setup-latest.msi") {
-		t.Errorf("powershell install command changed unexpectedly:\n%s", cmd)
+	if cmd := buildInstallCommand("powershell"); strings.Contains(cmd, "tailscale-setup-latest.msi") {
+		t.Errorf("powershell install must not use the dead latest MSI URL:\n%s", cmd)
 	}
 	if cmd := buildInstallCommand("bash"); !strings.Contains(cmd, "tailscale.com/install.sh") {
 		t.Errorf("bash install command changed unexpectedly:\n%s", cmd)
@@ -608,5 +609,72 @@ func TestBuildInstallCommandOtherShells(t *testing.T) {
 	// Unknown shells fall back to the systemd path.
 	if cmd := buildInstallCommand("cmd"); !strings.Contains(cmd, "systemctl") {
 		t.Errorf("default install command changed unexpectedly:\n%s", cmd)
+	}
+}
+
+// TestBuildInstallCommandWindows: the installer must resolve the current MSI
+// from Tailscale's stable metadata for the host architecture, fail loudly on a
+// failed download or msiexec, clean up the temp file, and only then ensure the
+// service is running.
+func TestBuildInstallCommandWindows(t *testing.T) {
+	cmd := buildInstallCommand("powershell")
+	for _, want := range []string{
+		"$ErrorActionPreference = 'Stop'",
+		"$ProgressPreference = 'SilentlyContinue'",
+		"https://pkgs.tailscale.com/stable/?mode=json",
+		"Invoke-RestMethod -UseBasicParsing",
+		"$env:PROCESSOR_ARCHITEW6432",
+		"$env:PROCESSOR_ARCHITECTURE",
+		"[Environment]::Is64BitOperatingSystem",
+		"'arm64'",
+		"'amd64'",
+		"'x86'",
+		"$meta.MSIs.$arch",
+		"Join-Path $env:TEMP $pkg",
+		"https://pkgs.tailscale.com/stable/$pkg",
+		"msiexec.exe",
+		"-PassThru",
+		"$p.ExitCode -ne 0 -and $p.ExitCode -ne 3010",
+		"Remove-Item -LiteralPath $msi -Force",
+		"Get-Service -Name 'Tailscale'",
+		"Start-Service -Name 'Tailscale'",
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("windows install command missing %q:\n%s", want, cmd)
+		}
+	}
+	if strings.Contains(cmd, "tailscale-setup-latest.msi") {
+		t.Errorf("windows install must not use the dead latest MSI URL:\n%s", cmd)
+	}
+}
+
+// TestWrapWindowsTailscalePath: only PowerShell `tailscale ...` commands get
+// the PATH refresh; everything else must pass through byte-for-byte.
+func TestWrapWindowsTailscalePath(t *testing.T) {
+	const prefix = `$tsDir = Join-Path $env:ProgramFiles 'Tailscale'; if (Test-Path $tsDir) { $env:Path = "$tsDir;$env:Path" }; `
+
+	for _, cmd := range []string{
+		"tailscale version",
+		"tailscale status --json",
+		"tailscale up --authkey=tskey-auth-x",
+		"tailscale ip -4",
+		"tailscale ping --until-direct=false -c 3 100.64.0.2",
+		"tailscale down",
+		"tailscale logout",
+	} {
+		if got := wrapWindowsTailscalePath("powershell", cmd); got != prefix+cmd {
+			t.Errorf("powershell %q\n got: %q\nwant: %q", cmd, got, prefix+cmd)
+		}
+	}
+
+	for _, tc := range []struct{ shell, cmd string }{
+		{"powershell", "Get-Service -Name 'Tailscale'"},
+		{"powershell", "tailscaled --version"},
+		{"bash", "tailscale version"},
+		{"sh", "tailscale status --json"},
+	} {
+		if got := wrapWindowsTailscalePath(tc.shell, tc.cmd); got != tc.cmd {
+			t.Errorf("%s %q must pass through unchanged, got %q", tc.shell, tc.cmd, got)
+		}
 	}
 }

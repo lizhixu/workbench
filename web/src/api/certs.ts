@@ -406,6 +406,7 @@ export interface PanelCertJob {
   status: 'running' | 'awaiting_dns' | 'done' | 'error'
   cert_id?: string
   error?: string
+  account_id?: string
   pending_id?: string
   dns_records?: DNSRecord[]
   // terminal=true 表示 CA 已终态判定失败，不可重试，需重新发起
@@ -419,9 +420,9 @@ export interface PanelCertJob {
 // challenge 可显式指定验证方式：'' 自动 | 'http-01' | 'dns-01' | 'dns-01-manual'。
 // 手动 DNS-01 时任务状态为 awaiting_dns 并返回 dns_records，管理员添加解析后
 // 调用 confirmPanelCertIssue 触发验证。
-export function issuePanelCert(mode: 'domain' | 'ip', ip?: string, challenge?: ChallengeMode) {
+export function issuePanelCert(mode: 'domain' | 'ip', ip?: string, challenge?: ChallengeMode, accountId?: string) {
   return unwrap<{ data: PanelCertJob; message?: string }>(
-    http.post('/system/panel-cert/issue', { mode, ip, challenge: challenge || undefined }),
+    http.post('/system/panel-cert/issue', { mode, ip, challenge: challenge || undefined, account_id: accountId || undefined }),
   )
 }
 

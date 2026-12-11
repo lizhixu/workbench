@@ -229,8 +229,9 @@ type acmeClient struct {
 	clog         *certLogger
 
 	// directory cache
-	dir map[string]string
-	kid string
+	dir      map[string]string
+	profiles map[string]struct{}
+	kid      string
 }
 
 func (a *acmeClient) logStage(stage, msg string) {
@@ -285,12 +286,25 @@ func (a *acmeClient) directory() (map[string]string, error) {
 		return nil, fmt.Errorf("acme directory parse: %w", err)
 	}
 	// The directory may contain non-string values (e.g. the "meta" object);
-	// only the endpoint URLs (strings) are needed.
+	// only the endpoint URLs (strings) are needed in dir, while meta.profiles
+	// tells us which ACME order profiles (e.g. "shortlived") this CA offers.
 	dir := make(map[string]string, len(raw))
 	for k, v := range raw {
 		var s string
 		if err := json.Unmarshal(v, &s); err == nil {
 			dir[k] = s
+		}
+	}
+	var profiles map[string]struct{}
+	if metaRaw, ok := raw["meta"]; ok {
+		var meta struct {
+			Profiles map[string]string `json:"profiles"`
+		}
+		if err := json.Unmarshal(metaRaw, &meta); err == nil && len(meta.Profiles) > 0 {
+			profiles = make(map[string]struct{}, len(meta.Profiles))
+			for name := range meta.Profiles {
+				profiles[name] = struct{}{}
+			}
 		}
 	}
 	for _, key := range []string{"newNonce", "newAccount", "newOrder"} {
@@ -299,7 +313,57 @@ func (a *acmeClient) directory() (map[string]string, error) {
 		}
 	}
 	a.dir = dir
+	a.profiles = profiles
 	return dir, nil
+}
+
+func (a *acmeClient) supportsProfile(name string) bool {
+	if a.profiles == nil {
+		return false
+	}
+	_, ok := a.profiles[name]
+	return ok
+}
+
+// isProfileRejectedError reports whether the CA rejected the order's profile
+// field (e.g. urn:ietf:params:acme:error:invalidProfile or unrecognized/unsupported profile).
+func isProfileRejectedError(body []byte) bool {
+	var prob struct {
+		Type   string `json:"type"`
+		Detail string `json:"detail"`
+	}
+	if err := json.Unmarshal(body, &prob); err == nil {
+		if strings.EqualFold(prob.Type, "urn:ietf:params:acme:error:invalidProfile") {
+			return true
+		}
+	}
+	lower := strings.ToLower(string(body))
+	if strings.Contains(lower, "invalidprofile") {
+		return true
+	}
+	if !strings.Contains(lower, "profile") {
+		return false
+	}
+	return strings.Contains(lower, "unrecognized") ||
+		strings.Contains(lower, "not supported") ||
+		strings.Contains(lower, "unsupported") ||
+		strings.Contains(lower, "unknown") ||
+		strings.Contains(lower, "invalid")
+}
+
+// isDefaultProfileRejectsIP reports whether the CA rejected an IP identifier
+// because the default profile does not permit IP addresses (e.g. Let's Encrypt
+// requiring profile="shortlived" when directory meta.profiles was absent).
+func isDefaultProfileRejectsIP(body []byte) bool {
+	var prob struct {
+		Type   string `json:"type"`
+		Detail string `json:"detail"`
+	}
+	if err := json.Unmarshal(body, &prob); err != nil {
+		return false
+	}
+	return strings.EqualFold(prob.Type, "urn:ietf:params:acme:error:rejectedIdentifier") &&
+		strings.Contains(strings.ToLower(prob.Detail), "profile")
 }
 
 // ensureAccount locates or registers the ACME account for the account key.
@@ -527,11 +591,11 @@ func (a *acmeClient) createOrder(accountKey crypto.Signer, identifiers []string)
 
 	// Identifiers for the order.
 	idents := make([]map[string]string, 0, len(identifiers))
-	needHTTP01 := false
+	hasIP := false
 	for _, d := range identifiers {
 		t := identifierType(d)
 		if t == "ip" {
-			needHTTP01 = true
+			hasIP = true
 		}
 		idents = append(idents, map[string]string{"type": t, "value": d})
 	}
@@ -541,10 +605,14 @@ func (a *acmeClient) createOrder(accountKey crypto.Signer, identifiers []string)
 	orderReq := map[string]any{
 		"identifiers": idents,
 	}
-	if needHTTP01 {
-		// RFC 8738 / ACME profile draft: Let's Encrypt (and CAs supporting short-lived IP certs)
-		// require "profile": "shortlived" for IP address identifiers (see https://letsencrypt.org/docs/profiles/).
+	usedShortlived := false
+	if hasIP && a.supportsProfile("shortlived") {
+		// RFC 8738 / ACME profile draft: Let's Encrypt (and CAs advertising
+		// meta.profiles.shortlived) require "profile": "shortlived" for IP
+		// address identifiers (see https://letsencrypt.org/docs/profiles/).
 		orderReq["profile"] = "shortlived"
+		usedShortlived = true
+		a.logStage("创建订单", "CA 支持 shortlived profile，IP 证书订单将附带 profile=shortlived")
 	}
 
 	body, orderURL, status, err := a.jwsRequest(dir["newOrder"], orderReq, a.kid, accountKey, false)
@@ -552,10 +620,20 @@ func (a *acmeClient) createOrder(accountKey crypto.Signer, identifiers []string)
 		a.warnStagef("创建订单", "提交订单请求失败: %v", err)
 		return "", nil, fmt.Errorf("newOrder: %w", err)
 	}
-	// If CA rejected the profile parameter (e.g. non-Let's Encrypt CA that doesn't support the profile draft),
-	// fall back to order without profile.
-	if status/100 != 2 && needHTTP01 && strings.Contains(strings.ToLower(string(body)), "unrecognized") && strings.Contains(strings.ToLower(string(body)), "profile") {
+	// Bidirectional profile fallback:
+	// - If CA advertised/received shortlived but rejected it (invalidProfile / unsupported), retry without profile.
+	// - If we omitted profile (e.g. directory omitted meta.profiles) and CA says default profile rejects IP, retry with shortlived.
+	if status/100 != 2 && usedShortlived && isProfileRejectedError(body) {
+		a.warnStage("创建订单", "CA 拒绝 shortlived profile，回退为不带 profile 重新提交订单")
 		delete(orderReq, "profile")
+		body, orderURL, status, err = a.jwsRequest(dir["newOrder"], orderReq, a.kid, accountKey, false)
+		if err != nil {
+			a.warnStagef("创建订单", "回退提交订单失败: %v", err)
+			return "", nil, fmt.Errorf("newOrder: %w", err)
+		}
+	} else if status/100 != 2 && hasIP && !usedShortlived && isDefaultProfileRejectsIP(body) {
+		a.warnStage("创建订单", "CA 默认 profile 不允许 IP 标识符，尝试附带 profile=shortlived 重新提交订单")
+		orderReq["profile"] = "shortlived"
 		body, orderURL, status, err = a.jwsRequest(dir["newOrder"], orderReq, a.kid, accountKey, false)
 		if err != nil {
 			a.warnStagef("创建订单", "回退提交订单失败: %v", err)

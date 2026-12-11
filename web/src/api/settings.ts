@@ -45,6 +45,9 @@ export const SETTING_KEYS = {
   // 对外 URL（Agent 安装/升级、Git webhook、卷恢复、组网 endpoint）都按它
   // 推导，未绑定则使用访问时的 IP。
   panelDomain: 'security.panel_domain',
+  // 面板附加域名（CF 优选/别名，逗号分隔，最多 20 个）；仅用于放行访问与 SNI 证书匹配，
+  // 对外回调地址仍以主域名为准。
+  panelExtraDomains: 'security.panel_extra_domains',
   // Agent 直连接入地址 (system scope, admin only): '' = follow the panel
   // address; set to a direct host[:port] when the panel domain sits behind
   // a proxy that does not forward :9090. Saving it pushes the new address
@@ -136,11 +139,23 @@ export function saveSystemSettings(data: SettingsData) {
   return unwrap<SettingsResponse>(http.put('/settings', { data }))
 }
 
+export interface PanelDomainCertCoverage {
+  domain: string
+  primary: boolean
+  covered: boolean
+  cert_id?: string
+  issuer?: string
+  days_left: number
+}
+
 export interface PanelCertStatus {
   ssl_enabled: boolean
   ssl_mode: string
   ssl_cert_id: string
   panel_domain: string
+  panel_extra_domains?: string[]
+  panel_domains?: string[]
+  domain_certs?: PanelDomainCertCoverage[]
   strict_domain: boolean
   ip_access_grace?: boolean
   fallback_tls?: boolean

@@ -417,6 +417,7 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 			// The panel itself serves its bound domain, so merge expansion must
 			// count it as a live identifier instead of dropping it as unbound.
 			ph.SetPanelDomainProvider(func() string { return settingsStore.PanelSecurity().PanelDomain })
+			ph.SetPanelDomainsProvider(func() []string { return settingsStore.PanelSecurity().AllDomains() })
 			// Renewals shrink with the binding set for the same reason:
 			// names nobody serves must not be re-validated forever.
 			certHub.SetServingDomainsFilter(ph.LiveCertDomains)
@@ -529,7 +530,7 @@ func Router(reg *rpc.Registry, log *slog.Logger, authStore *auth.Store, sessStor
 				},
 			)
 			certHub.SetHTTP01ForwardFactory(func(domains []string) (func() (func(), error), bool) {
-				hostDomains := proxyHandler.ServingHostsForDomainsWithPanel(domains, settingsStore.PanelSecurity().PanelDomain)
+				hostDomains := proxyHandler.ServingHostsForDomainsWithPanels(domains, settingsStore.PanelSecurity().AllDomains())
 				if len(hostDomains) == 0 {
 					return nil, false
 				}
@@ -947,11 +948,18 @@ func (h *handlers) getPanelCertStatus(c *gin.Context) {
 	// 面板对外地址（派生值，不是独立配置）：绑定域名时为其 URL，
 	// 未绑定则是本次请求的地址。
 	publicBase, _ := settings.RequestBaseURL(c, h.settings)
+	extraDomains := sec.ExtraDomains
+	if extraDomains == nil {
+		extraDomains = []string{}
+	}
 	res := gin.H{
-		"ssl_enabled":  sec.SSLEnabled,
-		"ssl_mode":     sec.SSLMode,
-		"ssl_cert_id":  sec.SSLCertID,
-		"panel_domain": sec.PanelDomain,
+		"ssl_enabled":         sec.SSLEnabled,
+		"ssl_mode":            sec.SSLMode,
+		"ssl_cert_id":         sec.SSLCertID,
+		"panel_domain":        sec.PanelDomain,
+		"panel_extra_domains": extraDomains,
+		"panel_domains":       sec.AllDomains(),
+		"domain_certs":        cp.InspectDomainCoverage(),
 		// 仅当绑定域名且已有生效正式证书时，严格域名限制才拦截直连 IP；
 		// 尚未配置证书时处于防锁死宽限态（ip_access_grace=true）。
 		"strict_domain":   sec.PanelDomain != "" && !grace,
@@ -996,6 +1004,7 @@ func (h *handlers) issuePanelCert(c *gin.Context) {
 		Mode      string `json:"mode"`
 		IP        string `json:"ip"`
 		Challenge string `json:"challenge"`
+		AccountID string `json:"account_id"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -1005,7 +1014,7 @@ func (h *handlers) issuePanelCert(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "证书签发器不可用"})
 		return
 	}
-	job, err := h.panelCert.StartIssue(strings.TrimSpace(req.Mode), strings.TrimSpace(req.IP), strings.TrimSpace(req.Challenge))
+	job, err := h.panelCert.StartIssueWithAccount(strings.TrimSpace(req.Mode), strings.TrimSpace(req.IP), strings.TrimSpace(req.Challenge), strings.TrimSpace(req.AccountID))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return

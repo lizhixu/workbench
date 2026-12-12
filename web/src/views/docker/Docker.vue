@@ -228,6 +228,20 @@ function imageRowClassName(row: any) {
   return isRowBusy(imageBatch.value, imageKey(row)) ? 'batch-row-busy' : ''
 }
 
+function batchProgress(state: TabBatchState) {
+  const values = Object.values(state.opStatus)
+  let done = 0
+  let failed = 0
+  for (const s of values) {
+    if (s.phase === 'done') done += 1
+    else if (s.phase === 'failed') failed += 1
+  }
+  return { total: values.length, done, failed, completed: done + failed }
+}
+
+const containerBatchProgress = computed(() => batchProgress(containerBatch.value))
+const imageBatchProgress = computed(() => batchProgress(imageBatch.value))
+
 function renderBatchOpNode(state: TabBatchState, key: string, baseNode: any) {
   const op = state.opStatus[key]
   if (!op) return baseNode
@@ -726,23 +740,36 @@ async function viewLogs(container: string) {
   }
 }
 
-async function removeImage(imageId: string) {
+const removingImageKeys = ref<Record<string, boolean>>({})
+const pruningImages = ref(false)
+
+async function removeImage(imageId: string, rowKey: string) {
+  if (removingImageKeys.value[rowKey]) return
+  removingImageKeys.value = { ...removingImageKeys.value, [rowKey]: true }
   try {
     await dockerOp(hostId, 'remove_image', '', imageId)
     message.success('镜像已删除')
     await loadImages(true)
   } catch (e: any) {
-    message.error(e.message)
+    message.error(e.message || '删除镜像失败')
+  } finally {
+    const next = { ...removingImageKeys.value }
+    delete next[rowKey]
+    removingImageKeys.value = next
   }
 }
 
 async function pruneImages() {
+  if (pruningImages.value) return
+  pruningImages.value = true
   try {
     await dockerOp(hostId, 'prune_images')
     message.success('已清除悬空镜像')
     await loadImages(true)
   } catch (e: any) {
-    message.error(e.message)
+    message.error(e.message || '清除悬空镜像失败')
+  } finally {
+    pruningImages.value = false
   }
 }
 
@@ -1233,30 +1260,42 @@ const imageColumns = computed(() => [
           ? h(NTag, { size: 'small', type: 'success', bordered: false }, { default: () => '使用中' })
           : h(NTag, { size: 'small', bordered: false }, { default: () => '未使用' })
       }
-      return renderBatchOpNode(imageBatch.value, imageKey(row), usage)
+      const key = imageKey(row)
+      if (!imageBatch.value.opStatus[key] && removingImageKeys.value[key]) {
+        return h('div', { style: 'display: flex; flex-direction: column; gap: 2px; min-width: 0;' }, [
+          usage,
+          h('span', { style: 'font-size: 12px; color: #3b82f6; white-space: nowrap;' }, '删除中…'),
+        ])
+      }
+      return renderBatchOpNode(imageBatch.value, key, usage)
     },
   },
   {
     title: '操作',
     key: 'actions',
-    width: 100,
-    render: (row: any) =>
-      h(
-        NPopconfirm,
-        { onPositiveClick: () => removeImage(row.ID || row.Id) },
+    width: 110,
+    render: (row: any) => {
+      const key = imageKey(row)
+      const removing = !!removingImageKeys.value[key]
+      const disabled = removing || imageBatch.value.running || pruningImages.value
+      const btn = h(
+        NButton,
+        { size: 'tiny', quaternary: true, type: 'error', loading: removing, disabled },
         {
-          trigger: () =>
-            h(
-              NButton,
-              { size: 'tiny', quaternary: true, type: 'error' },
-              {
-                icon: () => h(NIcon, { component: TrashOutline }),
-                default: () => '删除',
-              },
-            ),
+          icon: removing ? undefined : () => h(NIcon, { component: TrashOutline }),
+          default: () => (removing ? '删除中…' : '删除'),
+        },
+      )
+      if (disabled) return btn
+      return h(
+        NPopconfirm,
+        { onPositiveClick: () => removeImage(row.ID || row.Id, key) },
+        {
+          trigger: () => btn,
           default: () => `确认删除镜像 ${imageRefPair(row).repo}:${imageRefPair(row).tag}?`,
         },
-      ),
+      )
+    },
   },
 ])
 
@@ -1440,7 +1479,10 @@ onActivated(() => {
                   >
                     重试失败（{{ containerBatch.summary.failed }}）
                   </NButton>
-                  <span v-if="containerBatch.summary" class="batch-summary">
+                  <span v-if="containerBatch.running && containerBatchProgress.total > 0" class="batch-summary">
+                    执行中：{{ containerBatchProgress.completed }} / {{ containerBatchProgress.total }}（成功 {{ containerBatchProgress.done }} · 失败 {{ containerBatchProgress.failed }}）
+                  </span>
+                  <span v-else-if="containerBatch.summary" class="batch-summary">
                     成功 {{ containerBatch.summary.done }} · 失败 {{ containerBatch.summary.failed }}<span v-if="containerBatch.summary.skipped > 0"> · 跳过 {{ containerBatch.summary.skipped }}</span>
                   </span>
                   <NButton size="small" quaternary :disabled="containerBatch.running" @click="clearContainerSelection">
@@ -1495,7 +1537,9 @@ onActivated(() => {
                     </NButton>
                     <NPopconfirm @positive-click="pruneImages">
                       <template #trigger>
-                        <NButton size="small" type="warning">清除悬空镜像</NButton>
+                        <NButton size="small" type="warning" :loading="pruningImages" :disabled="pruningImages || imageBatch.running">
+                          {{ pruningImages ? '清理中…' : '清除悬空镜像' }}
+                        </NButton>
                       </template>
                       确认清除所有悬空镜像？
                     </NPopconfirm>
@@ -1533,7 +1577,10 @@ onActivated(() => {
                   >
                     重试失败（{{ imageBatch.summary.failed }}）
                   </NButton>
-                  <span v-if="imageBatch.summary" class="batch-summary">
+                  <span v-if="imageBatch.running && imageBatchProgress.total > 0" class="batch-summary">
+                    删除中：{{ imageBatchProgress.completed }} / {{ imageBatchProgress.total }}（成功 {{ imageBatchProgress.done }} · 失败 {{ imageBatchProgress.failed }}）
+                  </span>
+                  <span v-else-if="imageBatch.summary" class="batch-summary">
                     成功 {{ imageBatch.summary.done }} · 失败 {{ imageBatch.summary.failed }}<span v-if="imageBatch.summary.skipped > 0"> · 跳过 {{ imageBatch.summary.skipped }}</span>
                   </span>
                   <NButton size="small" quaternary :disabled="imageBatch.running" @click="clearImageSelection">

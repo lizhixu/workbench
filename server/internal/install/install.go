@@ -795,6 +795,12 @@ func windowsInstallScript(serverURL, token, upgradePubKey, grpcHostOverride stri
 		"while ($true) {\n" +
 		"    $proc = Get-Process -Name 'watchman-agent' -ErrorAction SilentlyContinue\n" +
 		"    if (-not $proc) {\n" +
+		// The task's own environment is frozen when the scheduler starts, so a
+		// PATH/DOCKER_HOST change made after boot would never reach the agent.
+		// Re-read the machine environment before each launch.
+		"        $menv = Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment' -ErrorAction SilentlyContinue\n" +
+		"        if ($menv.Path) { $env:Path = $menv.Path }\n" +
+		"        if ($menv.DOCKER_HOST) { $env:DOCKER_HOST = $menv.DOCKER_HOST }\n" +
 		"        $agentArgs = if (Test-Path -LiteralPath $state) { $runArgs } else { $enrollArgs }\n" +
 		"        Start-Process -FilePath $bin -ArgumentList $agentArgs -WindowStyle Hidden\n" +
 		"        Start-Sleep -Seconds 3\n" +

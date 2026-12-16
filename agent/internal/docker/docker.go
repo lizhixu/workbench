@@ -36,6 +36,10 @@ type Manager struct {
 	// agent restarted.
 	dockerOk        bool
 	dockerCheckedAt time.Time
+	// dockerPath is the resolved docker CLI path from the successful lookup so
+	// execution uses the same binary even when it was found outside the
+	// process PATH (e.g. via the machine PATH registry fallback on Windows).
+	dockerPath string
 
 	// lookPath is swappable in tests.
 	lookPath func(string) (string, error)
@@ -75,7 +79,7 @@ func NewManager(log *slog.Logger) *Manager {
 	}
 	return &Manager{
 		log:      log,
-		lookPath: exec.LookPath,
+		lookPath: defaultDockerLookPath,
 		readSem:  make(chan struct{}, 1),
 		inflight: make(map[string]*inflightRead),
 	}
@@ -123,10 +127,13 @@ func (m *Manager) dockerAvailable() bool {
 	}
 	look := m.lookPath
 	if look == nil {
-		look = exec.LookPath
+		look = defaultDockerLookPath
 	}
-	_, err := look("docker")
+	p, err := look("docker")
 	m.dockerOk = err == nil
+	if m.dockerOk {
+		m.dockerPath = p
+	}
 	m.dockerCheckedAt = time.Now()
 	return m.dockerOk
 }
@@ -281,7 +288,13 @@ func (m *Manager) execDocker(ctx context.Context, combineStderr bool, args ...st
 	if m.runCmd != nil {
 		return m.runCmd(ctx, combineStderr, args...)
 	}
-	cmd := dockerCommand(ctx, args...)
+	m.mu.Lock()
+	bin := m.dockerPath
+	m.mu.Unlock()
+	if bin == "" {
+		bin = "docker"
+	}
+	cmd := dockerCommand(ctx, bin, args...)
 	if combineStderr {
 		return cmd.CombinedOutput()
 	}

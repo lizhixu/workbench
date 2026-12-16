@@ -48,6 +48,26 @@ func TestWindowsWatchdogSkipsEnrollAfterRegistration(t *testing.T) {
 	}
 }
 
+// The watchdog must refresh PATH/DOCKER_HOST from the machine environment
+// before launching the agent: the Task Scheduler process environment is frozen
+// at boot, so changes made later (e.g. installing docker) never reach the
+// agent otherwise.
+func TestWindowsWatchdogRefreshesMachineEnvironment(t *testing.T) {
+	wd := watchdogSection(t, windowsInstallScript("https://p.example", "tok123", "", ""))
+	for _, want := range []string{
+		`Session Manager\Environment`,
+		`$env:Path = $menv.Path`,
+		`$env:DOCKER_HOST = $menv.DOCKER_HOST`,
+	} {
+		if !strings.Contains(wd, want) {
+			t.Errorf("watchdog must refresh machine environment, missing %q:\n%s", want, wd)
+		}
+	}
+	if strings.Index(wd, "$menv") > strings.Index(wd, "Start-Process -FilePath $bin") {
+		t.Error("environment refresh must happen before Start-Process")
+	}
+}
+
 func TestWindowsWatchdogACLAndArch(t *testing.T) {
 	script := windowsInstallScript("https://p.example", "tok123", "", "")
 	acl := strings.Index(script, "icacls $watchdog /inheritance:r")

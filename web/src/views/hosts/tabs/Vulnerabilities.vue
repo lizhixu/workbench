@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, h, onMounted, watch } from 'vue'
+import { ref, computed, h, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   NGrid,
@@ -51,6 +51,9 @@ const props = defineProps<{ hostId: string }>()
 
 const message = useMessage()
 const router = useRouter()
+let reqSeq = 0
+let isUnmounted = false
+onUnmounted(() => { isUnmounted = true; reqSeq++ })
 
 const scanType = ref<ScanType>('baseline')
 const scanning = ref(false)
@@ -130,8 +133,11 @@ const severityFilterOptions = [
 ]
 
 async function loadHistory() {
+  const targetHostId = props.hostId
+  const seq = ++reqSeq
   try {
-    const list = await listScans({ host_id: props.hostId })
+    const list = await listScans({ host_id: targetHostId })
+    if (isUnmounted || seq !== reqSeq || targetHostId !== props.hostId) return
     jobs.value = list || []
     // Auto-load the latest scan of the current type if present.
     // 列表行剥掉了 findings：直接拿它覆盖会丢掉已取回的全量发现（主结果区变空），
@@ -140,6 +146,7 @@ async function loadHistory() {
     if (latestOfType && currentJob.value?.id !== latestOfType.id) {
       try {
         const full = await getScan(latestOfType.id)
+        if (isUnmounted || seq !== reqSeq || targetHostId !== props.hostId) return
         currentJob.value = full
         scanType.value = full.type
       } catch {
@@ -154,8 +161,11 @@ async function loadHistory() {
 }
 
 async function loadLatest() {
+  const targetHostId = props.hostId
+  const seq = ++reqSeq
   try {
-    const latest = await getLatestScan(props.hostId)
+    const latest = await getLatestScan(targetHostId)
+    if (isUnmounted || seq !== reqSeq || targetHostId !== props.hostId) return
     if (latest) {
       currentJob.value = latest
       scanType.value = latest.type
@@ -164,6 +174,16 @@ async function loadLatest() {
     // ignore
   }
 }
+
+watch(() => props.hostId, async () => {
+  reqSeq++
+  jobs.value = []
+  currentJob.value = null
+  report.value = null
+  reportContext.value = ''
+  await loadLatest()
+  await loadHistory()
+})
 
 async function runScan() {
   scanning.value = true

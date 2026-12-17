@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, onUnmounted, watch } from 'vue'
 import {
   NCard, NSpace, NTag, NButton, NInput, NSelect, NSwitch, NAlert, NPopconfirm,
   NIcon, useMessage, NDescriptions, NDescriptionsItem, NDivider, NSpin, NForm, NFormItem,
@@ -27,6 +27,9 @@ const props = defineProps<{
 
 const message = useMessage()
 const loading = ref(true)
+let reqSeq = 0
+let isUnmounted = false
+onUnmounted(() => { isUnmounted = true; reqSeq++ })
 const node = ref<NetworkNode | null>(null)
 const config = ref<NetworkConfig | null>(null)
 
@@ -82,20 +85,25 @@ function derpLabel(derp?: string): string {
 }
 
 async function loadData() {
+  const targetHostId = props.hostId
+  const seq = ++reqSeq
   loading.value = true
   try {
     const [cfg, st] = await Promise.all([
       getNetworkConfig().catch(() => null),
-      checkNetworkNode(props.hostId).catch(() => null),
+      checkNetworkNode(targetHostId).catch(() => null),
     ])
+    if (isUnmounted || seq !== reqSeq || targetHostId !== props.hostId) return
     config.value = cfg
     node.value = st
   } catch (e: any) {
+    if (isUnmounted || seq !== reqSeq || targetHostId !== props.hostId) return
     message.error(e.message || '加载组网状态失败')
   } finally {
-    loading.value = false
+    if (!isUnmounted && seq === reqSeq) loading.value = false
   }
 }
+watch(() => props.hostId, () => { node.value = null; config.value = null; void loadData() })
 
 async function handleCheck() {
   checking.value = true

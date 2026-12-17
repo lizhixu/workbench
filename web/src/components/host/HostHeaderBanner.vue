@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, computed, onActivated, onDeactivated, onMounted, onUnmounted, watch } from 'vue'
 import { NButton, NIcon, NPopconfirm, NPopover, NSpin, useMessage } from 'naive-ui'
 import {
   PowerOutline,
@@ -117,15 +117,21 @@ const upgradeBtnTooltip = computed(() => {
 // 几次，主机上线后也重新查一次。
 let tailscaleRetryTimer: ReturnType<typeof setTimeout> | null = null
 let tailscaleAttempts = 0
+let unmounted = false
+let isActive = true
+let tsSeq = 0
 
 async function fetchTailscaleIp() {
+  const targetHostId = props.host.id
+  const seq = ++tsSeq
   if (tailscaleRetryTimer) {
     clearTimeout(tailscaleRetryTimer)
     tailscaleRetryTimer = null
   }
   try {
     const nodes = await listNetworkNodes()
-    const found = nodes.find((n: NetworkNode) => n.host_id === props.host.id)
+    if (unmounted || seq !== tsSeq || props.host.id !== targetHostId) return
+    const found = nodes.find((n: NetworkNode) => n.host_id === targetHostId)
     if (found && found.online && found.ip) {
       tailscaleIp.value = found.ip
       tailscaleAttempts = 0
@@ -133,16 +139,28 @@ async function fetchTailscaleIp() {
     }
     tailscaleIp.value = ''
   } catch {
+    if (unmounted || seq !== tsSeq || props.host.id !== targetHostId) return
     tailscaleIp.value = ''
   }
   tailscaleAttempts += 1
-  if (tailscaleAttempts <= 3 && props.host.id) {
+  if (isActive && !unmounted && tailscaleAttempts <= 3 && targetHostId) {
     tailscaleRetryTimer = setTimeout(fetchTailscaleIp, 2000)
   }
 }
 
 onMounted(fetchTailscaleIp)
+onDeactivated(() => {
+  isActive = false
+  if (tailscaleRetryTimer) clearTimeout(tailscaleRetryTimer)
+  tailscaleRetryTimer = null
+})
+onActivated(() => {
+  isActive = true
+  if (!tailscaleIp.value && tailscaleAttempts <= 3) fetchTailscaleIp()
+})
 onUnmounted(() => {
+  unmounted = true
+  tsSeq++
   if (tailscaleRetryTimer) {
     clearTimeout(tailscaleRetryTimer)
     tailscaleRetryTimer = null

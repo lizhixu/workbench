@@ -524,13 +524,15 @@ function fmtUptime(row: Host): string {
 }
 
 function goDetail(host: Host, tab = 'metrics') {
+  const path = `/hosts/${host.id}?tab=${tab}`
   workspace.openTab({
     key: `/hosts/${host.id}`,
     title: host.hostname,
-    path: `/hosts/${host.id}`,
+    path,
     closable: true,
+    viewName: 'HostDetail',
   })
-  router.push({ path: `/hosts/${host.id}`, query: { tab } })
+  router.push(path)
 }
 
 function formatHostTraffic(h: Host): string {

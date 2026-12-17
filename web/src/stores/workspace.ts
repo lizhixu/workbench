@@ -89,7 +89,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     Array.from(new Set(tabs.value.map((t) => t.viewName).filter((n): n is string => !!n))),
   )
 
-  function openTab(tab: WorkspaceTab) {
+  function openTab(tab: WorkspaceTab, options: { activate?: boolean } = {}) {
     const existing = tabs.value.find((t) => t.key === tab.key)
     if (!existing) {
       tabs.value.push(tab)
@@ -98,7 +98,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       existing.path = tab.path
       if (tab.viewName) existing.viewName = tab.viewName
     }
-    activeKey.value = tab.key
+    if (options.activate !== false) activeKey.value = tab.key
+  }
+
+  function updateTab(key: string, patch: Partial<Pick<WorkspaceTab, 'title' | 'path' | 'viewName'>>) {
+    const tab = tabs.value.find((t) => t.key === key)
+    if (!tab) return
+    if (patch.title) tab.title = patch.title
+    if (patch.path) tab.path = patch.path
+    if (patch.viewName) tab.viewName = patch.viewName
   }
 
   function closeTab(key: string) {
@@ -201,6 +209,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     activeKey,
     cachedViews,
     openTab,
+    updateTab,
     closeTab,
     closeOtherTabs,
     closeRightTabs,

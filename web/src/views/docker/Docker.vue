@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onActivated, onMounted, h } from 'vue'
+import { ref, computed, onActivated, onMounted, onUnmounted, h } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   NCard,
@@ -57,7 +57,14 @@ defineOptions({ name: 'Docker' })
 const route = useRoute()
 const router = useRouter()
 const message = useMessage()
-const hostId = route.params.id as string
+const props = defineProps<{ hostId?: string }>()
+const readRouteHostId = () => {
+  const id = route.params.id
+  return Array.isArray(id) ? id[0] || '' : typeof id === 'string' ? id : ''
+}
+const hostId = props.hostId || readRouteHostId()
+let isUnmounted = false
+onUnmounted(() => { isUnmounted = true })
 const auth = useAuthStore()
 const workspace = useWorkspaceStore()
 
@@ -473,7 +480,7 @@ async function loadAll(force = false) {
     loading.value = true
     try {
       const res = await dockerAll(hostId)
-      if (seq !== loadAllSeq) return
+      if (isUnmounted || seq !== loadAllSeq) return
       // 若正在显示已停止容器且已拉过全量（ps_all），先保留现有列表等紧随其后的
       // loadAllContainers 更新，避免刷新时已停止容器短暂闪消失。
       if (!showStopped.value || !usageLoaded.value) {
@@ -483,7 +490,7 @@ async function loadAll(force = false) {
       dockerNotInstalled.value = false
       allLoaded = true
     } catch (e: any) {
-      if (seq !== loadAllSeq) return
+      if (isUnmounted || seq !== loadAllSeq) return
       allLoaded = false
       if (
         e.message?.includes('not found') ||
@@ -499,7 +506,7 @@ async function loadAll(force = false) {
         message.error(e.message || '加载 Docker 数据失败')
       }
     } finally {
-      if (seq === loadAllSeq) {
+      if (!isUnmounted && seq === loadAllSeq) {
         loading.value = false
       }
       // 刷新后清掉已不存在的行勾选，避免批量操作带上幽灵 key
@@ -567,12 +574,14 @@ function isSystemManagedContainer(row: any): boolean {
 async function loadManagedApps() {
   try {
     const apps = (await listApps()) as AppEntity[]
+    if (isUnmounted) return
     const m = new Map<string, AppEntity>()
     for (const a of apps) {
       if (a.host_id === hostId) m.set(a.id, a)
     }
     managedApps.value = m
   } catch {
+    if (isUnmounted) return
     managedApps.value = new Map()
   }
 }
@@ -637,7 +646,7 @@ async function loadAllContainers(force = false) {
   const task = (async () => {
     try {
       const all = await dockerPsAll(hostId)
-      if (seq !== psAllSeq) return
+      if (isUnmounted || seq !== psAllSeq) return
       const keys = new Set<string>()
       for (const c of all || []) {
         if (c.Image) keys.add(String(c.Image))
@@ -650,7 +659,7 @@ async function loadAllContainers(force = false) {
         pruneSelections()
       }
     } catch {
-      if (seq === psAllSeq) {
+      if (!isUnmounted && seq === psAllSeq) {
         usageLoaded.value = false
       }
     }
@@ -1307,21 +1316,25 @@ const imageColumns = computed(() => [
 // 路由是 host-detail，页签属于主机详情——注册会抢走激活态并多出一个
 // /docker/:id 页签，故只在独立路由（route.name === 'docker'）时注册。
 async function registerWorkspaceTab() {
-  if (route.name !== 'docker') return
+  if (route.name !== 'docker' || readRouteHostId() !== hostId) return
+  const key = `/docker/${hostId}`
   let title = hostId
   try {
     const host = await getHost(hostId)
+    if (isUnmounted || route.name !== 'docker' || readRouteHostId() !== hostId) return
     if (host?.hostname) title = host.hostname
   } catch {
     // 主机信息拉不到也不阻塞页签注册，标题回落主机 ID。
   }
-  workspace.openTab({
-    key: `/docker/${hostId}`,
+  const tab = {
+    key,
     title,
-    path: `/docker/${hostId}`,
+    path: key,
     closable: true,
     viewName: (route.meta.viewName as string) || 'Docker',
-  })
+  }
+  if (workspace.tabs.some((t) => t.key === key)) workspace.updateTab(key, tab)
+  else if (route.name === 'docker' && readRouteHostId() === hostId) workspace.openTab(tab, { activate: false })
 }
 
 onMounted(() => {

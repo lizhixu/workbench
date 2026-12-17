@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, h, onMounted } from 'vue'
+import { ref, computed, h, onMounted, onUnmounted, watch } from 'vue'
 import {
   NCard,
   NButton,
@@ -36,6 +36,9 @@ const checkedKeys = ref<string[]>([])
 const running = ref(false)
 const showConfirm = ref(false)
 const results = ref<CleanupStep[] | null>(null)
+let reqSeq = 0
+let isUnmounted = false
+onUnmounted(() => { isUnmounted = true; reqSeq++ })
 
 function formatBytes(bytes?: number): string {
   if (!bytes || bytes <= 0) return '0 B'
@@ -68,21 +71,26 @@ const totalReclaimed = computed(() =>
 )
 
 async function loadPreview() {
+  const targetHostId = props.hostId
+  const seq = ++reqSeq
   loading.value = true
   loadError.value = ''
   try {
-    const res = await systemCleanupPreview(props.hostId)
+    const res = await systemCleanupPreview(targetHostId)
+    if (isUnmounted || seq !== reqSeq || targetHostId !== props.hostId) return
     preview.value = res
     // 默认全选可清理项：取数失败的行不可选。
     checkedKeys.value = (res.categories || []).filter((c) => !c.error).map((c) => c.name)
     results.value = null
   } catch (e: any) {
+    if (isUnmounted || seq !== reqSeq || targetHostId !== props.hostId) return
     loadError.value = e.message || '加载清理预览失败'
     preview.value = null
   } finally {
-    loading.value = false
+    if (!isUnmounted && seq === reqSeq) loading.value = false
   }
 }
+watch(() => props.hostId, () => { preview.value = null; results.value = null; checkedKeys.value = []; void loadPreview() })
 
 const previewColumns: DataTableColumns<CleanupCategory> = [
   { type: 'selection', disabled: (row) => !!row.error },

@@ -3,7 +3,6 @@
 // (its own PTY / WebSocket / xterm), and inactive tabs stay mounted so their
 // scrollback and running processes survive tab switches.
 import { computed, nextTick, onActivated, ref } from 'vue'
-import { useRoute } from 'vue-router'
 import {
   NSelect,
   NButton,
@@ -29,19 +28,21 @@ import TerminalAiCopilot from '../terminal/TerminalAiCopilot.vue'
 const props = withDefaults(
   defineProps<{
     hostId: string
+    hostname?: string
     shell?: string
     os?: string
     distro?: string
   }>(),
   {
     shell: '',
+    hostname: '',
     os: '',
     distro: '',
   },
 )
 const emit = defineEmits<{ (e: 'ended'): void }>()
 const message = useMessage()
-const route = useRoute()
+const workspace = useWorkspaceStore()
 const termPrefs = useTermPrefsStore()
 
 // Each tab holds one PTY. The cap keeps a stray click from opening dozens of
@@ -65,11 +66,9 @@ function makeTab(): TermTab {
 const tabs = ref<TermTab[]>([makeTab()])
 const activeId = ref(tabs.value[0].id)
 
-// Derive a real label from the route/host. The HostDetail view sets the
-// workspace tab title to the hostname, and the route param :id is the host id.
 const hostLabel = computed(() => {
-  const ws = useWorkspaceStore()
-  const tab = ws.tabs.find((t) => t.key === route.path)
+  if (props.hostname) return props.hostname
+  const tab = workspace.tabs.find((t) => t.key === `/hosts/${props.hostId}` || t.key === `/docker/${props.hostId}`)
   return tab?.title || props.hostId.slice(0, 8)
 })
 

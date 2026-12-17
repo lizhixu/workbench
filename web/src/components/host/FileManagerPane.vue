@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, computed, h, watch } from 'vue'
+import { onMounted, onUnmounted, ref, computed, h, watch } from 'vue'
 import {
   NSpace,
   NButton,
@@ -84,6 +84,9 @@ const settingsStore = useSettingsStore()
 //（onMounted 须先 await detectOS 与 settings 加载，load() 尚未开始）。
 const loading = ref(true)
 const hostOs = ref(props.os || '')
+let loadSeq = 0
+let isUnmounted = false
+onUnmounted(() => { isUnmounted = true; loadSeq++ })
 
 // Viewers get a read-only file tree: download and preview only.
 const canWrite = computed(() => auth.role === 'admin' || auth.role === 'operator')
@@ -245,10 +248,11 @@ function parentDirOf(p: string): string {
   return '/'
 }
 
-async function detectOS() {
-  if (!hostOs.value && props.hostId) {
+async function detectOS(seq = ++loadSeq, targetHostId = props.hostId) {
+  if (!hostOs.value && targetHostId) {
     try {
-      const h = await getHost(props.hostId)
+      const h = await getHost(targetHostId)
+      if (isUnmounted || seq !== loadSeq || targetHostId !== props.hostId) return
       if (h && h.os) {
         hostOs.value = h.os
         if (isWindows.value && !isPathCompatibleWithOS(currentPath.value, true)) {
@@ -265,10 +269,12 @@ async function detectOS() {
   }
 }
 
-async function load(silent = false, preservePage = false): Promise<string | null> {
+async function load(silent = false, preservePage = false, seq = ++loadSeq, targetHostId = props.hostId): Promise<string | null> {
   loading.value = true
   try {
-    const data = await fileList(props.hostId, currentPath.value)
+    const requestPath = currentPath.value
+    const data = await fileList(targetHostId, requestPath)
+    if (isUnmounted || seq !== loadSeq || targetHostId !== props.hostId) return null
     const pathChanged = currentPath.value !== lastLoadedPath
     lastLoadedPath = currentPath.value
     files.value = data || []
@@ -301,37 +307,41 @@ async function load(silent = false, preservePage = false): Promise<string | null
     }
     return null
   } catch (e: any) {
+    if (isUnmounted || seq !== loadSeq || targetHostId !== props.hostId) return null
     const msg = e.message || '获取文件列表失败'
     if (!silent) message.error(msg)
     return msg
   } finally {
-    loading.value = false
+    if (!isUnmounted && seq === loadSeq) loading.value = false
   }
 }
 
 // 初始进入的路径解析：单文件挂载（如 custom.cnf）自动进父目录；
 // 路径不存在或不可读时回落默认路径。只在进入时做一次，不影响手动导航。
-async function loadInitial() {
-  const firstError = await load(true)
+async function loadInitial(seq = ++loadSeq, targetHostId = props.hostId) {
+  const firstError = await load(true, false, seq, targetHostId)
+  if (isUnmounted || seq !== loadSeq || targetHostId !== props.hostId) return
   if (firstError === null) return
   try {
-    const st = await fileStat(props.hostId, currentPath.value)
+    const st = await fileStat(targetHostId, currentPath.value)
+    if (isUnmounted || seq !== loadSeq || targetHostId !== props.hostId) return
     if (st && st.is_dir === false) {
       const parent = parentDirOf(currentPath.value)
       if (parent && parent !== currentPath.value) {
         currentPath.value = parent
         pathInput.value = parent
-        if ((await load(true)) === null) return
+        if ((await load(true, false, seq, targetHostId)) === null) return
       }
     }
   } catch {
     // stat 失败则继续回落默认路径
   }
+  if (isUnmounted || seq !== loadSeq || targetHostId !== props.hostId) return
   const fallback = defaultPath()
   if (fallback !== currentPath.value) {
     currentPath.value = fallback
     pathInput.value = fallback
-    await load()
+    await load(false, false, seq, targetHostId)
   } else {
     message.error(firstError)
   }
@@ -1077,8 +1087,12 @@ const columns = computed<DataTableColumns<FileInfo>>(() => {
 
 // 初始路径优先级：显式 initialPath > 设置默认路径 > OS 默认。
 async function initPathAndLoad() {
-  await detectOS()
+  const seq = ++loadSeq
+  const targetHostId = props.hostId
+  await detectOS(seq, targetHostId)
+  if (isUnmounted || seq !== loadSeq || targetHostId !== props.hostId) return
   await settingsStore.load()
+  if (isUnmounted || seq !== loadSeq || targetHostId !== props.hostId) return
   const explicit = (props.initialPath || '').trim()
   if (explicit && isPathCompatibleWithOS(explicit, isWindows.value)) {
     currentPath.value = explicit
@@ -1087,13 +1101,17 @@ async function initPathAndLoad() {
     currentPath.value = defaultPath()
     pathInput.value = currentPath.value
   }
-  await loadInitial()
+  await loadInitial(seq, targetHostId)
 }
 
 watch(
   () => props.hostId,
   async () => {
+    loadSeq++
     hostOs.value = ''
+    files.value = []
+    lastLoadedPath = ''
+    clearBatchSelection()
     await initPathAndLoad()
   }
 )

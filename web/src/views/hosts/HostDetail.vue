@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
+import { defineAsyncComponent, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { NSpin, NIcon, useMessage, NTooltip, NTabs, NTabPane } from 'naive-ui'
 import { getHost } from '../../api/hosts'
@@ -31,6 +31,18 @@ const router = useRouter()
 const message = useMessage()
 const workspace = useWorkspaceStore()
 const settings = useSettingsStore()
+const readRouteHostId = () => {
+  const id = route.params.id
+  return Array.isArray(id) ? id[0] || '' : typeof id === 'string' ? id : ''
+}
+const ownHostId = readRouteHostId()
+const ownTabKey = '/hosts/' + ownHostId
+const isCurrentHostRoute = () => route.name === 'host-detail' && readRouteHostId() === ownHostId
+let isActive = true
+let isUnmounted = false
+let userSelectedTab = false
+let loadSeq = 0
+let pollSeq = 0
 
 const host = ref<Host | null>(null)
 const loading = ref(true)
@@ -78,7 +90,7 @@ function hideNavTooltips() {
 // 设置可能在挂载后才加载完（比如首屏直连主机详情）。只在用户没有显式
 // 选过页签（URL 或点击）时应用首选项，避免覆盖用户操作。
 settings.load().then(() => {
-  if (route.name !== 'host-detail' || route.query.tab) return
+  if (isUnmounted || userSelectedTab || !isCurrentHostRoute() || route.query.tab) return
   const pref = defaultTab()
   if (pref !== activeSubTab.value) selectTab(pref)
 })
@@ -87,47 +99,58 @@ settings.load().then(() => {
 // 除了写 URL，还把带 query 的完整路径回写到工作区页签上——点页签回来时用的
 // 就是这个 path，不带 query 的话会退回默认的「文件管理」，终端会话就断了。
 function selectTab(key: string) {
+  userSelectedTab = true
   hideNavTooltips()
   if (activeSubTab.value === key) return
   activeSubTab.value = key
-  const query = { ...route.query, tab: key }
-  router.replace({ query })
+  if (isCurrentHostRoute()) {
+    const query = { ...route.query, tab: key }
+    router.replace({ query })
+  }
   rememberSubTab(key)
 }
 
 function rememberSubTab(key: string) {
-  const hostId = route.params.id as string
-  if (!hostId) return
-  workspace.openTab({
-    key: `/hosts/${hostId}`,
-    title: host.value?.hostname || hostId,
-    path: `/hosts/${hostId}?tab=${key}`,
+  if (!ownHostId) return
+  const tab = {
+    key: ownTabKey,
+    title: host.value?.hostname || ownHostId,
+    path: `${ownTabKey}?tab=${key}`,
     closable: true,
     viewName: 'HostDetail',
-  })
+  }
+  if (workspace.tabs.some((t) => t.key === ownTabKey)) workspace.updateTab(ownTabKey, tab)
+  else if (isCurrentHostRoute()) workspace.openTab(tab, { activate: false })
 }
 
 watch(
-  () => route.query.tab,
+  () => [route.name, route.params.id, route.query.tab] as const,
   (raw) => {
     // 组件被 KeepAlive 缓存后，切到别的页签时这里仍会收到通知，而那时
     // query.tab 是空的。只在仍处于本主机路由时才同步，否则会把已选的子页签
     // 重置成默认值，回来时终端已经被卸载。
-    if (route.name !== 'host-detail') return
-    activeSubTab.value = resolveTab(raw)
+    if (!isCurrentHostRoute()) return
+    const tabValue = raw[2]
+    if (typeof tabValue === 'string') activeSubTab.value = resolveTab(tabValue)
+    rememberSubTab(activeSubTab.value)
   },
 )
 
 let pollTimer: any = null
+function stopPolling() {
+  if (pollTimer) clearInterval(pollTimer)
+  pollTimer = null
+  pollSeq++
+}
 
 function checkPolling() {
-  if (host.value?.upgrading) {
+  if (isActive && !isUnmounted && host.value?.upgrading) {
     if (!pollTimer) {
       pollTimer = setInterval(async () => {
+        const seq = ++pollSeq
         try {
-          const hostId = route.params.id as string
-          if (!hostId || route.name !== 'host-detail') return
-          const updated = await getHost(hostId)
+          const updated = await getHost(ownHostId)
+          if (isUnmounted || !isActive || seq !== pollSeq || !isCurrentHostRoute()) return
           host.value = updated
           if (!updated.upgrading && pollTimer) {
             clearInterval(pollTimer)
@@ -138,46 +161,61 @@ function checkPolling() {
         }
       }, 3000)
     }
-  } else {
-    if (pollTimer) {
-      clearInterval(pollTimer)
-      pollTimer = null
-    }
-  }
+  } else stopPolling()
 }
 
 watch(() => host.value?.upgrading, () => {
   checkPolling()
 })
 
+onDeactivated(() => {
+  isActive = false
+  stopPolling()
+  hideNavTooltips()
+})
+onActivated(() => {
+  isActive = true
+  checkPolling()
+  if (host.value?.upgrading) void load(true)
+})
 onUnmounted(() => {
-  if (pollTimer) {
-    clearInterval(pollTimer)
-    pollTimer = null
-  }
+  isUnmounted = true
+  isActive = false
+  stopPolling()
 })
 
-async function load() {
-  loading.value = true
+async function load(silent = false) {
+  const seq = ++loadSeq
+  if (!host.value) loading.value = true
   try {
-    const hostId = route.params.id as string
-    host.value = await getHost(hostId)
-    workspace.openTab({
-      key: `/hosts/${hostId}`,
-      title: host.value.hostname,
-      path: `/hosts/${hostId}?tab=${activeSubTab.value}`,
+    const loadedHost = await getHost(ownHostId)
+    if (isUnmounted || seq !== loadSeq) return
+    host.value = loadedHost
+    const tab = {
+      key: ownTabKey,
+      title: loadedHost.hostname,
+      path: `${ownTabKey}?tab=${activeSubTab.value}`,
       closable: true,
       viewName: 'HostDetail',
-    })
+    }
+    if (workspace.tabs.some((t) => t.key === ownTabKey)) workspace.updateTab(ownTabKey, tab)
+    else if (isCurrentHostRoute()) workspace.openTab(tab, { activate: false })
   } catch (e: any) {
-    message.error(e.message || '加载主机信息失败')
+    if (!isUnmounted && seq === loadSeq && !silent) message.error(e.message || '加载主机信息失败')
   } finally {
-    loading.value = false
-    checkPolling()
+    if (!isUnmounted && seq === loadSeq) {
+      loading.value = false
+      checkPolling()
+    }
   }
 }
 
-onMounted(load)
+onMounted(() => {
+  if (isCurrentHostRoute() && !workspace.tabs.some((t) => t.key === ownTabKey)) {
+    workspace.openTab({ key: ownTabKey, title: ownHostId, path: route.fullPath, closable: true, viewName: 'HostDetail' }, { activate: false })
+  }
+  void load()
+})
 </script>
 
 <template>
@@ -265,11 +303,11 @@ onMounted(load)
 
                 <!-- 在线终端 -->
                 <div v-else-if="activeSubTab === 'terminal'" class="terminal-pane-wrapper">
-                  <TerminalPane :host-id="host.id" :os="host.os" :distro="host.distro" />
+                  <TerminalPane :host-id="host.id" :hostname="host.hostname" :os="host.os" :distro="host.distro" />
                 </div>
 
                 <!-- Docker 管理（观测与运维入口，应用部署统一走全局应用中心） -->
-                <DockerView v-else-if="activeSubTab === 'docker'" />
+                <DockerView v-else-if="activeSubTab === 'docker'" :host-id="host.id" />
 
                 <!-- 系统清理（包管理器缓存、journal、临时文件、旧日志） -->
                 <SystemCleanupView v-else-if="activeSubTab === 'cleanup'" :host-id="host.id" />

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { NAlert, NButton, NSpin, useMessage } from 'naive-ui'
 import { getHost } from '../../api/hosts'
@@ -13,7 +13,18 @@ import FileManagerPane from '../../components/host/FileManagerPane.vue'
 defineOptions({ name: 'FileManager' })
 
 const route = useRoute()
+const readRouteHostId = () => {
+  const id = route.params.id
+  return Array.isArray(id) ? id[0] || '' : typeof id === 'string' ? id : ''
+}
+const ownHostId = readRouteHostId()
+const ownTabKey = '/files/' + ownHostId
+const isCurrentFileRoute = () => route.name === 'file-manager' && readRouteHostId() === ownHostId
+let loadSeq = 0
+let isUnmounted = false
+onUnmounted(() => { isUnmounted = true; loadSeq++ })
 const initialPath = computed(() => {
+  if (!isCurrentFileRoute()) return undefined
   const p = route.query.path
   return typeof p === 'string' && p.trim() ? p.trim() : undefined
 })
@@ -26,23 +37,28 @@ const loading = ref(true)
 const loadError = ref('')
 
 async function load() {
-  loading.value = true
+  const seq = ++loadSeq
+  if (!host.value) loading.value = true
   loadError.value = ''
   try {
-    const hostId = route.params.id as string
-    host.value = await getHost(hostId)
-    workspace.openTab({
-      key: `/files/${hostId}`,
-      title: host.value.hostname,
-      path: `/files/${hostId}`,
+    const loadedHost = await getHost(ownHostId)
+    if (isUnmounted || seq !== loadSeq) return
+    host.value = loadedHost
+    const tab = {
+      key: ownTabKey,
+      title: loadedHost.hostname,
+      path: ownTabKey,
       closable: true,
       viewName: (route.meta.viewName as string) || 'FileManager',
-    })
+    }
+    if (workspace.tabs.some((t) => t.key === ownTabKey)) workspace.updateTab(ownTabKey, tab)
+    else if (isCurrentFileRoute()) workspace.openTab(tab, { activate: false })
   } catch (e: any) {
+    if (isUnmounted || seq !== loadSeq) return
     loadError.value = e.message || '加载主机信息失败'
     message.error(loadError.value)
   } finally {
-    loading.value = false
+    if (!isUnmounted && seq === loadSeq) loading.value = false
   }
 }
 
@@ -51,6 +67,7 @@ onMounted(async () => {
   // filesDefaultPath，设置未就绪时它在进入加载态前已按 files=[] 渲染出
   // 「无数据」假空状态。预加载后面板挂载即进入加载态，不再闪现假空状态。
   await settingsStore.load()
+  if (isUnmounted) return
   await load()
 })
 </script>

@@ -8,7 +8,7 @@ import { FitAddon } from '@xterm/addon-fit'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { SearchAddon } from '@xterm/addon-search'
 import '@xterm/xterm/css/xterm.css'
-import { openTerminal } from '../../api/hosts'
+import { closeTerminal, openTerminal } from '../../api/hosts'
 import { useTermPrefsStore } from '../../stores/termPrefs'
 import { resolveTermTheme } from '../../utils/termThemes'
 
@@ -85,6 +85,7 @@ function sendResize() {
 }
 
 function onWinResize() {
+  if (!containerEl.value || containerEl.value.offsetWidth === 0 || containerEl.value.offsetHeight === 0) return
   fit?.fit()
 }
 
@@ -104,6 +105,7 @@ function sendInput(data: string): boolean {
 }
 
 function refit() {
+  if (!containerEl.value || containerEl.value.offsetWidth === 0 || containerEl.value.offsetHeight === 0) return
   fit?.fit()
 }
 
@@ -125,7 +127,12 @@ async function start() {
   // Preferences decide the palette/font and the shell used when the caller
   // didn't pin one, so they must resolve before the terminal is constructed.
   const p = await termPrefs.load()
+  if (closedByUs || !containerEl.value) return
   const res = await openTerminal(props.hostId, props.shell || p.default_shell)
+  if (closedByUs || !containerEl.value) {
+    void closeTerminal(res.session_id).catch(() => {})
+    return
+  }
   sid = res.session_id
   emit('opened', sid)
 

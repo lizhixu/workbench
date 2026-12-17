@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch, onMounted, onUnmounted, type Component } from 'vue'
+import { computed, defineComponent, h, markRaw, nextTick, ref, watch, onMounted, onUnmounted, type Component, type VNode } from 'vue'
 import { useRouter, useRoute, RouterView } from 'vue-router'
 import {
   NLayout,
@@ -66,6 +66,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   notifications.stopPolling()
+  routeWrapperCache.clear()
 })
 
 // ===================== 全局侧边导航 =====================
@@ -102,6 +103,8 @@ const visibleNavEntries = computed(() =>
   navEntries.filter((e) => !e.adminOnly || auth.role === 'admin')
 )
 
+const bare = (value: string) => value.split('?')[0]
+
 const navCollapsed = ref(localStorage.getItem('watchman_nav_collapsed') === '1')
 
 function toggleNav() {
@@ -135,7 +138,11 @@ watch(
   () => route.path,
   (newPath) => {
     const entry = navEntries.find((e) => e.path === newPath)
-    if (!entry) return
+    if (!entry) {
+      const matched = workspace.tabs.find((t) => bare(t.key) === newPath || bare(t.path) === newPath)
+      if (matched) workspace.setActiveKey(matched.key)
+      return
+    }
     if (entry.closable === false) {
       workspace.setActiveKey(entry.key)
       return
@@ -337,7 +344,7 @@ function handleTabMenuSelect(key: string) {
 /** 关闭动作可能改变当前页签，路由要跟着走，否则内容区与页签不一致。 */
 function syncRouteToActiveTab() {
   const activeTab = workspace.tabs.find((t) => t.key === workspace.activeKey)
-  if (activeTab && route.path !== activeTab.path) {
+  if (activeTab && route.fullPath !== activeTab.path) {
     router.push(activeTab.path)
   }
 }
@@ -375,10 +382,13 @@ watch(
  * 页签关闭且不是当前路由时名字自然消失，KeepAlive 随即卸载并释放资源。
  */
 const keepAliveInclude = computed(() => {
-  const names = new Set(workspace.cachedViews)
-  const current = route.meta.viewName
-  if (typeof current === 'string' && current) names.add(current)
-  return Array.from(names)
+  const keys = new Set<string>()
+  for (const tab of workspace.tabs) {
+    const resolved = router.resolve(tab.path)
+    if (typeof resolved.meta?.viewName === 'string' && resolved.meta.viewName) keys.add(cacheKeyOf(resolved))
+  }
+  if (typeof route.meta?.viewName === 'string' && route.meta.viewName) keys.add(cacheKeyOf(route))
+  return Array.from(keys)
 })
 
 interface CacheKeyRouteLike {
@@ -392,8 +402,23 @@ interface CacheKeyRouteLike {
  * 详情切到主机 B，B 会复用 A 的缓存实例，看到的是上一台主机的数据。
  */
 function cacheKeyOf(r: CacheKeyRouteLike): string {
-  const id = r.params.id
-  return typeof id === 'string' && id ? `${String(r.name)}:${id}` : String(r.name || r.path)
+  const rawId = Array.isArray(r.params.id) ? r.params.id[0] : r.params.id
+  const key = rawId !== undefined && rawId !== null && String(rawId)
+    ? `${String(r.name)}:${String(rawId)}`
+    : String(r.name || r.path)
+  return key.replace(/,/g, '_')
+}
+
+const routeWrapperCache = new Map<string, { type: unknown; wrapper: Component }>()
+function wrapRouteComponent(vnode: VNode | undefined, r: CacheKeyRouteLike): Component | undefined {
+  if (!vnode) return undefined
+  const key = cacheKeyOf(r)
+  const compType = vnode.type as Component
+  const cached = routeWrapperCache.get(key)
+  if (cached && cached.type === compType) return cached.wrapper
+  const wrapper = markRaw(defineComponent({ name: key, render() { return h(compType) } }))
+  routeWrapperCache.set(key, { type: compType, wrapper })
+  return wrapper
 }
 
 const routeRootRef = ref<HTMLElement | null>(null)
@@ -404,13 +429,16 @@ const { prune: pruneRouteScroll } = useRouteScrollMemory({
 })
 
 watch(
-  () => workspace.tabs.map((t) => t.path),
+  () => [workspace.tabs.map((t) => t.path), route.fullPath] as const,
   () => {
     const alive = new Set<string>([cacheKeyOf(route)])
     for (const tab of workspace.tabs) {
       alive.add(cacheKeyOf(router.resolve(tab.path)))
     }
     pruneRouteScroll(alive)
+    for (const key of routeWrapperCache.keys()) {
+      if (!alive.has(key)) routeWrapperCache.delete(key)
+    }
   },
   { flush: 'post' },
 )
@@ -621,7 +649,7 @@ function handleUser(key: string) {
                对应 key 从 cachedViews 移除，组件随之卸载，不会一直占内存。 -->
           <RouterView v-slot="{ Component, route: r }">
             <KeepAlive :include="keepAliveInclude">
-              <component :is="Component" :key="cacheKeyOf(r)" />
+              <component :is="wrapRouteComponent(Component, r)" v-if="Component" :key="cacheKeyOf(r)" />
             </KeepAlive>
           </RouterView>
         </div>

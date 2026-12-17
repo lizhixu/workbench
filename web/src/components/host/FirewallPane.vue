@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { h, ref, computed, onMounted } from 'vue'
+import { h, ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import {
   NAlert,
   NButton,
@@ -36,6 +36,9 @@ const auth = useAuthStore()
 const canOperate = computed(() => auth.role === 'admin' || auth.role === 'operator')
 
 const loading = ref(false)
+let reqSeq = 0
+let isUnmounted = false
+onUnmounted(() => { isUnmounted = true; reqSeq++ })
 const status = ref<FirewallStatus | null>(null)
 const loadError = ref('')
 const needsUpgrade = ref(false)
@@ -65,23 +68,29 @@ const backendLabel = computed(() => {
 })
 
 async function load() {
+  const targetHostId = props.hostId
+  const seq = ++reqSeq
   loading.value = true
   loadError.value = ''
   needsUpgrade.value = false
   try {
-    status.value = await getFirewall(props.hostId)
+    const result = await getFirewall(targetHostId)
+    if (isUnmounted || seq !== reqSeq || targetHostId !== props.hostId) return
+    status.value = result
     resetPage()
     updateTime.value = fmtDateTime(new Date())
   } catch (e: any) {
+    if (isUnmounted || seq !== reqSeq || targetHostId !== props.hostId) return
     const text = e.message || '加载防火墙状态失败'
     // 老 Agent 不认 firewall kind：服务端透传 agent 的 unknown sysinfo kind。
     needsUpgrade.value = text.includes('unknown sysinfo kind')
     loadError.value = text
     status.value = null
   } finally {
-    loading.value = false
+    if (!isUnmounted && seq === reqSeq) loading.value = false
   }
 }
+watch(() => props.hostId, () => { status.value = null; loadError.value = ''; updateTime.value = ''; void load() })
 
 function checkPort(): number | null {
   const p = port.value

@@ -156,6 +156,10 @@ let latencyChart: echarts.ECharts | null = null
 let lossChart: echarts.ECharts | null = null
 
 let timer: ReturnType<typeof setInterval> | null = null
+let isActive = true
+let isUnmounted = false
+let reqSeq = 0
+let needsRedrawOnActivate = false
 let resizeObserver: ResizeObserver | null = null
 
 // Realtime rolling cache (max 60 points)
@@ -646,8 +650,11 @@ function updateChartsWithPoints(points: MetricPoint[]) {
 }
 
 async function fetchRealtimeMetrics() {
+  const targetHostId = props.hostId
+  const seq = ++reqSeq
   try {
-    const data = await getMetrics(props.hostId)
+    const data = await getMetrics(targetHostId)
+    if (isUnmounted || seq !== reqSeq || targetHostId !== props.hostId) return
     currentMetrics.value = data
     loading.value = false
     errorMsg.value = ''
@@ -670,16 +677,21 @@ async function fetchRealtimeMetrics() {
       realtimePoints.value = realtimePoints.value.slice(-60)
     }
 
+    if (!isActive) { needsRedrawOnActivate = true; return }
     await nextTick()
+    if (isUnmounted || !isActive || targetHostId !== props.hostId) { needsRedrawOnActivate = true; return }
     initCharts()
     updateChartsWithPoints(realtimePoints.value)
   } catch (e: any) {
+    if (isUnmounted || seq !== reqSeq || targetHostId !== props.hostId) return
     loading.value = false
     errorMsg.value = e.message || '获取实时监控数据失败'
   }
 }
 
 async function fetchHistoricalMetrics() {
+  const targetHostId = props.hostId
+  const seq = ++reqSeq
   loading.value = true
   try {
     const now = Math.floor(Date.now() / 1000)
@@ -697,15 +709,18 @@ async function fetchHistoricalMetrics() {
       step = 900
     }
 
-    const res = await getMetricsHistory(props.hostId, {
+    const res = await getMetricsHistory(targetHostId, {
       from: new Date(from * 1000).toISOString(),
       to: new Date(now * 1000).toISOString(),
       step,
     })
+    if (isUnmounted || seq !== reqSeq || targetHostId !== props.hostId) return
     loading.value = false
     errorMsg.value = ''
 
+    if (!isActive) { needsRedrawOnActivate = true; return }
     await nextTick()
+    if (isUnmounted || !isActive || targetHostId !== props.hostId) { needsRedrawOnActivate = true; return }
     initCharts()
     if (res.points && res.points.length > 0) {
       historyEmpty.value = false
@@ -717,6 +732,7 @@ async function fetchHistoricalMetrics() {
       historyEmpty.value = true
     }
   } catch (e: any) {
+    if (isUnmounted || seq !== reqSeq || targetHostId !== props.hostId) return
     loading.value = false
     errorMsg.value = e.message || '获取历史监控数据失败'
   }
@@ -761,6 +777,7 @@ onMounted(() => {
 // 页签被 KeepAlive 缓存后组件不会卸载，实时轮询会在后台一直打接口。
 // 切走时停掉，切回时重启并立刻取一次，图表不留一段空白。
 onDeactivated(() => {
+  isActive = false
   if (timer) {
     clearInterval(timer)
     timer = null
@@ -768,7 +785,11 @@ onDeactivated(() => {
 })
 
 onActivated(() => {
-  if (timeSpan.value === 'realtime' && !timer) {
+  isActive = true
+  if (needsRedrawOnActivate) {
+    needsRedrawOnActivate = false
+    handleTimeSpanChange()
+  } else if (timeSpan.value === 'realtime' && !timer) {
     fetchRealtimeMetrics()
     timer = setInterval(fetchRealtimeMetrics, 3000)
   }
@@ -777,6 +798,8 @@ onActivated(() => {
 })
 
 onBeforeUnmount(() => {
+  isUnmounted = true
+  isActive = false
   if (timer) clearInterval(timer)
   window.removeEventListener('resize', handleResize)
   resizeObserver?.disconnect()
@@ -789,11 +812,17 @@ onBeforeUnmount(() => {
 })
 
 watch(() => props.hostId, () => {
+  reqSeq++
+  currentMetrics.value = null
   realtimePoints.value = []
-  handleTimeSpanChange()
+  errorMsg.value = ''
+  historyEmpty.value = false
+  if (isActive) handleTimeSpanChange()
+  else needsRedrawOnActivate = true
 })
 
 watch(() => settings.themeMode, () => {
+  if (!isActive) { needsRedrawOnActivate = true; return }
   handleTimeSpanChange()
 })
 </script>

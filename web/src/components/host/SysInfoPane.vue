@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { h, ref, watch, onMounted, computed } from 'vue'
+import { h, ref, watch, onMounted, onUnmounted, computed } from 'vue'
 import {
   NDataTable,
   NSpin,
@@ -26,6 +26,9 @@ const emit = defineEmits<{ (e: 'update:activeTab', value: string): void }>()
 const message = useMessage()
 const auth = useAuthStore()
 const loading = ref(false)
+let reqSeq = 0
+let isUnmounted = false
+onUnmounted(() => { isUnmounted = true; reqSeq++ })
 const activeTab = computed({
   get: () => props.activeTab,
   set: (v: string) => emit('update:activeTab', v),
@@ -65,11 +68,14 @@ async function doKill(row: Record<string, any>) {
 }
 
 async function refresh() {
+  const targetHostId = props.hostId
+  const seq = ++reqSeq
   loading.value = true
   rows.value = []
   rawText.value = ''
   try {
-    const data = await getSysInfo(props.hostId, activeTab.value)
+    const data = await getSysInfo(targetHostId, activeTab.value)
+    if (isUnmounted || seq !== reqSeq || targetHostId !== props.hostId) return
     // The agent may return either a structured { entries: [...] } object
     // (login/user) or a plain array (process/port). Normalise.
     let list: any[] = []
@@ -84,11 +90,19 @@ async function refresh() {
     resetPage()
     updateTime.value = fmtDateTime(new Date())
   } catch (e: any) {
+    if (isUnmounted || seq !== reqSeq || targetHostId !== props.hostId) return
     rows.value = []
   } finally {
-    loading.value = false
+    if (!isUnmounted && seq === reqSeq) loading.value = false
   }
 }
+
+watch(() => props.hostId, () => {
+  rows.value = []
+  rawText.value = ''
+  updateTime.value = ''
+  void refresh()
+})
 
 // ---- Login history columns ----------------------------------------------
 const loginColumns = computed<DataTableColumns<Record<string, any>>>(() => {

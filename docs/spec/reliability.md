@@ -37,34 +37,34 @@
 
 实现约定：
 
-1. `AppShell` 的 `RouterView` 用 `KeepAlive` 包裹，`include` 取「仍在页签栏里的视图组件名 + 当前路由的视图名」：
+1. `AppShell` 的 `RouterView` 用 `KeepAlive` 包裹，`include` 直接从 `workspace.tabs` 的 `tab.path`（逐项经 `router.resolve(tab.path)`）与当前路由推导缓存键。对每个 `cacheKey`（如 `host-detail:<id>`），`AppShell` 创建并复用一个轻量稳定包装组件；包装组件名就是缓存键，按路由组件定义变化时才重建。这样同一页面组件的不同主机实例分别缓存，关闭单个页签只卸载对应实例（关闭主机 A 不影响主机 B），也不再依赖某个调用点记得传 `viewName` 才能缓存：
 
    ```vue
    <RouterView v-slot="{ Component, route: r }">
      <KeepAlive :include="keepAliveInclude">
-       <component :is="Component" :key="cacheKeyOf(r)" />
+       <component :is="wrapRouteComponent(Component, r)" v-if="Component" :key="cacheKeyOf(r)" />
      </KeepAlive>
    </RouterView>
    ```
 
-   必须并上当前路由的视图名：主机详情这类页签是在组件挂载后的异步 `load()` 里才注册的，首屏渲染时 `include` 里还没有它，Vue 会给这次 vnode 打上「不缓存」标记，之后再改 `include` 也救不回来。
+   当前路由的缓存键也要并入 `include`：主机详情等页签可能在异步 `load()` 后注册，首屏渲染时尚未出现在 `workspace.tabs` 中。
 
-2. **每个路由组件必须用 `defineOptions({ name: 'Xxx' })` 声明稳定组件名**，同时在路由表写 `meta.viewName`，两者保持一致。`KeepAlive` 的 `include` 按组件名匹配，`<script setup>` 推断出的 `__name` 在生产构建里可能被压掉，不显式声明缓存就会静默失效。页签可能由 `HostList`、`AlertList` 等处打开而没传 `viewName`，`AppShell` 会按 `route.meta.viewName` 统一回填。
+2. 路由组件仍应使用 `defineOptions({ name: 'Xxx' })` 声明稳定组件名，路由表保留 `meta.viewName` 描述可缓存视图。包装组件使用缓存键作为稳定名字，`AppShell` 直接由解析后的路由元信息决定是否纳入缓存。
 
 3. **缓存键要带路由参数**。同一个组件在不同参数下必须各自缓存，否则从主机 A 的详情切到主机 B，B 会复用 A 的实例并显示上一台主机的数据：
 
    ```ts
-   function cacheKeyOf(r: RouteLocationNormalizedLoaded): string {
-     const id = r.params.id
-     return typeof id === 'string' && id ? `${r.name as string}:${id}` : (r.name as string) || r.path
+   function cacheKeyOf(r: CacheKeyRouteLike): string {
+     const rawId = Array.isArray(r.params.id) ? r.params.id[0] : r.params.id
+     return (rawId ? `${String(r.name)}:${rawId}` : String(r.name || r.path)).replace(/,/g, '_')
    }
    ```
 
-4. **页签关闭即释放缓存**。`cachedViews` 由页签列表推导，页签一关组件名从 `include` 消失，`KeepAlive` 随即卸载实例并触发 `onUnmounted`——终端断连、定时器清理、图表 dispose 都依赖这一步。不要在页签之外另建缓存清单，两份状态一定会漂移。
+4. **页签关闭即单独释放缓存**。`keepAliveInclude` 直接由页签路径解析得到缓存键，当前路由也临时纳入。页签一关，对应键从 `include` 与 `routeWrapperCache` 清除，`KeepAlive` 卸载该键对应实例并触发 `onUnmounted`；其它主机的缓存保持不变。不要另建缓存清单，两份状态会漂移。
 
 5. **页内子页签要写进页签的 `path`**。主机详情的「文件管理 / 资源监控 / 在线终端」是 `?tab=` query，点顶部页签回来时走的是 `tab.path`；不带 query 就会退回默认子页签，正在用的终端随之被卸载。切换子页签时用 `openTab` 把带 query 的完整路径回写到页签上（见 `HostDetail.vue` 的 `rememberSubTab`）。
 
-6. **组件被缓存后仍会收到路由 watch 通知**，那时 `route` 已经指向别的页面。所有依赖 `route.query` / `route.params` 的 watch 都要先确认自己仍是当前路由（`if (route.name !== 'host-detail') return`），否则会把状态重置成默认值。
+6. **动态参数页面必须冻结实例归属**。`HostDetail`、独立 `FileManager`、`Docker` 等多实例页面在 `setup` 阶段读取并冻结本实例 `ownHostId`，后续请求不得从不断变化的全局路由临时取主机 ID。所有依赖 `route.query` / `route.params` 的 watch、轮询与异步回调都要同时校验路由名和参数归属（例如 `route.name === 'host-detail' && route.params.id === ownHostId`），防止缓存实例响应其它页签的路由变化。HostDetail 的 `FileManagerPane`、`MetricsPane`、`SysInfoPane`、`FirewallPane`、`HostNetworkPane`、`TerminalPane`、Docker 和安全面板必须通过 props 接收 `hostId` / `hostname`；子面板严禁自行读取 `route.params.id` 或 `route.path`。异步回写页签标题、路径时使用 `workspace.updateTab`；它只更新仍存在的页签，不切换焦点，也不复活已关闭的页签。仅在页签不存在且实例仍匹配当前路由时，才允许以不激活方式 `openTab`。
 
 7. **被缓存的组件不会卸载，副作用要按激活状态管理**：
    - 轮询、`setInterval`：`onDeactivated` 停、`onActivated` 起，并在恢复时立刻取一次数据，避免图表留空档。参考 `MetricsPane.vue`。
